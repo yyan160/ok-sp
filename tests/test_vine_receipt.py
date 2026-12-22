@@ -519,6 +519,92 @@ class ReviewFollowUpTests(unittest.TestCase):
         self.assertTrue(set(t.inputs[4:]) <= {('activity_hand', (card_center_x(8, 5), 780))})
 
 
+class FreshHandCapTests(unittest.TestCase):
+    """PR #155 Codex 审查：确认到首次点击的 18 秒上限对任何画面类型都生效（自确认新手牌起，遮挡只顺延暂停时长）。"""
+
+    @staticmethod
+    def last_scene(kind, t):
+        if kind == 'unknown':
+            return Scene()
+        s = t.hand_scene()
+        if kind == 'transition':
+            s.text['score'] = f'我方{t.target + 1}对方{t.target}'     # Player 判为过场
+        elif kind == 'partial':
+            score = s.score
+            s.score = lambda key, box: .70 if key == 'r'+t.cards[0][0] and box[0]+33 == 546 else score(key, box)
+        return s
+
+    def flicker_then(self, kind, length, **kw):
+        """新手牌确认后手牌页与未知帧交替 length 秒，之后一直是 kind 画面（hand 表示稳定的手牌页）。"""
+        def fault(t):
+            if t.deals != 1 or t.hand_frame is None or t.hand_frame < 3:
+                return
+            if t.clock.now - t.dealt_at < length:
+                return Scene() if t.hand_frame % 2 else None
+            return None if kind == 'hand' else self.last_scene(kind, t)
+        t = Table([H0, H1], {H0: DISCARD3, H1: DISCARD3}, fault=fault, timeout=300, max_inputs=5, **kw)
+        try:
+            result = t.run()
+        except RuntimeError as error:
+            result = str(error)
+        return t, result
+
+    def test_cap_applies_whatever_frame_type_comes_last(self):
+        for kind in ('unknown', 'transition', 'partial', 'hand'):
+            for length in (16.5, 17.5, 17.9, 18.5):
+                with self.subTest(kind=kind, length=length):
+                    t, result = self.flicker_then(kind, length)
+                    self.assertEqual(t.submits(), [DISCARD_KEY])
+                    if kind == 'hand' and length < 17.9:
+                        # 上限内恢复稳定手牌页：正常点选。
+                        self.assertIn('确认提示', result)
+                        self.assertEqual(t.inputs[-1], select(0))
+                        continue
+                    if kind == 'hand' and length == 17.9:
+                        # 恰在上限附近：点选或按上限停止均可，但不能越过上限才停。
+                        self.assertTrue('确认提示' in result or '当前选牌失败' in result, result)
+                    else:
+                        self.assertIn('当前选牌失败', result)
+                        self.assertEqual(len(t.inputs), 4)
+                    self.assertLess(t.clock.now - t.dealt_at, VINE_WAIT_SECONDS + 1.0)
+
+    def test_window_block_shifts_the_cap_by_the_paused_time_only(self):
+        from src.daily_flow.window_retry import WindowTemporarilyBlocked
+        state = {}
+
+        def fault(t):
+            if t.deals == 1 and t.hand_frame is not None and t.hand_frame >= 3:
+                return Scene() if t.hand_frame % 2 else None
+
+        def blocked(t):
+            # 确认后约 8 秒遮挡一次，暂停 5 秒。
+            if t.deals == 1 and t.dealt_at is not None and t.clock.now - t.dealt_at >= 8 and not state:
+                state['at'] = t.clock.now
+                raise WindowTemporarilyBlocked('窗口失焦')
+        t = Table([H0, H1], {H0: DISCARD3, H1: DISCARD3}, fault=fault, timeout=300)
+        t.on_capture = blocked
+        with patch('src.daily_flow.window_retry.WindowRetry.pause', lambda self, b: t.sleep(5)):
+            try:
+                result = t.run()
+            except RuntimeError as error:
+                result = str(error)
+        self.assertEqual(t.submits(), [DISCARD_KEY])
+        self.assertIn('当前选牌失败', result)
+        # 只顺延 5 秒暂停：自确认起约 23 秒停止，不因恢复而重开整段 18 秒。
+        active = t.clock.now - t.dealt_at - 5
+        self.assertGreater(active, VINE_WAIT_SECONDS - .5)
+        self.assertLess(active, VINE_WAIT_SECONDS + 1.0)
+
+    def test_page_changes_after_confirmation_are_not_stopped_by_the_cap(self):
+        # 确认后点选并出牌得胜；回合胜利、商店、回合开始均在确认 18 秒之后才出现，不受上限影响。
+        t = Table([H0, H1, H2, H3], {H0: DISCARD3, H1: PLAY1, H2: DISCARD3, H3: DISCARD3}, gain=7000, deal_after=20)
+        result = t.run()
+        keys = [k for k, _ in t.inputs]
+        for k in ('activity_round_win', 'activity_shop', 'activity_round'):
+            self.assertIn(k, keys)
+        self.assertNotIn('当前选牌失败', result)
+
+
 class ReceiptLogTests(unittest.TestCase):
     def test_logs_distinguish_previous_hand_new_hand_selection_and_new_round(self):
         def fault(t):

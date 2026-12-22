@@ -233,9 +233,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
         return frame
 
     def resume_wait(blocked_at):
-        # 红藤已提交后的等待：遮挡恢复只顺延暂停时长，不重开整段等待（#65）。其余沿用原规则重算。
+        # 红藤已提交后的等待、新手牌确认到首次点击的上限：遮挡恢复只顺延暂停时长，不重开整段等待（#65、#146）。
+        # 其余沿用原规则重算。
         resumed = monotonic()
-        if mode == 'vine' and pending_hand is not None:
+        if mode == 'vine' and (pending_hand is not None or fresh_hand):
             return changed + (resumed - blocked_at), resumed
         return resumed, resumed
 
@@ -420,6 +421,13 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
             result_before = None
         guard()
         now = monotonic()
+        if (mode == 'vine' and fresh_hand and page in ('hand', 'unknown', 'transition')
+                and now-changed > VINE_WAIT_SECONDS
+                and not (page == 'hand' and hand_counts is not None
+                         and (state.get('plays'), state.get('discards')) != hand_counts)):
+            # 新手牌确认到首次点击：自确认起 18 秒封顶，任何画面类型（手牌、未知、过场、有原因的暂缺）都在这里检查。
+            # 交替出现的手牌页会刷新 last_seen，不能依赖「18 秒未识别」上限。次数读数不一致的手牌页由下面按原因停止。
+            return '当前选牌失败：新手牌已确认 18 秒仍未稳定到可点选，已停止'
         if page in ('unknown', 'transition'):
             previous = None
             # 出牌后人物演出会收起手牌，但牌桌的部分标志仍可能匹配。
@@ -615,10 +623,6 @@ def _play(task, native, lease, journal, mode, player_cls, templates, controls):
                 waiting_animation = True
             task.sleep(.08)
             continue
-        if mode == 'vine' and page == 'hand' and fresh_hand and now-changed > VINE_WAIT_SECONDS:
-            # 确认后手牌页与未知帧交替时 last_seen 不断刷新、previous 不断清空：确认到首次点击按确认时刻封顶。
-            # 一直未知的画面已由 last_seen 的 18 秒上限处理。
-            return '当前选牌失败：新手牌已确认 18 秒仍未稳定到可点选，已停止'
         if waiting_animation:
             task.info_set('牌局状态', '牌局画面已恢复，继续核对操作')
             waiting_animation = False
