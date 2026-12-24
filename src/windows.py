@@ -548,15 +548,15 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                                 else:
                                     reason = sizing.reason
                         except LeaseBusy:
-                            if not paused_holder(getattr(og, 'executor', None)):
-                                reason = '有任务正在操作游戏，等它让开后再调整窗口。'
-                            elif not sizing.accepts(target.size):
+                            if sizing.accepts(target.size):
+                                # 尺寸已经正确：不动窗口，不必等它让开。取帧确认后开启尺寸保持。
+                                sizing.resized(target.size, now, stable_for)
+                            elif paused_holder(getattr(og, 'executor', None)):
                                 # 刚按下暂停时，任务可能还在完成一次输入，这时不能改窗口。
                                 raise RuntimeError('需要调整游戏窗口，但已暂停的任务还没有放开游戏。'
-                                                   '请先取消已暂停的任务，再点击开始。')
+                                                   '请先取消已暂停的任务，或关掉实时辅助，再点击开始。')
                             else:
-                                # 尺寸已经正确：不动窗口，取帧确认后开启尺寸保持，由 OK 继续暂停的任务。
-                                sizing.resized(target.size, now, stable_for)
+                                reason = '有任务正在操作游戏，等它让开后再调整窗口。'
                     elif not sizing.confirm(
                             window, target, lambda: capture.get_frame(busy_wait=1)):
                         reason = sizing.reason

@@ -346,7 +346,7 @@ class SmallWindowTest(StartHarness):
                     self.assertLess(desktop.now - began, 10)
                     self.assertEqual(self.window._enforced_size, FULL_HD if right else None)
                     if not right:
-                        self.assertRegex(self.error(), '请先取消已暂停的任务，再点击开始')
+                        self.assertRegex(self.error(), '请先取消已暂停的任务，或关掉实时辅助，再点击开始')
 
     def test_f10_or_cancel_while_a_paused_task_holds_the_game(self):
         """按 F10 或取消时照常停止，不继续暂停的任务。"""
@@ -365,13 +365,37 @@ class SmallWindowTest(StartHarness):
         from src.daily_flow.actions import acquire_window_lease
         task, pump = Mock(paused=False), Mock(paused=False, live_assist=False)
         for current, paused in ((task, False), (None, True), (pump, True)):
-            for size in (SMALL, FULL_HD):
-                with self.subTest(current=current, paused=paused, size=size), acquire_window_lease() as lease:
-                    desktop = self.build(size, resize=FULL_HD)
-                    self.og.executor = SimpleNamespace(paused=paused, current_task=current, onetime_tasks=[task])
-                    self.at(20, lease.release)
-                    self.assertTrue(self.start(), self.error())
-                    self.assertGreaterEqual(desktop.now, 20)
+            with self.subTest(current=current, paused=paused), acquire_window_lease() as lease:
+                desktop = self.build(SMALL, resize=FULL_HD)
+                self.og.executor = SimpleNamespace(paused=paused, current_task=current, onetime_tasks=[task])
+                self.at(20, lease.release)
+                self.assertTrue(self.start(), self.error())
+                self.assertGreaterEqual(desktop.now, 20)
+
+    def test_long_fight_does_not_hold_up_a_start_with_the_right_size(self):
+        """实时辅助一直不让开，但尺寸已经正确：启动照常完成，任务排在它后面，不会超时丢掉。"""
+        from src.daily_flow.actions import acquire_window_lease
+        helper = SimpleNamespace(paused=False, live_assist=True)
+        with acquire_window_lease():
+            desktop = self.build(FULL_HD, resize=FULL_HD)
+            self.og.executor = SimpleNamespace(paused=False, current_task=helper, onetime_tasks=[])
+            self.assertTrue(self.start(), self.error())
+        self.assertLess(desktop.now, 10)
+        self.assertEqual((desktop.resizes, self.window._enforced_size), ([], FULL_HD))
+
+    def test_paused_task_resumed_from_its_card_during_the_start(self):
+        """启动期间从任务卡继续或又暂停：尺寸正确时照常完成；等它让开时暂停，就说明原因。"""
+        from src.daily_flow.actions import acquire_window_lease
+        for size, paused in ((FULL_HD, True), (SMALL, False)):
+            task = SimpleNamespace(paused=False)
+            with self.subTest(size=size), acquire_window_lease():
+                desktop = self.build(size, resize=FULL_HD)
+                executor = self.og.executor = SimpleNamespace(paused=paused, current_task=task, onetime_tasks=[task])
+                self.at(.5 if paused else 20, lambda: setattr(executor, 'paused', not paused))
+                self.assertEqual(self.start(), size == FULL_HD, self.error())
+                self.assertEqual(desktop.resizes, [])
+                if size == SMALL:
+                    self.assertRegex(self.error(), '请先取消已暂停的任务')
 
     def test_paused_task_and_a_window_that_changes_later(self):
         """核对期间游戏自己改了尺寸：不调整，也不继续。"""
