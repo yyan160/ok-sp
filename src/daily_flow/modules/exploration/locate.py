@@ -119,6 +119,9 @@ class Fix:
     candidate: tuple | None = None         # 未确认的候选位置，仅供排查
 
 
+SCOUTED = 64  # 全图初筛保留的候选数；少了会漏掉相似街区，见 tasks/188-explore-locate
+
+
 def _disc_sum(window, mask):
     return cv2.matchTemplate(window, mask, cv2.TM_CCORR)
 
@@ -151,17 +154,26 @@ class Matcher:
             raise ValueError('小地图覆盖范围过小，或大于整张地图')
         self.coarse = self._factor(36)
         self.fine = self._factor(110)
-        self.levels = {f: self._shrink(ground, f) for f in {self.coarse, self.fine}}
+        # 全图初筛用更小的地图：小地图直径约 20 像素，只负责列出足够多的候选，不做判断。
+        self.scout = max(self.coarse, int(2 * self.radius / 20))
+        self.levels = {f: self._shrink(ground, f) for f in {self.scout, self.coarse, self.fine}}
         self.masks = {f: self._mask(f) for f in self.levels}
-        reach = self.radius / self.coarse
-        self.step = 360 / ceil(360 / degrees(2 / reach)) if spec.rotates else 0.0
-        self.angles = np.arange(0, 360, self.step) if spec.rotates else np.zeros(1)
+        self.angles = self._turns(self.coarse)
+        self.step = 360 / len(self.angles) if spec.rotates else 0.0
+        self.scout_angles = self._turns(self.scout)
 
     def _factor(self, wanted):
         f = 1
         while 2 * self.radius / (2 * f) >= wanted:
             f *= 2
         return f
+
+    def _turns(self, f):
+        """第 f 级要试的方向：相邻两个方向在圆边缘相差约 2 像素。"""
+        if not self.spec.rotates:
+            return np.zeros(1)
+        n = ceil(360 / degrees(2 * f / self.radius))
+        return np.arange(n) * (360 / n)
 
     @staticmethod
     def _shrink(ground, f):
@@ -212,31 +224,61 @@ class Matcher:
     def _ncc(window, spread, template, mask):
         t = (template - float((template * mask).sum() / mask.sum())) * mask
         norm = float(np.sqrt((t * t).sum()))
-        if norm < 1e-3:
-            return np.zeros_like(spread)
-        return cv2.matchTemplate(window, t.astype(np.float32), cv2.TM_CCORR) / (norm * spread)
+        score = cv2.matchTemplate(window, t.astype(np.float32), cv2.TM_CCORR)
+        return score / (np.float32(norm) * spread) if norm >= 1e-3 else np.zeros_like(score)
 
     def _coarse(self, crop, near, radius):
         """返回按相关系数排序的候选 [(分数, 位置, 角度)]，彼此相距超过 exclusion。"""
-        f, mask = self.coarse, self.masks[self.coarse]
+        templates = {}
+        if near is not None or self.scout == self.coarse:
+            best = self._sweep(crop, self.coarse, self.angles, near, radius, templates)
+            return self._peaks(best, self.coarse, 8) if best else []
+        # 全图：先在更小的地图上列出 SCOUTED 个候选，再各自回到 coarse 级，只试相近的方向。
+        best = self._sweep(crop, self.scout, self.scout_angles, None, None, templates)
+        found = []
+        spread = 180 / len(self.scout_angles) + self.step
+        for _, position, angle in self._peaks(best, self.scout, SCOUTED, floor=0.0, drop=2.0) if best else []:
+            angles = self.angles[angle_diff(self.angles, angle) <= spread] if self.spec.rotates else self.angles
+            local = self._sweep(crop, self.coarse, angles, position, self.scout + self.coarse, templates)
+            found += self._peaks(local, self.coarse, 1) if local else []
+        found.sort(key=lambda peak: -peak[0])
+        peaks = []
+        for peak in found:
+            if peak[0] < found[0][0] - 0.35 or len(peaks) == 8:
+                break
+            if all(hypot(peak[1][0] - p[1][0], peak[1][1] - p[1][1]) > self.rules.exclusion for p in peaks):
+                peaks.append(peak)
+        return peaks
+
+    def _sweep(self, crop, f, angles, near, radius, templates):
+        """第 f 级上每个位置在各方向中的最高分，返回 (分数, 方向, x0, y0)；没有可用位置时返回 None。"""
+        mask = self.masks[f]
         found = self._window(f, near, radius)
         if found is None:
-            return []
+            return None
         window, x0, y0 = found
         spread = self._spread(window, mask)
-        best = np.full(spread.shape, -1, np.float32)
-        turn = np.zeros(spread.shape, np.int16)
-        for i, angle in enumerate(self.angles):
-            score = self._ncc(window, spread, self._template(crop, f, angle), mask)
-            better = score > best
-            best[better] = score[better]
-            turn[better] = i
+        best, turn = None, np.full(spread.shape, angles[0], np.float32)
+        for angle in angles:
+            if (f, angle) not in templates:
+                templates[f, angle] = self._template(crop, f, angle)
+            score = self._ncc(window, 1.0, templates[f, angle], mask)
+            if best is None:
+                best = score
+            else:
+                np.copyto(turn, angle, where=score > best)
+                np.maximum(best, score, out=best)
+        # spread 与方向无关，最后统一除一次；没有纹理处为无穷大，相除后分数为 0。
+        return best / spread, turn, x0, y0
+
+    def _peaks(self, swept, f, count, floor=0.2, drop=0.35):
+        best, turn, x0, y0 = swept
         peaks, gap = [], max(2, ceil(self.rules.exclusion / f))
-        while len(peaks) < 8:
+        while len(peaks) < count:
             _, score, _, (x, y) = cv2.minMaxLoc(best)
-            if score < 0.2 or (peaks and score < peaks[0][0] - 0.35):
+            if score < floor or (peaks and score < peaks[0][0] - drop):
                 break
-            peaks.append((score, ((x + x0 + 0.5) * f, (y + y0 + 0.5) * f), float(self.angles[turn[y, x]])))
+            peaks.append((score, ((x + x0 + 0.5) * f, (y + y0 + 0.5) * f), float(turn[y, x])))
             best[max(0, y - gap):y + gap + 1, max(0, x - gap):x + gap + 1] = -1
         return peaks
 

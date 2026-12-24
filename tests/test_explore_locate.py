@@ -89,6 +89,42 @@ class MatcherTest(unittest.TestCase):
             self.assertEqual(matcher.locate(render(ground, FIXED, (*place, 0))).reason, 'ambiguous')
         self.near(matcher.locate(render(ground, FIXED, (640, 200, 0))), (640, 200))
 
+    def test_quick_first_pass_agrees_with_the_full_search(self):
+        # 全图先在更小的地图上初筛；结论须与逐个方向搜完整个粗级别相同，包括相似街区。
+        alike = self.ground.copy()
+        alike[450:680, 650:880] = np.rot90(alike[185:415, 285:515])
+        rng = np.random.default_rng(10)
+        reasons = set()
+        for ground, spec, places in ((self.ground, TURNING, PLACES), (alike, TURNING, ((400, 300), (765, 565), (640, 200))),
+                                     (street(80), FIXED, ((420, 300), (900, 500)))):
+            quick, full = Matcher(ground, spec), Matcher(ground, spec)
+            self.assertGreater(quick.scout, quick.coarse)
+            full.scout = full.coarse
+            for place in places:
+                crop = render(ground, spec, (*place, 75.0 if spec.rotates else 0.0), rng=rng)
+                peaks = quick._coarse(crop.astype(np.float32), None, None)
+                best = full._coarse(crop.astype(np.float32), None, None)[0]
+                self.assertAlmostEqual(peaks[0][0], best[0], delta=.001)
+                a, b = quick.locate(crop), full.locate(crop)
+                self.assertEqual(a.reason, b.reason)
+                self.assertAlmostEqual(a.score, b.score, delta=.02)
+                self.assertAlmostEqual(a.runner_up, b.runner_up, delta=.05)
+                self.assertLess(hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]), 1)
+                reasons.add(a.reason)
+        self.assertEqual(reasons, {'ok', 'ambiguous'})
+
+    def test_first_pass_keeps_one_candidate_per_place(self):
+        # 初筛的相邻候选细查后常落到同一处；只留一个，否则会挤掉相似街区的名额。
+        real, calls = self.fixed._peaks, []
+
+        def peaks(*args, **kw):
+            calls.append(args)
+            return [(.9, (404.0, 300.0), 0.0), (.8, (396.0, 300.0), 0.0)] if len(calls) == 1 else real(*args, **kw)
+        crop = render(self.ground, FIXED, (400, 300, 0)).astype(np.float32)
+        with patch.object(self.fixed, '_peaks', peaks):
+            found = self.fixed._coarse(crop, None, None)
+        self.assertEqual((len(calls), len(found)), (3, 1))
+
     def test_position_that_can_slide_along_a_road_is_ambiguous(self):
         ground = self.ground.copy()
         rows = np.random.default_rng(6).integers(40, 220, 300, np.uint8)
@@ -531,6 +567,31 @@ class ReplayTest(unittest.TestCase):
                     self.assertEqual(got['max'], seconds[0])
                 self.assertEqual((result['relock_unmeasured'], result['relock_pending']), (unmeasured, pending))
                 self.assertEqual(result['wrong_fixes'], 0)
+
+    def test_recovery_time_includes_the_wrongly_confirmed_part(self):
+        # 位置 0 为正确，99 为错误，None 为未确认；参考点位置恒为 0。
+        def run(positions, unknown=()):
+            class Scripted:
+                def observe(self, crop, stamp, floor):
+                    u = positions[round(stamp * 10) - 1]
+                    return Fix(u is not None, 'ok' if u is not None else 'jump', stamp, 0, None if u is None else (u, 0.0))
+            return evaluate(Scripted(), [Sample((i + 1) / 10, None, 'x', None if i in unknown else (0, 0, None),
+                                                referenced=i not in unknown) for i in range(len(positions))])
+        # 0.4 秒传送，1.3 秒才发现，1.5 秒重新确认：1.1 秒，不是 0.2 秒。
+        teleport = [0, 0, 0] + [99] * 9 + [None, None, 0]
+        for name, positions, unknown, seconds, pending, unmeasured, wrong in (
+                ('传送后先误认', teleport, (), [0, 1.1], False, 0, 9),
+                ('到最后仍误认', [0, 0, 99, 99], (), [0], True, 0, 2),
+                ('误认后直接变正确', [0, 99, 99, 0], (), [0, .2], False, 0, 2),
+                ('首次就误认', [99, None, 0], (), [.2], False, 0, 1),
+                ('误认的起点没有参考', [0, 0, 99, 99, 0], (1, 2), [0], False, 1, 1),
+                ('失锁前一帧没有参考', [0, 0, None, 0], (1,), [0, .1], False, 0, 0)):
+            with self.subTest(name):
+                result = run(positions, unknown)
+                got = result['relock_seconds']
+                self.assertEqual((got['count'], got['max']), (len(seconds), max(seconds)))
+                self.assertEqual((result['relock_pending'], result['relock_unmeasured'], result['wrong_fixes']),
+                                 (pending, unmeasured, wrong))
 
 
 class ToolTest(unittest.TestCase):

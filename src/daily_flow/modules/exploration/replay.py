@@ -147,7 +147,11 @@ def evaluate(tracker, samples, tolerance=8.0):
         row['frames'] += 1
         row['reasons'][fix.reason] = row['reasons'].get(fix.reason, 0) + 1
         wanted += bool(expected)
-        # 从画面恢复正常（或位置突变）的第一帧开始计时，到第一次确认为止；开头的首次定位也算一次。
+        error = (hypot(fix.position[0] - sample.truth[0], fix.position[1] - sample.truth[1])
+                 if expected and fix.confirmed else None)
+        located = error is not None and error <= tolerance
+        # 从画面恢复正常（或位置突变）的第一帧开始计时，到第一次正确确认为止；开头的首次定位也算一次。
+        # 仍确认着错误位置的时间也算在内：那段时间里位置并不可用。
         # 没有参考点的画面既不算正常也不算异常：跨过它的恢复用时不统计，另计次数。
         if expected is None:
             unmeasured += lost_at is not None
@@ -157,8 +161,9 @@ def evaluate(tracker, samples, tolerance=8.0):
             lost_at, blind = None, False
         elif was_expected is False:
             lost_at = sample.stamp
-        elif not fix.confirmed and lost_at is None and not blind:
-            if was_expected or was_confirmed:
+        elif not located and lost_at is None and not blind:
+            # 上一帧没有参考点时，刚失锁可以从这一帧算起；已确认但位置错误则不知道从何时开始。
+            if was_expected or (was_confirmed and not fix.confirmed):
                 lost_at = sample.stamp
             else:
                 blind = True
@@ -172,9 +177,8 @@ def evaluate(tracker, samples, tolerance=8.0):
         if not expected:
             wrong += 1
             continue
-        error = hypot(fix.position[0] - sample.truth[0], fix.position[1] - sample.truth[1])
         errors.append(error)
-        if error > tolerance:
+        if not located:
             wrong += 1
             continue
         valid += 1
