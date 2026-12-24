@@ -664,7 +664,7 @@ class EveryStepTests(StartCase):
         executor_module.communicate.screenshot = SimpleNamespace(emit=lambda *args: None)  # Mock 会保留每张截图
         self.manual.run = self.act
         self.lock, self.steps, self.target, self.tapped, self.calls = threading.RLock(), [], None, None, []
-        self.unwatched = []
+        self.unwatched, self.clicked = [], False
         real = self.client.call
 
         def call(cmd, **kwargs):
@@ -725,6 +725,8 @@ class EveryStepTests(StartCase):
             if self.target is None or self.finished():
                 return
             thread = threading.get_ident()
+            if thread == self.executor.thread.ident and not self.clicked:
+                return  # 点「开始」之前，执行线程可能还在给上一轮的 job 收尾，不属于这次开始
             # 反复等待和识别时，这个线程每发出一条命令后只取第一次。
             step = name, thread == self.executor.thread.ident, tuple(cmd for at, cmd in self.calls if at == thread)
             if self.tapped is not None or step in self.steps:
@@ -738,6 +740,7 @@ class EveryStepTests(StartCase):
 
     def press_start(self, task):
         self.controller.start(task)
+        self.clicked = True
         self.passing('点「开始」之后')
         handler = self.controller.handler
         # starting 清除之后，启动线程还要归还 F10 监听：等它整个执行完，只看 starting 会偶尔早一步。
@@ -753,6 +756,7 @@ class EveryStepTests(StartCase):
         if running:
             self.open_game()
         self.running.clear()
+        self.clicked = False
         self.steps, self.tapped, self.calls, self.unwatched = [], None, [], []
         self.target = target
         self.press_start(task)
