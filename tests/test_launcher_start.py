@@ -13,18 +13,20 @@ import re
 import subprocess
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from unittest.mock import DEFAULT, Mock, patch
 
-from src import game_start, startup_resize
+from src import child_session_agent as agent, game_start, startup_resize
 from src.config import GAME_CLASS, GAME_EXE
 from tests.test_startup_resize import FULL_HD, StartHarness, np
 
 MAIN, GAME, TAPTAP, HELPER = 500, 42, 700, 800
 QT = 'Qt693QWindowOwnDCIcon'
 TITLE = '白银之城'
+DEFAULT_WAY = game_start.CN_CUSTOM_WAY  # 用例里两种方式都会明确指定，改默认值只影响 test_default_way
 PLAY = '开始游戏'
 
 API = SimpleNamespace(
@@ -177,6 +179,13 @@ class World:
 
 TAPTAP_EXE = 'TapTap/PC Games/754910/taptap/Launcher.exe'
 NATIVE_EXE = 'SilverPalaceLauncherCN/Launcher.exe'
+GLOBAL_EXE = 'SilverPalaceLauncherGlobal/Launcher.exe'
+
+
+def versioned_launcher(entry):
+    """模拟独立版启动器将窗口交给版本子目录中的进程。"""
+    root = Path(entry).parent
+    return f'{root.name}/1.2.8.0/{root.name}.exe'
 
 
 class LauncherCase(StartHarness):
@@ -184,6 +193,7 @@ class LauncherCase(StartHarness):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).resolve()
+        self.enterContext(patch.object(game_start, 'CN_CUSTOM_WAY', 'invoke'))
         self.start_world()
 
     def start_world(self, timeout=120.0, shortcut=True, resize=None):
@@ -253,6 +263,22 @@ class LauncherCase(StartHarness):
         sys.modules['win32api'].__dict__.update(
             GetTickCount=lambda: int(self.desktop.now * 1000), GetLastInputInfo=lambda: int(self.last_input * 1000))
 
+        # 共用鼠标点击的替身：按下时触发光标所在的「开始游戏」控件。
+        self.cursor, self.mouse = (0, 0), []
+        gui.GetCursorPos = lambda: self.cursor
+        sys.modules['win32api'].SetCursorPos = lambda point: setattr(self, 'cursor', tuple(point))
+
+        def mouse_event(kind, *_args):
+            self.mouse.append(kind)
+            if kind == 2:
+                self.last_input = self.desktop.now
+                self.button.invoke()
+        user32 = SimpleNamespace(mouse_event=mouse_event)
+        self.enterContext(patch.dict(sys.modules, {'win32con': ModuleType('win32con')}))
+        sys.modules['win32con'].GA_ROOT = 2
+        self.enterContext(patch.object(agent, 'ctypes', SimpleNamespace(windll=SimpleNamespace(user32=user32))))
+        self.enterContext(patch.object(agent, 'time', SimpleNamespace(sleep=self.sleep)))
+
         def startfile(path, **options):
             self.opened.append(path)
             if self.on_open:
@@ -260,6 +286,9 @@ class LauncherCase(StartHarness):
         self.enterContext(patch.object(self.windows.os, 'startfile', startfile, create=True))
         self.f10.side_effect = lambda: self.pressed
         return world
+
+    def sleep(self, seconds):
+        self.desktop.now += seconds
 
     def show(self, button, exe=TAPTAP_EXE, *extra, front=True, hwnd=MAIN, **options):
         """打开启动器窗口。点击后 20 秒出现游戏进程，25 秒出现窗口。"""
@@ -317,6 +346,69 @@ class LauncherCase(StartHarness):
 class HandoverTest(LauncherCase):
     """卡面第一条：从各种起点走到游戏窗口，不重复拉起。"""
 
+    def test_global_custom_button_needs_unique_enabled_uia_status(self):
+        for button in (Element(PLAY, 50020, 'QLabel'),
+                       Element('', 50025, 'GameStatusButton', Element(PLAY), enabled=False),
+                       Element('', 50025, 'GameStatusButton', Element(PLAY), Element(PLAY))):
+            with self.subTest(button=button):
+                self.show(button, GLOBAL_EXE, title='白银之城Global')
+                play = game_start.LauncherPlay()
+                with patch('src.child_session_agent._click_launcher_button') as click:
+                    play.poll(lambda: False)
+                    click.assert_not_called()
+                self.assertIn(play.state, ('disabled', 'no_button'))
+
+    def test_global_cli_uses_uia_rectangle_and_rechecks_after_move(self):
+        from src import launcher, child_session_agent as agent
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                label = Element(PLAY, 50020, 'qctrl_components::QctrlLabel')
+                self.show(Element('', 50025, 'GameStatusButton', label), GLOBAL_EXE, title='白银之城Global')
+                sys.modules['win32gui'].GetCursorPos = lambda: (200, 125)
+                mouse = Mock(GetAsyncKeyState=Mock(return_value=0))
+                if changed:
+                    mouse.SetCursorPos.side_effect = lambda point: setattr(label, 'name', '更新中')
+                user32 = Mock()
+                modules = {
+                    'win32api': mouse, 'win32con': Mock(GA_ROOT=2),
+                    'src.windows': SimpleNamespace(_f10_pressed=lambda: False, focus_game=Mock()),
+                    'src.offline': None, 'ok.device.capture_methods.windows_graphics': None,
+                }
+                with (patch.dict(sys.modules, modules),
+                      patch.object(agent, 'ctypes', Mock(windll=Mock(user32=user32))),
+                      patch.object(launcher, 'game_running', side_effect=[False, True]),
+                      patch.object(launcher, 'launcher_path') as locate,
+                      patch.object(launcher.time, 'sleep')):
+                    launcher.start_game()
+                locate.assert_not_called()
+                mouse.SetCursorPos.assert_called_once_with((200, 125))
+                self.assertEqual([c.args[0] for c in user32.mouse_event.call_args_list], [] if changed else [2, 4])
+
+    def test_cli_refuses_simultaneous_cn_and_global_launchers(self):
+        from src import launcher
+
+        self.show(own_label(), GLOBAL_EXE, title='白银之城Global')
+        self.world.add(501, NATIVE_EXE)
+        with patch.object(launcher, '_cn_launcher_control') as cn:
+            with self.assertRaisesRegex(RuntimeError, '唯一'):
+                launcher._launcher_control()
+            cn.assert_not_called()
+
+    def test_saved_taptap_client_rejects_global_launcher(self):
+        self.manager.config['pc_full_path'] = self.game_path
+        self.show(own_label(), GLOBAL_EXE, title='白银之城Global')
+        self.assert_no_click('安装目录不符')
+        self.assertEqual(self.opened, [])
+
+    def test_other_client_during_global_cold_start_does_not_bind(self):
+        self.world.exe(GLOBAL_EXE)
+        self.manager.config['pc_full_path'] = str(self.world.exe(
+            'SilverPalaceLauncherGlobal/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+        self.on_open = lambda: setattr(self.world, 'game_window', True)
+        self.assertFalse(self.start())
+        self.assertIn('安装目录不符', self.error())
+        self.assertEqual(self.approved, [])
+
     def test_no_saved_path_taptap_opens_the_launcher_late(self):
         for make in (own_label, child_label, custom_button):
             with self.subTest(make.__name__):
@@ -334,8 +426,7 @@ class HandoverTest(LauncherCase):
         self.assertEqual(self.opened, [game_start.TAPTAP_URL])
 
     def test_open_launcher_is_used_without_launching_anything(self):
-        for exe in (TAPTAP_EXE, NATIVE_EXE, 'Elsewhere/Launcher.exe',
-                    'SilverPalaceLauncherCN/1.2.8.0/SilverPalaceLauncherCN.exe'):
+        for exe in (TAPTAP_EXE, NATIVE_EXE, 'Elsewhere/Launcher.exe', versioned_launcher(NATIVE_EXE)):
             with self.subTest(exe):
                 self.start_world(shortcut=False)
                 self.show(child_label(), exe)
@@ -343,14 +434,20 @@ class HandoverTest(LauncherCase):
                 self.assertEqual(self.opened, [])
 
     def test_standalone_path_opens_its_signed_launcher_once(self):
-        for make in (own_label, child_label, custom_button):
-            with self.subTest(make.__name__):
+        for entry, exe, title, make in (
+                (NATIVE_EXE, NATIVE_EXE, TITLE, own_label),
+                (NATIVE_EXE, NATIVE_EXE, TITLE, child_label),
+                (NATIVE_EXE, NATIVE_EXE, TITLE, custom_button),
+                (GLOBAL_EXE, GLOBAL_EXE, '白银之城Global', child_label),
+                (GLOBAL_EXE, versioned_launcher(GLOBAL_EXE), '白银之城Global', child_label),
+                (GLOBAL_EXE, versioned_launcher(GLOBAL_EXE), '白银之城Global', custom_button)):
+            with self.subTest(exe=exe, label=make.__name__):
                 self.start_world()
-                launcher = self.world.exe(NATIVE_EXE)
-                saved = self.world.exe(
-                    'SilverPalaceLauncherCN/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE)
-                self.manager.config['pc_full_path'] = str(saved)
-                self.on_open = lambda: self.at(self.desktop.now + 4, lambda: self.show(make(), NATIVE_EXE))
+                launcher = self.world.exe(entry)
+                self.game_path = str(self.world.exe(
+                    f'{Path(entry).parent.name}/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+                self.manager.config['pc_full_path'] = self.desktop.path = self.game_path
+                self.on_open = lambda: self.at(self.desktop.now + 4, lambda: self.show(make(), exe, title=title))
                 self.assert_started()
                 self.assertEqual(self.opened, [str(launcher)])
 
@@ -968,8 +1065,10 @@ class NoSlowStepBeforeTheCallTest(LauncherCase):
             self.assert_started()
         self.assertGreaterEqual(self.clicked_at, 5)
 
-    # 每种变化最后一次核对之后，到调用之前，只允许这些很快的查询。
-    QUICK = {'IsIconic', 'IsWindowEnabled', 'GetForegroundWindow', 'GetWindowThreadProcessId', 'stop'}
+    # 每种变化最后一次核对之后，到触发之前，只允许这些很快的查询。
+    QUICK = {'IsIconic', 'IsWindowEnabled', 'GetForegroundWindow', 'GetWindowThreadProcessId', 'GetCursorPos', 'stop'}
+    # 鼠标点击时，最后一次读取按钮文字和位置之后，还有共用点击函数的遮挡、按键检查和一次进程查询。
+    AFTER_READING = QUICK | {'process_iter', 'WindowFromPoint', 'GetAncestor', 'GetAsyncKeyState'}
 
     def test_change_at_every_call_before_the_button(self):
         """在每一次 Win32、UIA、进程、日志和停止查询时触发变化。以后新增慢操作也会在这里失败。"""
@@ -999,13 +1098,24 @@ class NoSlowStepBeforeTheCallTest(LauncherCase):
             '游戏启动': (lambda: setattr(self.world, 'game_process', True),
                      lambda: setattr(self.world, 'game_process', False)),
         }
+        rect = lambda: object.__getattribute__(self.button, 'CurrentBoundingRectangle')
+        reading = {
+            '文字': (lambda: setattr(self.button.children[0], 'name', '更新'),
+                   lambda: setattr(self.button.children[0], 'name', PLAY)),
+            '位置': (lambda: rect().__dict__.update(left=110, right=116), lambda: rect().__dict__.update(left=100, right=106)),
+            '光标': (lambda: setattr(self, 'cursor', (5, 5)), lambda: None),
+        }
+        self.sleep = lambda seconds: probe('sleep')
         for module, names in (('win32gui', ('EnumWindows', 'IsWindowVisible', 'IsIconic', 'IsWindowEnabled',
                                             'GetAncestor', 'GetWindow', 'GetClassName', 'GetWindowText',
-                                            'GetForegroundWindow', 'WindowFromPoint')),
+                                            'GetForegroundWindow', 'WindowFromPoint', 'GetCursorPos')),
+                              ('win32api', ('SetCursorPos', 'GetAsyncKeyState')),
                               ('win32process', ('GetWindowThreadProcessId',)), ('psutil', ('Process', 'process_iter'))):
             for name in names:
                 setattr(sys.modules[module], name, traced(name, getattr(sys.modules[module], name)))
-        for make in (own_label, custom_button):
+        for make, way in ((own_label, 'invoke'), (custom_button, 'invoke'), (custom_button, 'click')):
+            self.enterContext(patch.object(game_start, 'CN_CUSTOM_WAY', way))
+            self.enterContext(patch.object(agent, 'time', SimpleNamespace(sleep=self.sleep)))
             self.world.windows.clear()
             self.show(make())
             button = self.button
@@ -1035,23 +1145,233 @@ class NoSlowStepBeforeTheCallTest(LauncherCase):
                 attempt()
                 total = calls.index('Invoke')
                 self.assertGreater(total, 60)
-                self.assertIn('QueryInterface', calls)
-                for name, (change, undo) in changes.items():
+                self.assertIn('QueryInterface' if way == 'invoke' else 'SetCursorPos', calls)
+                for name, (change, undo) in {**changes, **(reading if way == 'click' else {})}.items():
+                    quick = self.AFTER_READING if name in ('文字', '位置') else self.QUICK
                     missed = []
                     for at in range(1, total + 1):
                         play = attempt(change, at)
-                        if button.invoked:
+                        place = rect()
+                        if button.invoked and name in ('位置', '光标') and self.cursor == (
+                                (place.left + place.right) // 2, (place.top + place.bottom) // 2):
+                            pass  # 移动鼠标之前就已变化，最后仍点在按钮中心
+                        elif button.invoked:
                             missed.append(calls[at - 1:calls.index('Invoke')])
-                            self.assertLessEqual(set(missed[-1]), self.QUICK, (make.__name__, name, at))
+                            self.assertLessEqual(set(missed[-1][1:]), quick, (make.__name__, way, name, at))
                         else:
                             self.assertFalse(play.attempted, (name, at))
                             self.assertNotIn(play.state, ('uncertain', 'invoked'))
                         undo()
                         if not button.invoked:      # 恢复正常后，同一次启动仍可调用一次
-                            self.desktop.now += 2
+                            self.desktop.now += 6
                             play.poll(stop)
-                            self.assertEqual(button.invoked, 1, (name, at))
-                    self.assertLessEqual(len(missed), 6, (name, missed))
+                            self.assertEqual(button.invoked, 1, (way, name, at))
+                    self.assertEqual(self.mouse.count(2), self.mouse.count(4))
+                    if name == '停止':
+                        self.assertEqual(missed, [])
+                    self.assertLessEqual(len(missed), 40 if name in reading else 8, (way, name, missed))
+
+
+@unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
+class ClickTest(LauncherCase):
+    """国际服自定义控件，以及 CN_CUSTOM_WAY 为 'click' 时的国服自定义控件，共用同一套核验和鼠标点击。"""
+
+    KINDS = ('国际服', '国服')
+
+    def open(self, kind, button=None, timeout=20, front=True):
+        self.start_world(timeout=timeout)
+        self.enterContext(patch.object(game_start, 'CN_CUSTOM_WAY', 'click'))
+        exe, title = (versioned_launcher(GLOBAL_EXE), '白银之城Global') if kind == '国际服' else (TAPTAP_EXE, TITLE)
+        self.show(button or custom_button(), exe, title=title, front=front)
+
+    def refuse(self, pattern, stage):
+        self.assertFalse(self.start())
+        self.assertEqual((self.mouse, self.button.invoked), ([], 0))
+        self.assertRegex(self.error(), pattern)
+        self.assert_stop('超时', stage, '未调用')
+
+    def test_way_is_chosen_in_one_place(self):
+        for setting in ('invoke', 'click'):
+            for exe, title, make, click in (
+                    (TAPTAP_EXE, TITLE, own_label, False), (TAPTAP_EXE, TITLE, child_label, False),
+                    (TAPTAP_EXE, TITLE, custom_button, setting == 'click'),
+                    (GLOBAL_EXE, '白银之城Global', own_label, False), (GLOBAL_EXE, '白银之城Global', custom_button, True)):
+                with self.subTest(setting, exe=exe, make=make.__name__):
+                    self.start_world()
+                    self.enterContext(patch.object(game_start, 'CN_CUSTOM_WAY', setting))
+                    self.show(make(), exe, title=title)
+                    self.assert_started()
+                    self.assertEqual(self.mouse, [2, 4] if click else [])
+                    self.assert_stages('进入「开始游戏」鼠标点击（控件类型 50025' if click else '进入「开始游戏」调用（',
+                                       '点击已发出（用时' if click else '调用已正常返回（用时')
+
+    def test_default_way(self):
+        self.assertEqual(DEFAULT_WAY, 'invoke')
+
+    def test_refused_before_moving_the_mouse(self):
+        cases = {
+            '禁用': (lambda: custom_button(enabled=False), None, '暂时不可用', '「可用」：disabled'),
+            '两处文字': (lambda: Element('', 50025, 'GameStatusButton', Element(PLAY, 50020), Element(PLAY, 50020)),
+                     None, '没有读到唯一', '「点击位置」：no_button（「开始游戏」控件或文字不唯一）'),
+            '两层控件': (lambda: Element('', 50025, 'GameStatusButton', custom_button()),
+                     None, '没有读到唯一', '「点击位置」：no_button（「开始游戏」控件或文字不唯一）'),
+            '文字不直属': (lambda: Element('', 50025, 'GameStatusButton', Element('', 50033, 'x', Element(PLAY, 50020))),
+                      None, '没有读到唯一', '「点击位置」：no_button（按钮直属文字不是「开始游戏」）'),
+            '其他文字': (lambda: custom_button('更新'), None, '当前显示「更新」', '「按钮文字」：label'),
+            '后台': (custom_button, lambda: setattr(self.world, 'front', TAPTAP), '不在前台', '「前台」：background'),
+            '遮挡': (custom_button, lambda: setattr(self.world, 'cover', TAPTAP), '被遮挡', '「可见且未被遮挡」：covered'),
+            '弹窗': (custom_button, lambda: self.world.windows[MAIN].tree.children.append(Element(modal=True)),
+                   '有弹窗', '「弹窗」：popup'),
+        }
+        for kind in self.KINDS:
+            for name, (make, change, message, stage) in cases.items():
+                with self.subTest(kind, name=name):
+                    self.open(kind, make())
+                    self.world.add(TAPTAP, 'TapTap/TapTap.exe', title='x', cls='x')
+                    if change:
+                        change()
+                    self.refuse(message, stage)
+                    self.assertEqual(self.cursor, (0, 0))
+
+    def test_change_after_moving_the_mouse(self):
+        """鼠标已移到按钮上，按下之前发生变化：不按下，写明原因，恢复后仍可点击一次。"""
+        label = lambda: self.button.children[0]
+        rect = lambda: self.button.CurrentBoundingRectangle
+        keys = lambda vk: 0x8000 if self.key == vk else 0
+        cases = {
+            '文字变化': (lambda: setattr(label(), 'name', '更新'), lambda: setattr(label(), 'name', PLAY), '：label'),
+            '位置变化': (lambda: rect().__dict__.update(left=140), lambda: rect().__dict__.update(left=100), '按钮位置有变化'),
+            '鼠标移开': (lambda: setattr(self, 'cursor', (5, 5)), lambda: None, '鼠标没有停在按钮上'),
+            '手动按键': (lambda: setattr(self, 'key', 0x41), lambda: setattr(self, 'key', 0), '点击前有手动按键'),
+            '失焦': (lambda: setattr(self.world, 'front', HELPER), lambda: setattr(self.world, 'front', MAIN),
+                   'covered|background|点击前启动器不在前台'),
+            '遮挡': (lambda: setattr(self.world, 'cover', HELPER), lambda: setattr(self.world, 'cover', None), 'covered'),
+            '新窗口': (lambda: self.world.add(501, NATIVE_EXE), lambda: self.world.windows.pop(501), '：changed'),
+            '游戏启动': (lambda: setattr(self.world, 'game_process', True), lambda: setattr(self.world, 'game_process', False),
+                     '已出现游戏进程'),
+        }
+        for kind in self.KINDS:
+            for name, (change, undo, stage) in cases.items():
+                with self.subTest(kind, name=name):
+                    self.open(kind, timeout=60)
+                    self.key = 0
+                    sys.modules['win32api'].GetAsyncKeyState = keys
+                    move, moves = sys.modules['win32api'].SetCursorPos, []
+
+                    def moved(point):
+                        move(point)
+                        moves.append(self.desktop.now)
+                        if len(moves) == 1:
+                            change()
+                            self.at(self.desktop.now + 3, undo)
+                    sys.modules['win32api'].SetCursorPos = moved
+                    self.assert_started()
+                    self.assertEqual(self.mouse, [2, 4])
+                    self.assertGreaterEqual(moves[1] - moves[0], 3)
+                    self.assert_stages('进入「开始游戏」鼠标点击', '最后核对未通过，没有点击', stage, '点击已发出')
+
+    def test_blocked_click_does_not_fight_for_the_mouse(self):
+        self.open('国际服', timeout=60)
+        moves = []
+        sys.modules['win32api'].SetCursorPos = lambda point: moves.append(self.desktop.now)
+        self.refuse('没能点击「开始游戏」', '鼠标没有停在按钮上')
+        self.assertLessEqual(len(moves), 13)
+        self.assertTrue(all(b - a >= 5 for a, b in zip(moves, moves[1:])))
+
+    def test_pressed_once_and_always_released(self):
+        def fail():
+            raise OSError(5, 'denied')
+
+        def fail_like_a_refusal():
+            raise RuntimeError('launcher window is not in front')
+        for kind in self.KINDS:
+            for name, outcome, stage in (('出错', fail, '点击报错，结果不明，不再点击'),
+                                         ('按下后的同类报错', fail_like_a_refusal, '点击报错，结果不明，不再点击'), ('没有反应', None, '点击已发出，按钮文字未变化')):
+                with self.subTest(kind, name=name):
+                    self.open(kind, timeout=90)
+                    self.button.on_invoke = outcome
+                    self.assertFalse(self.start())
+                    self.assertEqual((self.button.invoked, self.mouse), (1, [2, 4]))
+                    self.assert_stages('进入「开始游戏」鼠标点击', stage)
+                    self.assertRegex(self.stages()[-1], '「开始游戏」已点击$')
+
+    def test_f10_while_the_button_is_down_still_releases(self):
+        self.open('国际服')
+        self.sleep_calls = 0
+        sleep = agent.time.sleep
+
+        def hold(seconds):
+            sleep(seconds)
+            if self.mouse == [2]:
+                self.pressed = True
+        self.enterContext(patch.object(agent, 'time', SimpleNamespace(sleep=hold)))
+        self.assertFalse(self.start())
+        self.assertEqual(self.mouse, [2, 4])
+        self.assert_stop('F10', '', '已点击')
+
+    def test_evidence_after_the_click(self):
+        self.open('国服', timeout=90)
+        label = self.button.children[0]
+        self.button.on_invoke = None
+        self.assertFalse(self.start())
+        self.assertRegex(self.stages()[-1], '最后阶段：点击已发出，按钮文字未变化，没有游戏进程（按钮显示「开始游戏」，前台是启动器，'
+                                            r'距上次键鼠操作 [6-9]\d 秒）；「开始游戏」已点击$')
+        self.open('国服', timeout=90)
+        label = self.button.children[0]
+        self.button.on_invoke = lambda: (setattr(label, 'name', '启动中'),
+                                         self.at(self.desktop.now + 6, lambda: setattr(label, 'name', PLAY)))
+        self.assertFalse(self.start())
+        self.assert_stop('超时', '点击后有过变化（按钮显示「启动中」），现在又恢复', '已点击')
+
+    def test_launchers_of_both_regions_or_another_install_stop(self):
+        for kind in self.KINDS:
+            with self.subTest(kind, case='两个启动器'):
+                self.open(kind)
+                other = (NATIVE_EXE, TITLE) if kind == '国际服' else (GLOBAL_EXE, '白银之城Global')
+                self.world.add(501, other[0], Element('', 50032, '', custom_button()), title=other[1])
+                self.refuse('多个官方启动器', 'several')
+        for saved, exe, title in (('SilverPalaceLauncherGlobal', TAPTAP_EXE, TITLE),
+                                  ('SilverPalaceLauncherCN', GLOBAL_EXE, '白银之城Global'),
+                                  ('SilverPalaceLauncherGlobal', 'SilverPalaceLauncherGlobal/1.2.8.0/SilverPalaceLauncherCN.exe', TITLE),
+                                  ('Moved/SilverPalaceLauncherGlobal', GLOBAL_EXE, '白银之城Global')):
+            with self.subTest(saved, exe=exe):
+                self.open('国际服')
+                self.world.windows.clear()
+                self.world.processes.clear()
+                self.world.exe(f'{saved}/Launcher.exe')
+                self.manager.config['pc_full_path'] = str(self.world.exe(
+                    f'{saved}/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+                self.show(custom_button(), exe, title=title)
+                self.refuse('安装目录不符', 'region')
+
+    def test_command_line_only_uses_the_launcher_it_selected(self):
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.open(kind)
+                play = game_start.LauncherPlay()
+                selected = play.find()
+                other = replace(selected, hwnd=999)
+                self.assertIsNone(play.poll(lambda: False, expected=other))
+                self.assertEqual((play.state, play.attempted, self.mouse), ('region', False, []))
+                self.desktop.now += 2
+                self.assertEqual(play.poll(lambda: False, expected=selected), 'invoked')
+                self.assertEqual(self.mouse, [2, 4])
+
+    def test_international_title_must_match_exactly(self):
+        self.open('国际服')
+        self.world.windows[MAIN].title = '白银之城Global 更新'
+        self.refuse('没有发现', 'missing')
+
+    def test_diagnostic_covers_the_click_without_moving_the_mouse(self):
+        from src import launcher_check
+        for kind in self.KINDS:
+            with self.subTest(kind):
+                self.open(kind)
+                text = launcher_check.report()
+                self.assertIn('  通过：点击位置', text)
+                self.assertIn('启动时会用鼠标点击一次「开始游戏」。本次没有触发', text)
+                self.assertIn('助手会使用这个窗口：是', text)
+                self.assertEqual((self.mouse, self.cursor, self.button.invoked), ([], (0, 0), 0))
 
 
 @unittest.skipIf(np is None, '需要 NumPy 与 OpenCV')
@@ -1083,6 +1403,10 @@ class F10AnywhereTest(LauncherCase):
         self.probe('wait')
         super().advance(seconds)
 
+    def sleep(self, seconds):
+        self.probe('sleep')
+        super().sleep(seconds)
+
     def trace(self, owner, name, label=None):
         function = getattr(owner, name)
         inner = function.side_effect if isinstance(function, Mock) else function
@@ -1106,15 +1430,17 @@ class F10AnywhereTest(LauncherCase):
                 self.desktop.size = (960, 540)
                 self.auto = kind == 'auto resize'
         else:
-            exe = TAPTAP_EXE
-            if kind == 'standalone':
-                exe = NATIVE_EXE
+            exe, title = TAPTAP_EXE, TITLE
+            if kind in ('standalone', 'global'):
+                exe, title = (NATIVE_EXE, TITLE) if kind == 'standalone' else (GLOBAL_EXE, '白银之城Global')
                 world.exe(exe)
-                self.manager.config['pc_full_path'] = str(world.exe(
-                    'SilverPalaceLauncherCN/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+                self.game_path = self.desktop.path = str(world.exe(
+                    f'{Path(exe).parent.name}/Silver Palace/SilverPalace/Binaries/Win64/' + GAME_EXE))
+                self.manager.config['pc_full_path'] = self.game_path
+                exe = exe if kind == 'standalone' else versioned_launcher(exe)
 
             def opened():
-                self.show(custom_button(), exe)
+                self.show(custom_button(), exe, title=title)
                 rect = self.button.CurrentBoundingRectangle
                 rect.right = rect.bottom = 106
 
@@ -1127,9 +1453,9 @@ class F10AnywhereTest(LauncherCase):
         for module, names in {
                 'win32gui': ('EnumWindows', 'IsWindow', 'IsWindowVisible', 'IsIconic', 'IsWindowEnabled', 'GetAncestor',
                              'GetWindow', 'GetClassName', 'GetWindowText', 'GetForegroundWindow', 'WindowFromPoint',
-                             'GetClientRect'),
+                             'GetClientRect', 'GetCursorPos'),
                 'win32process': ('GetWindowThreadProcessId',), 'psutil': ('Process', 'process_iter'),
-                'win32api': ('GetTickCount', 'GetLastInputInfo'),
+                'win32api': ('GetTickCount', 'GetLastInputInfo', 'SetCursorPos', 'GetAsyncKeyState'),
                 'ok.util.win32_window': ('find_all_visible_windows',)}.items():
             for name in names:
                 self.trace(sys.modules[module], name)
@@ -1194,6 +1520,8 @@ class F10AnywhereTest(LauncherCase):
                 ('仍交回任务', started), ('没有取消启动', not self.ctrl.cancel_start.called),
                 ('授权未撤销', self.live._startup_target), ('尺寸保持未取消', self.window._enforced_size),
                 ('停止来源不是 F10', not self.stages()[-1].startswith('停止，来源：F10'))) if bad]
+            if self.mouse not in ([], [2, 4]):
+                problems.append(f'鼠标没有松开或重复按下 {self.mouse}')
             if problems:
                 lost.append((calls[index - 1], problems))
         self.assertEqual(lost, [], f'{len(lost)}/{len(moments)}')
@@ -1212,6 +1540,14 @@ class F10AnywhereTest(LauncherCase):
 
     def test_taptap(self):
         self.sweep('taptap', 'startfile', 'Invoke')
+        self.assertEqual(self.mouse, [])
+
+    def test_taptap_with_mouse_click(self):
+        self.enterContext(patch.object(game_start, 'CN_CUSTOM_WAY', 'click'))
+        self.sweep('taptap', 'startfile', 'SetCursorPos', 'Invoke')
+
+    def test_international_launcher(self):
+        self.sweep('global', 'signature', 'startfile', 'SetCursorPos', 'Invoke')
 
     def test_deadline_during_the_signature_check_opens_nothing(self):
         self.prepare('standalone')
@@ -2255,7 +2591,7 @@ class DiagnosticTest(LauncherCase):
         self.assertNotIsInstance(launcher_check.LauncherCheck(), game_start.LauncherPlay)
         self.assertNotIn('Invoke(', Path(launcher_check.__file__).read_text(encoding='utf-8'))
         with self.assertRaises(NotImplementedError):
-            game_start.LauncherGate()._act(None, lambda: True)
+            game_start.LauncherGate()._act(None, lambda: True, lambda: True)
         queried = []
         self.show(custom_button())
         self.button.GetCurrentPattern = lambda _: SimpleNamespace(

@@ -583,3 +583,37 @@ class EnterGameFocusTests(unittest.TestCase):
                 self.assertIsNone(h.run())
                 h.driver.click_client.assert_not_called()
                 self.assertFalse(any(e[0] == "page" for e in h.events))
+
+
+class GlobalLauncherTests(unittest.TestCase):
+    @staticmethod
+    def box(name, x, y, width=60, height=24):
+        from types import SimpleNamespace
+        return SimpleNamespace(name=name, x=x, y=y, width=width, height=height, confidence=.99)
+
+    def setUp(self):
+        self.title = [self.box("白银之城", 737, 434, 440, 106), self.box("Asia", 906, 874, 108),
+                      *(self.box(name, 1836, 258 + 100*i)
+                        for i, name in enumerate(("公告", "设置", "登出", "修复")))]
+
+    def test_global_uses_normal_title_handoff_after_transient_ocr_miss(self):
+        harness = TitleHarness()
+        harness.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        prompt = self.box("CLICK TO START", 744, 742, 432, 40)
+        state = ("other", self.title + [prompt])
+        frames = chain([state, state, ("other", [])], repeat(state))
+        with patch("src.child_session_runtime._title_screen", side_effect=frames):
+            self.assertIsNone(harness.run())
+        # 第一次按下前漏识别，须重新等待 3 秒复核才允许实际点击。
+        self.assertEqual(len(harness.clicks), 1)
+        self.assertGreaterEqual(harness.clicks[0], 6)
+        self.assertEqual(harness.driver.click_client.call_args.args[1], (960, 762))
+        self.assertEqual(harness.pages[-2:], ["reward_home", "reward_home"])
+
+    def test_global_title_without_prompt_requires_one_server_and_no_dialog(self):
+        self.title[1].name = "其他区服"
+        self.assertEqual(launcher._global_title_point(self.title), (960, 660))
+        for i in range(len(self.title)):
+            self.assertIsNone(launcher._global_title_point(self.title[:i] + self.title[i+1:]))
+        for extra in (self.box("确认", 800, 710), self.box("Europe", 910, 871)):
+            self.assertIsNone(launcher._global_title_point(self.title + [extra]))

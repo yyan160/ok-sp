@@ -344,7 +344,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     from ok.core.events import communicate
     from src.estate_live import AspectMismatch, Window, approve_start
     from pynput import keyboard
-    from src.game_start import LauncherPlay, StartError, StartLog, _error_name, is_admin, request_start
+    from src.game_start import (LauncherPlay, StartError, StartLog, _error_name, check_launch_install, is_admin,
+                                request_start)
     from src.config import VERSION
     from src.resolution import RESIZE_TO, supported_size, unsupported_reason
     from src.startup_resize import (BLOCKED, READY, RESIZE, StartupResize, auto_resize_enabled,
@@ -354,6 +355,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     locked = False
     lock = None
     play = None
+    game_path = None
     sizing = None
     explained = False
     confirmed = None
@@ -400,6 +402,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         nonlocal confirmed, reason
         if not match:
             return None
+        check_launch_install(game_path, match[3])
         changed = '游戏客户端已变化，已取消本次启动。请确认窗口后重新点击开始。'
         if confirmed and (match[0], match[3]) != (confirmed.hwnd, confirmed.path):
             raise StartError(changed, '游戏客户端已变化')
@@ -443,7 +446,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         sizing.resized(current.size, time.monotonic(), stable_for)
 
     def log_stop():
-        called = '已调用' if play and play.attempted else '未调用'
+        called = f'已{play.verb}' if play and play.attempted else '未调用'
         skipped = f'；省略重复 {log.skipped} 行' if log.skipped else ''
         log.write(f'停止，来源：{stopped_by or "未知"}；最后阶段：{log.last}；「开始游戏」{called}{skipped}')
 
@@ -501,7 +504,9 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                 raise StartError('另一个助手正在等待白银之城，未重复启动。', '另一个助手正在启动游戏')
             match = find_window()
             if match is None and not cancelled():
-                play = LauncherPlay(not_before=getattr(controller, '_oksp_last_play', -999.0) + 20, log=log)
+                game_path = manager.config.get('pc_full_path')
+                play = LauncherPlay(not_before=getattr(controller, '_oksp_last_play', -999.0) + 20,
+                                    game_path=game_path, log=log)
                 if time.monotonic() - getattr(controller, '_oksp_last_launch', -999.0) < 20:
                     message = '已发送启动请求，正在等待，未重复启动。'
                     log('20 秒内请求过打开启动器，没有重复')
@@ -513,7 +518,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                     desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
                     message = request_start(
                         desktop, lambda: psutil.process_iter(['name']), dispatch,
-                        game_path=manager.config.get('pc_full_path'),
+                        game_path=game_path,
                         open_launcher=lambda path: dispatch(path, cwd=str(path.parent)),
                     )
                     log('已请求打开启动器' if getattr(controller, '_oksp_last_launch', -999.0) >= log.began

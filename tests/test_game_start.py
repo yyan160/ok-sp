@@ -40,7 +40,10 @@ class GameStartTests(unittest.TestCase):
 
     def test_existing_game_or_launcher_is_not_started_twice(self):
         self.install()
-        for name, path in ((GAME_EXE.upper(), None), ('launcher.exe', 'D:/TapTap/PC Games/754910/taptap/Launcher.exe')):
+        for name, path in ((GAME_EXE.upper(), None),
+                           ('launcher.exe', 'D:/TapTap/PC Games/754910/taptap/Launcher.exe'),
+                           ('Launcher.exe', 'D:/SilverPalaceLauncherGlobal/Launcher.exe'),
+                           ('SilverPalaceLauncherGlobal.exe', None)):
             self.start(SimpleNamespace(info={'name': name}, exe=lambda: path))
         self.assertFalse(self.sent)
 
@@ -68,6 +71,19 @@ class GameStartTests(unittest.TestCase):
     def test_reuses_native_launcher_process_with_no_window(self):
         proc = SimpleNamespace(info={'name': 'SilverPalaceLauncherCN.exe'})
         self.assertIn('启动器', self.start(proc))
+        self.assertFalse(self.sent)
+
+    def test_missing_global_launcher_does_not_fall_back_to_taptap(self):
+        self.install()
+        root = self.desktop / 'SilverPalaceLauncherGlobal'
+        game = root / 'Silver Palace' / 'SilverPalace' / 'Binaries' / 'Win64' / GAME_EXE
+        game.parent.mkdir(parents=True)
+        game.touch()
+        dispatch = Mock()
+        with self.assertRaisesRegex(RuntimeError, '国际服安装目录'):
+            request_start(self.desktop, (), lambda url: self.sent.append(url) or True,
+                          game_path=game, open_launcher=dispatch)
+        dispatch.assert_not_called()
         self.assertFalse(self.sent)
 
     def test_protocol_error_does_not_retry(self):

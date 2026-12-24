@@ -15,7 +15,7 @@ from pathlib import Path
 import time
 
 from src import game_start
-from src.child_session_agent import LAUNCHER_EXES, LAUNCHER_TITLE
+from src.child_session_agent import LAUNCHER_TITLE
 from src.config import VERSION
 
 WAIT_SECONDS = 8
@@ -28,7 +28,7 @@ class LauncherCheck(game_start.LauncherGate):
 
     passed = False
 
-    def _act(self, prepared, confirm):
+    def _act(self, prepared, confirm, again):
         self.passed = True
         return True
 
@@ -45,7 +45,8 @@ def run_steps():
     lines = ['启动流程检查（与点击开始时相同）：']
     lines += [f'  通过：{step}' for step in (gate.steps if gate.passed else gate.steps[:-1])]
     if gate.passed:
-        return lines + ['  结论：全部通过，启动时会调用一次「开始游戏」。本次没有调用']
+        way = '用鼠标点击' if gate.way == 'click' else '调用（Invoke）'
+        return lines + [f'  结论：全部通过，启动时会{way}一次「开始游戏」。本次没有触发']
     if not gate.steps:
         return ['启动流程检查：没有进行', f'  停在：查询游戏进程（{error}）']
     why = '，'.join(part for part in (error or gate.state, gate.detail) if part)
@@ -81,7 +82,7 @@ def candidates():
             exe = Path(psutil.Process(win32process.GetWindowThreadProcessId(hwnd)[1]).exe())
         except Exception:
             exe = None
-        named = exe is not None and exe.name.casefold() in LAUNCHER_EXES
+        named = exe is not None and game_start.launcher_name(exe)
         titled = LAUNCHER_TITLE in title and bool(game_start.LAUNCHER_CLASS_RE.fullmatch(cls))
         if named or titled:
             rows.append((hwnd, title, cls, exe, named))
@@ -145,7 +146,7 @@ def report():
     for number, (hwnd, title, cls, exe, named) in enumerate(rows, 1):
         checked = game_start.trusted_native_launcher(exe) if named else False
         signed = checked is True
-        titled = LAUNCHER_TITLE in title
+        titled = game_start.launcher_title(exe, title) if exe else LAUNCHER_TITLE in title
         qt = game_start.LAUNCHER_CLASS_RE.fullmatch(cls)
         lines.append(f'窗口 {number}')
         try:

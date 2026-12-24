@@ -6,7 +6,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from src.child_session_agent import LAUNCHER_EXES, _launcher_control
+from src import game_start
+from src.child_session_agent import LAUNCHER_EXES, _launcher_control as _cn_launcher_control
 from src.config import GAME_EXE, game_window
 
 
@@ -18,6 +19,11 @@ UNINSTALL_KEY = (
 
 
 def _registered_paths():
+    yield from _paths_for_key(UNINSTALL_KEY)
+    yield from _paths_for_key(UNINSTALL_KEY.removesuffix("CN") + "Global")
+
+
+def _paths_for_key(key_name):
     import winreg
 
     folders, icons = [], []
@@ -25,7 +31,7 @@ def _registered_paths():
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
             try:
                 with winreg.OpenKey(
-                    root, UNINSTALL_KEY, 0, winreg.KEY_READ | view
+                    root, key_name, 0, winreg.KEY_READ | view
                 ) as key:
                     for name, bucket in (
                         ("InstallLocation", folders),
@@ -42,7 +48,8 @@ def _registered_paths():
             except OSError as exc:
                 LOG.warning("读取启动器注册表失败 %s", exc)
     for folder in folders:
-        for exe in ("Launcher.exe", "SilverPalaceLauncherCN.exe"):
+        names = ("Launcher.exe", "SilverPalaceLauncherCN.exe") if key_name == UNINSTALL_KEY else ("Launcher.exe",)
+        for exe in names:
             yield Path(folder.strip('"')) / exe
     for icon in icons:
         path, comma, index = icon.rpartition(",")
@@ -59,6 +66,8 @@ def _valid_path(path):
 
 def _official(path):
     # 自动发现的路径可能来自用户可写的注册表或缓存。
+    if game_start._global_launcher(path):
+        return game_start.trusted_native_launcher(path) is True
     script = """
     $ErrorActionPreference = 'Stop'
     $file = Get-Item -LiteralPath $env:SP_LAUNCHER_CHECK
@@ -146,8 +155,22 @@ def restore(hwnd):
     return False
 
 
+def _launcher_control(invoke=False):
+    # 国际服与国服启动器可能同时可见，不能让国服的 UIA 查询漏掉另一候选。
+    windows, unreadable = game_start._launcher_windows()
+    if any(w.exe.name.casefold() == game_start.GLOBAL_EXE or game_start._global_launcher(w.exe)
+           for w in windows):
+        if invoke or unreadable or len(windows) != 1 or not windows[0].titled:
+            raise RuntimeError("无法确定唯一的官方启动器，未点击")
+        return {"launcher_found": True, "global": windows[0], "hwnd": windows[0].hwnd}
+    return _cn_launcher_control(invoke=invoke)
+
+
 def start_game():
     opened = False
+    path = None
+    selected = None
+    play = game_start.LauncherPlay()
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         if game_running():
@@ -160,7 +183,23 @@ def start_game():
                 path = launcher_path()
                 subprocess.Popen([str(path)], cwd=path.parent)
                 opened = True
+        elif "global" in info:
+            from src.windows import _f10_pressed, focus_game
+            target = info["global"]
+            root = target.exe.parent if target.exe.name.casefold() == 'launcher.exe' else target.exe.parent.parent
+            if path and (not game_start._global_launcher(path) or path.parent != root):
+                raise RuntimeError("启动器安装目录不符，未点击")
+            if (selected and selected != target) or play.find() != target or _f10_pressed():
+                raise RuntimeError("启动器变化或已取消，未点击")
+            if not selected:
+                focus_game(target.hwnd)
+                opened = True
+                selected = target
+            if play.poll(lambda: _f10_pressed() or time.monotonic() >= deadline, expected=selected):
+                return
         else:
+            if selected or (path and game_start._global_launcher(path)):
+                raise RuntimeError("启动器与已选区服不符，未点击")
             opened = True
             if (
                 "hwnd" in info
@@ -216,6 +255,40 @@ def connect_task():
     raise RuntimeError("等待白银之城窗口超时，未重复点击启动器")
 
 
+def _global_title_point(boxes):
+    """按简中标题和侧栏识别。区服栏只核对布局，不匹配区服名称。"""
+    from src.child_session_runtime import TITLE_ENTRY_CENTER
+    labels = set()
+    server_labels = 0
+    prompts = []
+    for b in boxes:
+        name = ''.join(b.name.split())
+        x, y = b.x + b.width / 2, b.y + b.height / 2
+        if 1800 < x < 1910 and 210 < y < 620 and name in ('公告', '设置', '登出', '修复'):
+            labels.add(name)
+        elif (860 < x < 1060 and 850 < y < 920 and 0 < b.width <= 360 and 0 < b.height <= 50):
+            server_labels += 1
+        elif 820 < x < 1100 and 400 < y < 560 and name == '白银之城':
+            labels.add(name)
+        elif name.upper() == 'CLICKTOSTART':
+            prompts.append(b)
+        elif b.x < 1650 and b.x + b.width > 270 and b.y < 975 and b.y + b.height > 140:
+            return None
+    if server_labels > 1 or len(labels) != 5:
+        return None
+    if prompts:
+        # 区服条在提示下方；国内标题判定会把它当弹窗，独立检查提示范围。
+        if len(prompts) != 1:
+            return None
+        b = prompts[0]
+        if (b.confidence >= .9 and b.x >= 640 and b.x + b.width <= 1280
+                and 580 < b.y and b.y + b.height < 840 and b.width >= 100 and b.height >= 12):
+            return (round(b.x + b.width / 2), round(b.y + b.height / 2))
+        return None
+    # 提示未出现时，仍需看到唯一的区服栏，避免把加载过程当作可唤醒的标题。
+    return TITLE_ENTRY_CENTER if server_labels else None
+
+
 def enter_game(interaction, task, *, already_running):
     from src.child_session_runtime import (
         TITLE_ENTRY_CENTER,
@@ -232,6 +305,22 @@ def enter_game(interaction, task, *, already_running):
     )
 
     driver = interaction.foreground_input()
+    international = game_start._global_install(getattr(getattr(driver, 'identity', None), 'path', None))
+
+    def title_target(frame):
+        if international:
+            from src.child_session_runtime import _title_screen
+            state, boxes = _title_screen(frame, task)
+            return _global_title_point(boxes) if state == 'other' else None
+        return TITLE_ENTRY_CENTER if _title_entry_snapshot(frame, task) else None
+
+    class TitleChanged(Exception):
+        """国际服标题特效造成短暂漏识别，按下前重新等待。"""
+
+    def matches(frame):
+        current = title_target(frame)
+        return current and max(abs(a - b) for a, b in zip(current, point)) <= 8
+
     try:
         deadline = time.monotonic() + TITLE_LOAD_TIMEOUT
         previous = None
@@ -247,7 +336,9 @@ def enter_game(interaction, task, *, already_running):
 
         def guard():
             driver.check()
-            if not _title_entry_snapshot(next_frame(), task):
+            if not matches(next_frame()):
+                if international:
+                    raise TitleChanged
                 raise RuntimeError("登录画面已变化，取消点击")
 
         def still_bound():
@@ -277,7 +368,7 @@ def enter_game(interaction, task, *, already_running):
                 frame = next_frame()
                 # 游戏已运行时，仅在标题页进入登录流程。
                 if already_running:
-                    if not _title_entry_snapshot(frame, task):
+                    if not title_target(frame):
                         return
                     already_running = False
                 page = _task_start_page(frame, task)
@@ -290,18 +381,20 @@ def enter_game(interaction, task, *, already_running):
                     not page
                     and attempts < 2
                     and time.monotonic() >= retry_at
-                    and _title_entry_snapshot(frame, task)
+                    and (point := title_target(frame))
                 ):
                     task.log_info("识别到标题页，等待 3 秒复核")
                     task.sleep(3)
                     driver.check()
-                    if not _title_entry_snapshot(next_frame(), task):
+                    if not matches(next_frame()):
                         continue
                     # 前台输入只在按下鼠标前抛出 WindowTemporarilyBlocked（LiveInput 的
                     # check/clickable/遮挡检查，ok-script 的 click 先调 clickable 再按下），
                     # 此时未发出点击，不计次。按下后的其他异常直接抛出，不会补点。
                     try:
-                        driver.click_client("title_entry", TITLE_ENTRY_CENTER, guard)
+                        driver.click_client("title_entry", point, guard)
+                    except TitleChanged:
+                        continue
                     except WindowTemporarilyBlocked:
                         task.log_info("进入点击前失焦或被遮挡，未发出点击")
                         raise

@@ -1,4 +1,4 @@
-"""只从已核验的官方国服入口启动。不直接执行游戏客户端或读取进程命令行。"""
+"""只从已核验的官方入口启动。不直接执行游戏客户端或读取进程命令行。"""
 from dataclasses import dataclass
 import logging
 import os
@@ -14,6 +14,12 @@ TAPTAP_URL = ('taptap://taptap.com/app?app_id=754910&auto_launch=true'
               '&ch_src=desktop---&game_type=pc&platform=pc')
 
 PLAY_LABEL, PLAY_CLASS = '开始游戏', 'GameStatusButton'
+# 国服自定义 GameStatusButton 的触发方式：'invoke' 用 UI Automation 调用，'click' 用与国际服相同的受保护鼠标点击。
+# 由维护者按实机日志决定（#227），改这一处即可。标准按钮总是用 invoke，国际服自定义控件总是用 click。
+CN_CUSTOM_WAY = 'invoke'
+GLOBAL_ROOT = 'silverpalacelauncherglobal'
+GLOBAL_EXE = GLOBAL_ROOT + '.exe'
+GLOBAL_TITLE = '白银之城Global'
 # Qt 主窗口类名含 Qt 版本号，独立版实测为 Qt693QWindowOwnDCIcon。菜单、提示等小窗口不带 Icon。
 QT_TOOLTIP_RE = re.compile(r'Qt\d+QWindowToolTip')
 LAUNCHER_CLASS_RE = re.compile(r'Qt\d+QWindow\w*Icon')
@@ -41,11 +47,15 @@ def native_launcher(game_path):
         return None
     try:
         game = Path(game_path).resolve(strict=True)
-        suffix = ('silverpalacelaunchercn', 'silver palace', 'silverpalace',
-                  'binaries', 'win64', GAME_EXE.casefold())
+        suffix = ('silver palace', 'silverpalace', 'binaries', 'win64', GAME_EXE.casefold())
         if not game.is_file() or tuple(p.casefold() for p in game.parts[-len(suffix):]) != suffix:
             return None
-        launcher = game.parents[4] / 'Launcher.exe'
+        root = game.parents[len(suffix) - 1]
+        if root.name.casefold() not in ('silverpalacelaunchercn', GLOBAL_ROOT):
+            return None
+        if _global_install(game_path) != (root.name.casefold() == GLOBAL_ROOT):
+            return None
+        launcher = root / 'Launcher.exe'
         if launcher.is_file() and launcher.resolve(strict=True) == launcher:
             return launcher
     except (OSError, RuntimeError, ValueError):
@@ -53,12 +63,51 @@ def native_launcher(game_path):
     return None
 
 
+def _global_install(game_path):
+    return bool(game_path) and GLOBAL_ROOT in str(game_path).replace('\\', '/').casefold().split('/')
+
+
+def check_launch_install(saved, actual):
+    """冷启动期间 OK 会刷新设备路径，用启动前的记录防止串服。"""
+    if saved and (_global_install(saved) or _global_install(actual)):
+        if not actual or os.path.normcase(os.path.normpath(saved)) != os.path.normcase(os.path.normpath(actual)):
+            raise StartError('游戏窗口与启动前的安装目录不符，已取消启动。请确认客户端后重新连接。', '游戏窗口与安装目录不符')
+
+
+def _global_launcher(path):
+    if path.name.casefold() == GLOBAL_EXE:
+        return (path.parent.parent.name.casefold() == GLOBAL_ROOT
+                and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', path.parent.name) is not None)
+    return path.name.casefold() == 'launcher.exe' and path.parent.name.casefold() == GLOBAL_ROOT
+
+
+def launcher_name(exe):
+    return exe.name.casefold() in LAUNCHER_EXES or exe.name.casefold() == GLOBAL_EXE
+
+
+def launcher_title(exe, title):
+    """标题是否属于这个启动器。国际服须完全一致，国服只要含游戏名。"""
+    if exe.name.casefold() == GLOBAL_EXE or _global_launcher(exe):
+        return title.strip() == GLOBAL_TITLE
+    return LAUNCHER_TITLE in title
+
+
 def trusted_native_launcher(launcher):
     """让 Windows 校验 Authenticode，并核对已确认的发行者。没能完成核验（超时、命令出错）时返回 None。"""
+    if _global_launcher(launcher):
+        identity = (
+            r"$s.SignerCertificate.Subject -match '^CN=ELEMENTA GAMES PTE\. LTD\.,.* SERIALNUMBER=202027011D(,|$)' "
+            " -and $file.VersionInfo.ProductName -eq 'SilverPalaceGlobal Launcher' "
+            "-and $file.VersionInfo.OriginalFilename -eq $file.Name"
+        )
+    elif launcher.name.casefold() == GLOBAL_EXE:
+        return False
+    else:
+        identity = "$s.SignerCertificate.Subject -match '^CN=上海乐元素世界科技有限公司(,|$)'"
     script = (
-        "try { $s = Get-AuthenticodeSignature -LiteralPath $env:OKSP_LAUNCHER_TO_VERIFY -ErrorAction Stop; "
-        "if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match "
-        "'^CN=上海乐元素世界科技有限公司(,|$)') { exit 0 }; exit 1 } catch { exit 2 }"
+        "try { $file = Get-Item -LiteralPath $env:OKSP_LAUNCHER_TO_VERIFY -ErrorAction Stop; "
+        "$s = Get-AuthenticodeSignature -LiteralPath $file.FullName -ErrorAction Stop; "
+        f"if ($s.Status -eq 'Valid' -and {identity}) {{ exit 0 }}; exit 1 }} catch {{ exit 2 }}"
     )
     powershell = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
     # 仅清理子进程的模块搜索路径；PowerShell 7 的模块不能交给系统 Windows PowerShell。
@@ -95,7 +144,7 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
         name = (proc.info.get('name') or '').casefold()
         if name == GAME_EXE.casefold():
             return '检测到游戏进程，等待游戏窗口。'
-        if name == 'silverpalacelaunchercn.exe':
+        if name in ('silverpalacelaunchercn.exe', GLOBAL_EXE):
             return '官方启动器已在运行。请在启动器完成启动、登录或更新。'
         if name == 'launcher.exe':
             try:
@@ -104,7 +153,8 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
                 # psutil.NoSuchProcess / AccessDenied 都可能发生；不依赖 psutil 类型，无法核对时按启动器已运行处理。
                 path = ''
             if not path or path.endswith(('/pc games/754910/taptap/launcher.exe',
-                                          '/silverpalacelaunchercn/launcher.exe')):
+                                          '/silverpalacelaunchercn/launcher.exe',
+                                          f'/{GLOBAL_ROOT}/launcher.exe')):
                 return '启动器已在运行。请在启动器完成启动、登录或更新。'
     if launcher is not None:
         if trusted is None:
@@ -115,6 +165,8 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
         if not open_launcher(launcher):
             raise StartError('Windows 未接受启动器请求，请从官方入口打开游戏后重试。', '打开启动器的请求未被接受')
         return '已请求打开白银之城官方启动器。登录或更新请在启动器处理。'
+    if _global_install(game_path):
+        raise StartError('无法核对国际服安装目录，未启动。请从国际服官方启动器打开游戏后重试。', '无法核对国际服安装目录')
     if not desktop or not validate_shortcut(Path(desktop) / '白银之城.url'):
         raise StartError('未找到可核验的官方启动入口。请先从官方启动器进入游戏一次，助手会连接现有窗口。',
                          '没有可用的 TapTap 桌面快捷方式')
@@ -157,12 +209,12 @@ def _launcher_windows():
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             process = psutil.Process(pid)
             exe = Path(process.exe()).resolve(strict=True)
-            if exe.name.casefold() not in LAUNCHER_EXES:
+            if not launcher_name(exe):
                 return True
             stat = exe.stat()
             found.append(LauncherWindow(hwnd, pid, process.create_time(), exe,
                                         (stat.st_ino, stat.st_size, stat.st_mtime_ns),
-                                        bool(win32gui.GetWindow(hwnd, 4)), LAUNCHER_TITLE in title))
+                                        bool(win32gui.GetWindow(hwnd, 4)), launcher_title(exe, title)))
         except (OSError, ValueError, RuntimeError, psutil.Error, pywintypes.error):
             if LAUNCHER_TITLE in title:
                 unreadable.append(hwnd)
@@ -374,6 +426,7 @@ def label_visible(control, automation, api):
 
 # 等待期间的状态与说明。{} 处填按钮当前文字。
 STATES = {
+    'region': '当前启动器与保存的游戏安装目录不符。请手动打开目标客户端后重新连接。',
     'missing': '没有发现白银之城官方启动器。请确认 TapTap 已登录并打开了启动器，或手动打开启动器。',
     'untrusted': '启动器的签名未通过核验，没有操作。请从官方入口打开启动器，手动点击「开始游戏」。',
     'unchecked': '没能完成启动器的签名核验，没有操作。助手会再检查几次，也可以手动点击「开始游戏」。',
@@ -386,6 +439,7 @@ STATES = {
     'label': '启动器已打开，但还不能开始游戏，按钮当前显示「{}」。请在启动器处理。',
     'disabled': '启动器已打开，但「开始游戏」按钮暂时不可用。请查看启动器的提示。',
     'changed': '启动器窗口刚有变化，正在重新检查。',
+    'click_refused': '没能点击「开始游戏」：鼠标被移动、有按键或按钮被挡住。请先不要动键鼠，或手动点击。',
     'interrupted': '检查启动器时已到时限或被取消，没有点击「开始游戏」。',
     'covered': '启动器的「开始游戏」按钮被遮挡或不在屏幕内。请移开挡住它的窗口。',
     'no_invoke': '启动器的「开始游戏」按钮不支持自动点击。请手动点击。',
@@ -394,7 +448,7 @@ STATES = {
     'running': '游戏进程已启动，但还没有出现可用的游戏窗口。若游戏已最小化，请还原。',
     'closed': '游戏启动后又关闭了。没有重复点击，请查看启动器的提示，处理后重新点击开始。',
     'invoked': '已点击「开始游戏」，但没有出现游戏窗口。没有重复点击，请查看启动器的提示。',
-    'no_effect': '已调用「开始游戏」，但按钮文字没有变化，也没有出现游戏进程。没有重复点击，请手动点击「开始游戏」。',
+    'no_effect': '已点击「开始游戏」，但按钮文字没有变化，也没有出现游戏进程。没有重复点击，请手动点击「开始游戏」。',
     'reverted': '已点击「开始游戏」，启动器有过变化但又恢复，没有出现游戏窗口。没有重复点击，请查看启动器的提示。',
     'after_popup': '已点击「开始游戏」，启动器出现了弹窗或其他窗口。没有重复点击，请在启动器处理。',
     'after_background': '已点击「开始游戏」，启动器已不在前台，也没有出现游戏窗口。没有重复点击，请切到启动器查看。',
@@ -418,6 +472,13 @@ AFTER_CALL = {
     'after_unknown': '调用已返回，有情况读不到，不能判断有没有效果',
     'invoked': '调用已返回，启动器有变化，等待游戏进程', 'uncertain': '调用结果不明，等待游戏进程',
 }
+# 共用点击函数按下前拒绝的原因。
+CLICK_REFUSED = {
+    'launcher window is not in front': '点击前启动器不在前台', 'launcher start button is covered': '点击前按钮被挡住',
+    'F10 pressed, launcher click cancelled': '点击前按下 F10', 'manual key/button pressed': '点击前有手动按键',
+    'cursor did not land on launcher start button': '鼠标没有停在按钮上',
+}
+CLICK_RETRY = 5.0  # 没有按下时隔几秒再试，不与玩家争抢鼠标
 SIGNATURE_CHECKS, SIGNATURE_RETRY = 4, 10.0  # 核验没能完成时，隔 10 秒再查，一次启动最多查 4 次
 
 
@@ -487,7 +548,9 @@ class LauncherGate:
 
     steps 是本轮已开始的检查，最后一项就是停下的地方。启动流程和只读诊断共用这里的筛选与复核。"""
 
-    def __init__(self):
+    def __init__(self, game_path=None):
+        self.game_path = game_path  # 启动前保存的客户端路径，用来防止串服
+        self.way = 'invoke'         # 本轮的触发方式：'invoke' 或 'click'
         self.state, self.label, self.detail = 'missing', '', ''
         self.steps = []
         self.target = None  # 最近一轮核验的启动器窗口
@@ -495,12 +558,20 @@ class LauncherGate:
         self._signed = {}
         self._seen = None
 
-    def _prepare(self, pattern, api):
-        """最后复核之前要做的慢操作，结果交给 _act。只读诊断没有。"""
+    def _prepare(self, means, api):
+        """最后复核之前要做的慢操作，结果交给 _act。means 是通用接口或点击位置。只读诊断没有。"""
 
-    def _act(self, prepared, confirm):
-        """全部通过后执行，返回是否已执行。confirm 是紧挨着执行的最后核对。"""
+    def _act(self, prepared, confirm, again):
+        """全部通过后执行，返回是否已执行。
+
+        confirm 是紧挨着执行的最后核对，只用很快的查询。again 重新读取按钮，用于移动鼠标之后、按下之前。"""
         raise NotImplementedError
+
+    def _way(self, button, target, api):
+        """标准按钮用 Invoke。自定义控件：国际服用实机验证过的鼠标点击，国服由 CN_CUSTOM_WAY 决定。"""
+        if button.CurrentControlType == api.UIA_ButtonControlTypeId:
+            return 'invoke'
+        return 'click' if _global_launcher(target.exe) else CN_CUSTOM_WAY
 
     @property
     def reason(self):
@@ -538,6 +609,11 @@ class LauncherGate:
         # 同一进程的其他窗口（登录、更新等）标题不一定含游戏名，也算弹窗。
         if target.owned or sum((window.pid, window.started) == (target.pid, target.started) for window in windows) > 1:
             return self._wait('popup', detail='启动器还有其他窗口')
+        if self.game_path and (_global_install(self.game_path) or _global_launcher(target.exe)):
+            expected = native_launcher(self.game_path)
+            if (not expected or not _global_launcher(expected) or not _global_launcher(target.exe)
+                    or _install_folder(target.exe) != expected.parent):
+                return self._wait('region')
         return target
 
     def _in_front(self, target):
@@ -552,13 +628,15 @@ class LauncherGate:
             return True
         return False
 
-    def check(self, stop):
-        """核验一轮。返回 True 表示全部通过并已执行 _act。"""
+    def check(self, stop, expected=None):
+        """核验一轮。返回 True 表示全部通过并已执行 _act。expected 为命令行已选定的启动器，换了就停。"""
         self.steps = []
         self._at('启动器签名和窗口身份')
         target = self.find()
         if target is None:
             return False
+        if expected is not None and target != expected:
+            return self._wait('region')
         self.target = target
         self._at('前台')
         if not self._in_front(target):
@@ -576,11 +654,18 @@ class LauncherGate:
         if button is None or not self._ready(root, button, automation, api, target, self._at):
             return False
         self.control = f'控件类型 {button.CurrentControlType}，类名 {(button.CurrentClassName or "无")[:40]}'
-        self._at('Invoke 接口')
-        pattern = button.GetCurrentPattern(api.UIA_InvokePatternId)
-        if not pattern or not pattern.QueryInterface(api.IUIAutomationInvokePattern):
-            return self._wait('no_invoke')
-        prepared = self._prepare(pattern, api)
+        self.way = self._way(button, target, api)
+        if self.way == 'click':
+            self._at('点击位置')
+            means = self._point(root, button, automation, api)
+            if not means:
+                return False
+        else:
+            self._at('Invoke 接口')
+            means = button.GetCurrentPattern(api.UIA_InvokePatternId)
+            if not means or not means.QueryInterface(api.IUIAutomationInvokePattern):
+                return self._wait('no_invoke')
+        prepared = self._prepare(means, api)
         # 以下到 _act 之间不能再加慢操作：期间的 F10、取消或失焦会漏掉。
         # 调用前全部重查：按钮文字未变、没有弹窗、未被遮挡，启动器窗口没有增减或变化，游戏未启动，仍在前台。
         self._at('调用前复核')
@@ -590,15 +675,40 @@ class LauncherGate:
             return self._wait('changed')
         if not self._confirm(target, stop):
             return False
-        return self._act(prepared, lambda: self._confirm(target, stop))
 
-    def _confirm(self, target, stop):
-        """游戏未启动，仍是同一个窗口和进程，位于前台，没有停止请求。越快变化的越靠后查。"""
+        def again():
+            if _launcher_windows() != self._seen:
+                return self._wait('changed')
+            if not self._ready(root, button, automation, api, target):
+                return False
+            point = self._point(root, button, automation, api)  # 最后读文字和位置，之后只剩很快的查询
+            if point and point != means:
+                return self._wait('changed', detail='按钮位置有变化')
+            return bool(point)
+        return self._act(prepared, lambda point=None: self._confirm(target, stop, point), again)
+
+    def _point(self, root, button, automation, api):
+        """鼠标点击的位置。比 Invoke 更严：只能有一个 GameStatusButton 和一处「开始游戏」文字。"""
+        from src.child_session_agent import _launcher_button_center, _launcher_button_status
+        related = play_controls(root, automation, api)
+        if (sum(control.CurrentClassName == PLAY_CLASS for control in related) != 1
+                or sum((control.CurrentName or '').strip() == PLAY_LABEL for control in related) > 1):
+            return self._wait('no_button', detail='「开始游戏」控件或文字不唯一')
+        status, rect = _launcher_button_status(button, automation, api)
+        if status != PLAY_LABEL:
+            return self._wait('no_button', detail='按钮直属文字不是「开始游戏」')
+        return _launcher_button_center(rect)
+
+    def _confirm(self, target, stop, point=None):
+        """游戏未启动，仍是同一个窗口和进程，鼠标在位，位于前台，没有停止请求。越快变化的越靠后查。"""
+        import win32gui
         import win32process
         if _game_process_present():
             return self._wait('running')
         if win32process.GetWindowThreadProcessId(target.hwnd)[1] != target.pid:
             return self._wait('changed')
+        if point and tuple(win32gui.GetCursorPos()) != point:
+            return self._wait('click_refused', detail='点击前鼠标被移开')
         if not self._in_front(target):
             return False
         if stop():
@@ -666,8 +776,8 @@ class LauncherGate:
 class LauncherPlay(LauncherGate):
     """每次点击助手的开始最多调用一次「开始游戏」。"""
 
-    def __init__(self, not_before=0.0, log=lambda text, important=False: None):
-        super().__init__()
+    def __init__(self, not_before=0.0, *, game_path=None, log=lambda text, important=False: None):
+        super().__init__(game_path)
         self.attempted = False
         self.log = log
         self._outcome = ''
@@ -697,18 +807,22 @@ class LauncherPlay(LauncherGate):
         except Exception:
             return False  # request_start 仍会按进程检查
 
-    def poll(self, stop):
+    @property
+    def verb(self):
+        return '点击' if self.way == 'click' else '调用'
+
+    def poll(self, stop, *, expected=None):
         """未就绪时可以反复调用。只有真正调用过按钮才返回 'invoked' 或 'uncertain'。"""
         now = time.monotonic()
         if now < self._next_poll:
             return None
         self._next_poll = now + 1.0
-        result = self._poll(stop)
+        result = self._poll(stop, expected)
         if not result:  # 调用的几步在发生时已写入
             self._report()
         return result
 
-    def _poll(self, stop):
+    def _poll(self, stop, expected=None):
         error = ''
         try:
             present = _game_process_present()
@@ -722,7 +836,7 @@ class LauncherPlay(LauncherGate):
                 return self._wait('running')
             if self.attempted:
                 return self._after()
-            if not self.check(stop):
+            if not self.check(stop, expected):
                 return None
             self._outcome = 'invoked'
         except Exception as exc:
@@ -733,24 +847,47 @@ class LauncherPlay(LauncherGate):
                 return self._unread(f'检查出错 {error}')  # 点击结果早已记下，这次只是查看失败
             self._outcome = 'uncertain'  # 报错时也可能已送达，绝不再点第二次
         took = f'用时 {time.monotonic() - self._called_at:.2f} 秒'
-        self.log(f'「开始游戏」调用已正常返回（{took}）' if self._outcome == 'invoked'
-                 else f'「开始游戏」调用报错，结果不明，不再调用：{error}（{took}）', True)
+        done = '点击已发出' if self.way == 'click' else '调用已正常返回'
+        self.log(f'「开始游戏」{done}（{took}）' if self._outcome == 'invoked'
+                 else f'「开始游戏」{self.verb}报错，结果不明，不再{self.verb}：{error}（{took}）', True)
         self._wait(self._outcome)
         return self._outcome
 
-    def _prepare(self, pattern, api):
+    def _prepare(self, means, api):
         self._before = _visible_windows(), _children(self.target.pid)
-        return pattern.QueryInterface(api.IUIAutomationInvokePattern)
+        return means if self.way == 'click' else means.QueryInterface(api.IUIAutomationInvokePattern)
 
-    def _act(self, prepared, confirm):
-        self.log(f'检查全部通过，进入「开始游戏」调用（{self.control}）', True)
-        if not confirm():  # 写日志期间也可能按下 F10、取消或失焦
-            self.log('最后核对未通过，没有调用「开始游戏」', True)
+    def _act(self, prepared, confirm, again):
+        self.log(f'检查全部通过，进入「开始游戏」{"鼠标点击" if self.way == "click" else "调用"}（{self.control}）', True)
+        # 写日志期间也可能按下 F10、取消或失焦
+        if not confirm() or self.way == 'click' and not self._click(prepared, confirm, again):
+            self.log(f'最后核对未通过，没有{self.verb}「开始游戏」', True)
             return False
-        self.attempted = True
-        self._called_at = time.monotonic()
+        if self.way == 'click':
+            return True
+        self._record()
         prepared.Invoke()
         return True
+
+    def _record(self):
+        """紧挨着触发之前记下：之后无论结果如何都不再触发。"""
+        self.attempted = True
+        self._called_at = time.monotonic()
+        return True
+
+    def _click(self, point, confirm, again):
+        """与国际服、子会话共用的鼠标点击。移动后重新读取按钮，按下前最后核对，按下后总会松开。"""
+        from src.child_session_agent import _click_launcher_button
+        try:
+            _click_launcher_button(self.target.hwnd, point, before_down=again,
+                                   confirm=lambda: confirm(point) and self._record())
+        except RuntimeError as exc:
+            if self.attempted:
+                raise
+            self._wait('click_refused', detail=CLICK_REFUSED.get(str(exc), '点击前检查未通过'))
+        if not self.attempted:
+            self._next_poll = time.monotonic() + CLICK_RETRY
+        return self.attempted
 
     def _unread(self, detail):
         self._misses += 1
@@ -886,7 +1023,7 @@ class LauncherPlay(LauncherGate):
             exe, started = Path(process.exe()).resolve(), process.create_time()
             if folder and folder in exe.parents or process.ppid() == target.pid and started >= target.started:
                 return True
-            if not titled or exe.name.casefold() not in LAUNCHER_EXES:
+            if not titled or not launcher_name(exe):
                 return False
             stat = exe.stat()
             return self._trusted(LauncherWindow(
@@ -915,6 +1052,8 @@ class LauncherPlay(LauncherGate):
             f'尚未调用，停在「{self.steps[-1] if self.steps else "启动器签名和窗口身份"}」：{self.state}')
         if self.state == 'reverted':
             text = f'调用后有过变化（{"、".join(self._reactions)}），现在又恢复'
+        if self.attempted and self.way == 'click':
+            text = text.replace('调用已返回', '点击已发出').replace('调用', '点击')
         extra = '，'.join(part for part in (
             self.label and f'按钮显示「{self.label}」', self.detail, self.attempted and _idle()) if part)
         self.log(text + (f'（{extra}）' if extra else ''))

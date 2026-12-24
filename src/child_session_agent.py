@@ -367,7 +367,27 @@ def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=No
     return launchers
 
 
-def _click_launcher_button(hwnd, point):
+def _launcher_button_status(button, uia, api):
+    """Qt GameStatusButton 的文字在直接子控件上，矩形为屏幕坐标。"""
+    children = button.FindAll(api.TreeScope_Children, uia.CreateTrueCondition())
+    labels = []
+    for index in range(children.Length):
+        try:
+            name = (children.GetElement(index).CurrentName or "").strip()
+            if name:
+                labels.append(name)
+        except Exception:
+            pass
+    rect = button.CurrentBoundingRectangle
+    return " ".join(labels), rect
+
+
+def _launcher_button_center(rect):
+    return ((int(rect.left) + int(rect.right)) // 2,
+            (int(rect.top) + int(rect.bottom)) // 2)
+
+
+def _click_launcher_button(hwnd, point, *, before_down=None, confirm=None):
     import win32api
     import win32con
     import win32gui
@@ -383,22 +403,29 @@ def _click_launcher_button(hwnd, point):
         if down:
             raise RuntimeError("manual key/button pressed")
 
-    if win32gui.IsIconic(hwnd):
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-    win32gui.BringWindowToTop(hwnd)
-    if win32gui.GetForegroundWindow() != hwnd:
-        win32gui.SetForegroundWindow(hwnd)
-    time.sleep(0.35)
+    # 普通桌面的 LauncherPlay 要求窗口已经在前台，不在失焦后抢回窗口。
+    if before_down is None:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        win32gui.BringWindowToTop(hwnd)
+        if win32gui.GetForegroundWindow() != hwnd:
+            win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.35)
     check_target()
     win32api.SetCursorPos(point)
     time.sleep(0.15)
+    if before_down is not None and not before_down():
+        return
     if tuple(win32gui.GetCursorPos()) != point:
         raise RuntimeError("cursor did not land on launcher start button")
     check_target()
     user32 = ctypes.windll.user32
-    user32.mouse_event(0x0002, 0, 0, 0, 0)
+    # 紧挨着按下的最后核对，须在上面的键盘和遮挡检查之后。
+    if confirm is not None and not confirm():
+        return
     try:
+        user32.mouse_event(0x0002, 0, 0, 0, 0)
         time.sleep(0.08)
     finally:
         user32.mouse_event(0x0004, 0, 0, 0, 0)
@@ -436,18 +463,7 @@ def _launcher_control_on_sta(invoke=False):
             return {"ok": False, "launcher_found": True, "hwnd": hwnd,
                     "launcher_exe": exe, "launcher_title": title,
                     "invoked": False, "reason": "start button not found"}
-        rect = button.CurrentBoundingRectangle
-        labels = []
-        children = button.FindAll(
-            uia_module.TreeScope_Children, uia.CreateTrueCondition())
-        for index in range(children.Length):
-            try:
-                name = (children.GetElement(index).CurrentName or "").strip()
-                if name:
-                    labels.append(name)
-            except Exception:
-                pass
-        status = " ".join(labels).strip()
+        status, rect = _launcher_button_status(button, uia, uia_module)
         startable = status.casefold() in LAUNCHER_START_LABELS
         result = {"ok": True, "launcher_found": True, "hwnd": hwnd,
                   "launcher_exe": exe, "launcher_title": title,
@@ -467,8 +483,7 @@ def _launcher_control_on_sta(invoke=False):
                 return result
         except Exception:
             pass
-        point = ((int(rect.left) + int(rect.right)) // 2,
-                 (int(rect.top) + int(rect.bottom)) // 2)
+        point = _launcher_button_center(rect)
         result["point"] = [point[0], point[1]]
         try:
             _click_launcher_button(hwnd, point)
