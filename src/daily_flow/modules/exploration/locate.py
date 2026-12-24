@@ -122,6 +122,23 @@ class Fix:
 SCOUTED = 64  # 全图初筛保留的候选数；少了会漏掉相似街区，见 tasks/188-explore-locate
 
 
+RELIEF = 6.0        # 纹理图的平滑尺度（裁图像素）
+RELIEF_AGREE = 8.0  # 纹理图与原图给出的位置最多相差几个地图像素
+
+
+def relief(image, sigma, strip=1024):
+    """只留局部纹理：减去周围平均亮度，再按周围起伏归一。小地图半透明时，透出的场景多是大片明暗，会因此变弱。"""
+    margin = ceil(10 * sigma)
+    out = np.empty_like(image)
+    for y in range(0, image.shape[0], strip):  # 分条计算，整张地图不必同时转成浮点
+        top = max(0, y - margin)
+        part = image[top:y + strip + margin].astype(np.float32)
+        part -= cv2.GaussianBlur(part, (0, 0), sigma)
+        part /= np.sqrt(cv2.GaussianBlur(part * part, (0, 0), 2 * sigma)) + 4
+        out[y:y + strip] = np.clip(128 + 40 * part[y - top:y - top + strip], 0, 255)
+    return out
+
+
 def _disc_sum(window, mask):
     return cv2.matchTemplate(window, mask, cv2.TM_CCORR)
 
@@ -145,7 +162,7 @@ def usable_crop(crop, spec):
 class Matcher:
     """先在缩小的地图上找候选，再逐个细化。全图搜索和局部跟踪用同一套逻辑，只是搜索范围不同。"""
 
-    def __init__(self, ground, spec, rules=Rules()):
+    def __init__(self, ground, spec, rules=Rules(), textured=True):
         if not isinstance(ground, np.ndarray) or ground.ndim != 2 or ground.dtype != np.uint8:
             raise ValueError('地图须为 8 位灰度图')
         self.spec, self.rules = spec, rules
@@ -161,6 +178,7 @@ class Matcher:
         self.angles = self._turns(self.coarse)
         self.step = 360 / len(self.angles) if spec.rotates else 0.0
         self.scout_angles = self._turns(self.scout)
+        self._textured = Matcher(relief(ground, RELIEF * spec.scale), spec, rules, False) if textured else None
 
     def _factor(self, wanted):
         f = 1
@@ -368,11 +386,21 @@ class Matcher:
         """crop 为以小地图中心为中心的正方形裁图（灰度或 BGR，不修改）。
 
         给出 near、radius 时，位置须在 radius 内，但会一并查到 surround 之外：附近有相似处就不接受。"""
-        rules, spec = self.rules, self.spec
-        if not usable_crop(crop, spec):
+        if not usable_crop(crop, self.spec):
             raise ValueError('裁图须为 8 位灰度或 BGR 正方形，且不小于小地图可用区域')
         if crop.ndim == 3:
             crop = cv2.cvtColor(crop[..., :3], cv2.COLOR_BGR2GRAY)
+        match = self._locate(crop, near, radius)
+        if self._textured is None or match.reason not in ('no_match', 'ambiguous', 'covered') or not match.position:
+            return match
+        # 原图分不清时再比纹理。纹理图自己须满足全部条件，且与原图的最佳候选是同一处，才采用。
+        second = self._textured._locate(relief(crop, RELIEF), near, radius)
+        same = second.ok and hypot(second.position[0] - match.position[0],
+                                   second.position[1] - match.position[1]) <= RELIEF_AGREE
+        return second if same else match
+
+    def _locate(self, crop, near, radius):
+        rules, spec = self.rules, self.spec
         crop = crop.astype(np.float32)
         yy, xx = np.mgrid[:crop.shape[0], :crop.shape[1]] - (crop.shape[0] - 1) / 2
         r = np.hypot(xx, yy)

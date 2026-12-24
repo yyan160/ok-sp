@@ -5,6 +5,9 @@
   python -I tools/explore_replay.py run 录像.mp4 --pack 数据包目录 --client 0 0 1920 1080 \\
       --center X Y --scale S --outer R --inner r --assume-ground [--truth 参考点.csv]
 
+  python -I tools/explore_replay.py calibrate 录像.mp4 --pack 数据包目录 --client 0 0 1920 1080 --near X Y
+
+calibrate 由录像测出小地图的中心、半径、比例和是否转动，测不清的写「无法判断」。
 小地图的位置和 scale、outer、inner、是否转动须由录像测得，没有默认值。
 """
 import argparse
@@ -14,16 +17,21 @@ import math
 from pathlib import Path
 import sys
 
+import cv2
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.daily_flow.modules.exploration import locate, pack as packs, replay  # noqa: E402
+from src.daily_flow.modules.exploration import calibrate, locate, pack as packs, replay  # noqa: E402
 from tools.offline_replay import ReplayError, open_material, select  # noqa: E402
 
 SYNTHETIC = '合成小地图由同一张地图裁出，只反映算法，不代表游戏内的定位效果'
 UNCHECKED = '小地图参数由使用者给出；没有参考点时，已确认只表示与地图吻合，不能说明位置正确'
+CALIBRATED = '各项由录像与大地图比对得出，写明依据；无法判断的项不给猜测值。只说明小地图的样子，不是移动许可'
 MATCH_SECONDS = 0.05
+CALIBRATE_SECONDS = 0.2   # 校准时相邻两张画面至少相隔多久
+CALIBRATE_FRAMES = 400
 
 
 def read_truth(path):
@@ -65,28 +73,65 @@ def material_samples(frames, center, outer, truth, floor):
                             near[1] if known else None, floor, known)
 
 
+def calibration_samples(frames, near, within):
+    """裁出大致位置附近的灰度方块，贴边时整体移回画面内。返回 (左上角, [(时间, 裁图)])。"""
+    size = 2 * within + 1
+    if not 40 <= within <= 400:
+        raise ReplayError('--within 须为 40～400')
+    if not (0 <= near[0] < 1920 and 0 <= near[1] < 1080):
+        raise ReplayError('--near 超出画面')
+    x, y = min(max(near[0] - within, 0), 1920 - size), min(max(near[1] - within, 0), 1080 - size)
+    samples = []
+    for _, stamp, frame in frames:
+        if samples and stamp - samples[-1][0] < CALIBRATE_SECONDS - 1e-6:
+            continue
+        crop = frame[y:y + size, x:x + size]
+        samples.append((stamp, cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop.copy()))
+        if len(samples) > CALIBRATE_FRAMES:
+            raise ReplayError('素材过长，请用 --start、--end 选出一分钟以内')
+    return (x, y), samples
+
+
+def calibrated(result, origin):
+    unknown = '无法判断'
+    center = result.center and [round(result.center[0] + origin[0]), round(result.center[1] + origin[1])]
+    values = {'center': center, 'outer': result.outer, 'inner': result.inner, 'scale': result.scale,
+              'rotates': result.rotates}
+    report = {'note': CALIBRATED, 'complete': result.complete, 'frames': result.frames, 'matched_frames': result.matched,
+              **{k: unknown if v is None else v for k, v in values.items()}, 'evidence': result.notes}
+    if result.complete:
+        report['next'] = (f'--center {center[0]} {center[1]} --scale {result.scale} --outer {result.outer:g} '
+                          f'--inner {result.inner:g}' + (' --rotates' if result.rotates else ''))
+    return report
+
+
 def _parser():
     parser = argparse.ArgumentParser(description='小地图定位离线检查（只读）')
     sub = parser.add_subparsers(dest='command', required=True)
     commands = {name: sub.add_parser(name, help=text) for name, text in (
-        ('check', '核对数据包和坐标换算'), ('synth', '合成序列评估'), ('run', '回放本机素材'))}
+        ('check', '核对数据包和坐标换算'), ('synth', '合成序列评估'), ('run', '回放本机素材'),
+        ('calibrate', '由录像测出小地图参数'))}
     commands['check'].add_argument('pack')
     commands['synth'].add_argument('--pack')
     commands['synth'].add_argument('--seed', type=int, default=1)
     commands['synth'].add_argument('--start', type=float, nargs=2, metavar=('U', 'V'))
     commands['synth'].add_argument('--target', type=float, nargs=2, metavar=('U', 'V'))
     run = commands['run']
-    run.add_argument('source')
-    run.add_argument('--pack', required=True)
-    run.add_argument('--client', type=int, nargs=4, metavar=('X', 'Y', 'W', 'H'))
+    measure = commands['calibrate']
+    measure.add_argument('--near', type=int, nargs=2, required=True, metavar=('X', 'Y'), help='小地图的大致中心')
+    measure.add_argument('--within', type=int, default=160, help='向四周各看多少像素，须能容下整个小地图')
     run.add_argument('--center', type=int, nargs=2, required=True, metavar=('X', 'Y'))
     run.add_argument('--rotation-means', choices=('unknown', 'camera', 'character'), default='unknown')
     run.add_argument('--truth')
     run.add_argument('--assume-ground', action='store_true', help='由使用者确认整段素材都在地面；不加则一律未确认')
-    run.add_argument('--fps', type=float)
-    run.add_argument('--start', type=float, default=0.0)
-    run.add_argument('--end', type=float)
-    run.add_argument('--every', type=int, default=1)
+    for command in (run, measure):
+        command.add_argument('source')
+        command.add_argument('--pack', required=True)
+        command.add_argument('--client', type=int, nargs=4, metavar=('X', 'Y', 'W', 'H'))
+        command.add_argument('--fps', type=float)
+        command.add_argument('--start', type=float, default=0.0)
+        command.add_argument('--end', type=float)
+        command.add_argument('--every', type=int, default=1)
     for name in ('synth', 'run'):
         for option in ('--scale', '--outer', '--inner'):
             commands[name].add_argument(option, type=float, required=True)
@@ -107,6 +152,13 @@ def run(args):
         return {'version': pack.version, 'map_size_px': pack.grid.size, 'tiles': len(pack.images),
                 'center_px': pack.grid.center_px, 'world_units_per_px': pack.grid.units_per_px,
                 'points': total, 'points_in_listed_tile': hits}
+    if args.command == 'calibrate':
+        pack = _open_pack(args.pack, args)
+        _, frames = open_material(args.source, fps=args.fps, box=args.client)
+        origin, samples = calibration_samples(select(frames, args.start, args.end, args.every), args.near, args.within)
+        if not samples:
+            raise ReplayError('所选时间段没有画面')
+        return calibrated(calibrate.calibrate(samples, packs.load_ground(pack)), origin)
     spec = locate.MinimapSpec(args.scale, args.outer, args.inner, args.rotates,
                               getattr(args, 'rotation_means', 'unknown'))
     ground = packs.load_ground(_open_pack(args.pack, args)) if args.pack else replay.synthetic_map(args.seed)
@@ -137,7 +189,7 @@ def main(argv=None):
         print(f'意外错误：{type(error).__name__}', file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if result.get('complete', True) else 1
 
 
 if __name__ == '__main__':

@@ -279,7 +279,7 @@ class PackTest(unittest.TestCase):
 class IsolationTest(unittest.TestCase):
     """定位只离线使用：正常启动和任务都不引用它，它也不引用输入、窗口或任务。同一个包里的其他探索功能不在此检查。"""
     PACKAGE = ROOT / 'src/daily_flow/modules/exploration'
-    MODULES = ('geo', 'locate', 'pack', 'replay')
+    MODULES = ('calibrate', 'geo', 'locate', 'pack', 'replay')
     ALLOWED = {'dataclasses', 'math', 'json', 'os', 'pathlib', 're', 'contextlib', 'struct', 'time', 'cv2', 'numpy',
                'src.daily_flow.frame_gate'}
 

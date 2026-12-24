@@ -14,7 +14,7 @@ import numpy as np
 
 from src.daily_flow.modules.exploration.geo import angle_diff
 from src.daily_flow.modules.exploration.locate import (GROUND, REASONS, Fix, Match, Matcher, MinimapSpec, Rules,
-                                                       Tracker, verdict)
+                                                       Tracker, relief, verdict)
 from src.daily_flow.modules.exploration.replay import Look, Sample, evaluate, render, scenario, synthetic_map
 from tests.test_explore_map import write_pack
 from tools import explore_replay
@@ -80,6 +80,43 @@ class MatcherTest(unittest.TestCase):
         match = self.fixed.locate(crop)
         self.assertGreater(match.score, Rules().score_min)
         self.assertEqual(match.reason, 'covered')
+
+    def test_scene_showing_through_is_handled_by_texture(self):
+        # 透出的场景是大片明暗：原图分数不够，去掉局部平均后仍能认出同一处。地图须有细纹理，这里另加。
+        grain = cv2.GaussianBlur(np.random.default_rng(7).normal(0, 1, self.ground.shape), (0, 0), 2.2)
+
+        def detailed(ground):
+            return np.clip(ground + 30 * grain / grain.std(), 0, 255).astype(np.uint8)
+        ground, spec = detailed(self.ground), MinimapSpec(1.2, 80, 6, False)
+        plain, both = Matcher(ground, spec, textured=False), Matcher(ground, spec)
+        for i, place in enumerate((*PLACES[:4], (140, 600))):
+            with self.subTest(place):
+                def seen(source, share):
+                    return render(source, spec, (*place, 0), Look(see_through=share, icons=2, noise=3),
+                                  np.random.default_rng(i))
+                self.assertFalse(plain.locate(seen(ground, .45)).ok)
+                self.near(both.locate(seen(ground, .45)), place)
+                # 透得再多时宁可不确认；地图外的画面同样不确认。
+                self.assertFalse(both.locate(seen(ground, .8)).ok)
+                self.assertFalse(both.locate(seen(synthetic_map(60 + i), .45)).ok)
+
+    def test_texture_must_point_to_the_same_place(self):
+        crop = render(self.ground, FIXED, (400, 300, 0))
+        for reason, position, used in (('no_match', (401.0, 300.0), True), ('ambiguous', (401.0, 300.0), True),
+                                       ('covered', (401.0, 300.0), True), ('no_match', (409.0, 300.0), False),
+                                       ('no_match', None, False), ('edge', (400.0, 300.0), False),
+                                       ('jump', (400.0, 300.0), False), ('flat', None, False)):
+            with self.subTest(reason=reason, position=position):
+                matcher = Matcher(self.ground, FIXED)
+                with patch.object(matcher, '_locate', return_value=Match(reason, position, None, .5)):
+                    self.assertEqual(matcher.locate(crop).ok, used)
+        matcher = Matcher(self.ground, FIXED)
+        with patch.object(matcher, '_locate', return_value=Match('ambiguous', (400.0, 300.0), None, .9)), \
+                patch.object(matcher._textured, '_locate', return_value=Match('covered', (400.0, 300.0), None, .9)):
+            self.assertEqual(matcher.locate(crop).reason, 'ambiguous')
+
+    def test_texture_is_the_same_however_the_map_is_cut(self):
+        self.assertTrue((relief(self.ground, 6, strip=100) == relief(self.ground, 6)).mean() > .999)
 
     def test_lookalike_streets_are_ambiguous(self):
         ground = self.ground.copy()
