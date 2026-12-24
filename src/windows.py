@@ -458,7 +458,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     def dispatch(path, **options):
         if time.monotonic() >= deadline:
             raise RuntimeError('等待白银之城超时，未打开启动器。')
-        if cancelled():
+        if cancelled():  # 停止检查须放在最后，与 startfile 之间不能再加语句
             return False
         os.startfile(str(path), **options)
         controller._oksp_last_launch = time.monotonic()
@@ -544,7 +544,9 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                         if cancelled() or time.monotonic() >= deadline:
                             continue
                         error = controller.check_device_error()
-                        if not error and not cancelled() and time.monotonic() < deadline:
+                        if cancelled() or time.monotonic() >= deadline:
+                            continue  # 保留原来的原因，不写成窗口身份变化
+                        if not error:
                             current_window = getattr(manager, 'hwnd_window', None)
                             if (getattr(current_window, 'hwnd', 0) == target.hwnd
                                     and _capture_ready(getattr(manager, 'capture_method', None), current_window)

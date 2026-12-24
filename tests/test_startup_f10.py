@@ -44,8 +44,10 @@ class F10AnywhereTest(StopCase):
     # 按下 F10 之后不得再发生的动作。原生设备检查可能移动窗口，也算在内。
     ACTIONS = {'startfile', 'Invoke', 'resize', 'approve', 'check_device_error'}
     # 尚未处理：国际服鼠标点击在最后一次停止检查之后，共用点击函数还要核对光标、遮挡和按键，
-    # 期间短按 F10 仍会按下。修好后删去这个名单即可纳入检查。
-    KNOWN_CLICK_GAP = {'GetCursorPos', 'GetForegroundWindow', 'WindowFromPoint', 'GetAncestor', 'GetAsyncKeyState'}
+    # 期间短按 F10 仍会按下。只允许这六处（逐键查询取第一次和最后一次），多一处少一处都会失败。
+    # 修好后改为空列表。
+    KNOWN_CLICK_GAP = ['GetAncestor', 'GetAsyncKeyState', 'GetAsyncKeyState', 'GetCursorPos', 'GetForegroundWindow',
+                       'WindowFromPoint']
 
     def setUp(self):
         self.calls, self.press_at = None, 0
@@ -176,10 +178,10 @@ class F10AnywhereTest(StopCase):
 
     def known_gap(self, calls, index, problems):
         """国际服点击中尚未处理的空隙：只允许多按下这一次，之后仍须取消，不交回任务。"""
-        name, lines = calls[index - 1]
+        _, lines = calls[index - 1]
         functions = [(module, function) for module, function, _ in lines]
         moved = any(earlier == 'SetCursorPos' for earlier, _ in calls[:index])
-        return (moved and name in self.KNOWN_CLICK_GAP and problems == ['Invoke']
+        return (moved and problems == ['Invoke']
                 and ('src.child_session_agent', '_click_launcher_button') in functions
                 and ('src.game_start', 'before_down') not in functions)
 
@@ -197,7 +199,7 @@ class F10AnywhereTest(StopCase):
         last = names.index('stop') + 1              # 监听停止之后只剩最后一次停止检查
         moments = sorted({index for pair in sites.values() for index in pair if first < index <= last})
         self.assertGreater(len(moments), 40)
-        lost = []
+        lost, known = [], []
         for index in moments:
             self.prepare(kind)
             started, after = self.traced_start(index)
@@ -207,9 +209,12 @@ class F10AnywhereTest(StopCase):
                 ('仍交回任务', started), ('没有取消启动', not self.ctrl.cancel_start.called),
                 ('授权未撤销', self.live._startup_target), ('尺寸保持未取消', self.window._enforced_size),
                 (f'鼠标没有松开或重复按下 {self.mouse}', self.mouse not in ([], [2, 4]))) if bad]
-            if problems and not self.known_gap(calls, index, problems):
+            if problems and self.known_gap(calls, index, problems):
+                known.append(calls[index - 1][0])
+            elif problems:
                 lost.append((calls[index - 1], problems))
         self.assertEqual(lost, [], f'{len(lost)}/{len(moments)}')
+        self.assertEqual(sorted(known), self.KNOWN_CLICK_GAP if kind == '国际服' else [])
         self.assertLessEqual(set(names[:first - 1]), {'is_set', '_cancelled', 'f10', 'start'})
         self.assertEqual(names[last:], ['is_set', '_cancelled', 'f10'])
 
@@ -246,6 +251,40 @@ class StopBeforeActionTest(StopCase):
             self.assertFalse(self.start())
         self.assertEqual(self.opened, [])
         self.assertIn('超时', self.error())
+
+    def test_f10_while_reading_the_clock_before_opening_opens_nothing(self):
+        """打开启动器前，停止检查须在时限检查之后。"""
+        self.start_world(timeout=20)
+        clock, pressed = self.windows.time.monotonic, []
+
+        def read():
+            if sys._getframe(1).f_code.co_name == 'dispatch' and not pressed:
+                pressed.append(1)
+                watch = self.listener.call_args.kwargs['win32_event_filter']
+                for message in (0x100, 0x101):
+                    watch(message, SimpleNamespace(vkCode=0x79))
+            return clock()
+        with patch.object(self.windows.time, 'monotonic', read):
+            self.assertFalse(self.start())
+        self.assertEqual((pressed, self.opened), ([1], []))
+
+    def test_deadline_during_the_device_check_keeps_the_real_reason(self):
+        for name in ('F10', '超时'):
+            with self.subTest(name):
+                self.start_world(timeout=20)
+                self.world.game_process = self.world.game_window = self.window.exists = True
+
+                def slow():
+                    if name == 'F10':
+                        self.pressed = True
+                    else:
+                        self.desktop.now += 60
+                self.ctrl.check_device_error.side_effect = slow
+                self.assertFalse(self.start())
+                self.assertEqual(self.approved, [])
+                self.assertNotIn('身份已变化', self.error())
+                if name == '超时':
+                    self.assertIn('超时', self.error())
 
     def test_game_or_launcher_started_during_the_signature_check_is_not_started_again(self):
         def launcher():
