@@ -367,6 +367,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
     emergency_stop = threading.Event()
     listener = None
     stop_requested = False
+    handed = None  # 已允许开始任务的窗口
 
     def watch_f10(message, key):
         # 仅记录 F10 按下，松开不清除。跳过 pynput 的键名转换，不拦截系统按键。
@@ -380,7 +381,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             return True
         if controller.exit_event.is_set() or controller._cancelled():
             return True
-        if emergency_stop.is_set() or _f10_pressed():
+        if _f10_pressed() or emergency_stop.is_set():  # 最后看锁存，查询按键期间的短按也算
             stop_requested = True
             # 取消整次等待并丢弃排队任务；_cancelled() 负责发出结束启动状态的通知。
             controller.cancel_start()
@@ -422,6 +423,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         if verify_client(_visible_game()) != target or window.hwnd != target.hwnd:
             reason = '窗口身份已变化，等待再次核验。'
             return
+        if cancelled() or time.monotonic() >= deadline:  # 核对窗口期间也可能按下 F10、取消或到时限
+            return
         confirmed = target
         if sizing.requested is not None:
             controller.resize_to_requested_size()
@@ -453,6 +456,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             notify(reason)
 
     def dispatch(path, **options):
+        if time.monotonic() >= deadline:
+            raise RuntimeError('等待白银之城超时，未打开启动器。')
         if cancelled():
             return False
         os.startfile(str(path), **options)
@@ -486,7 +491,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                 else:
                     desktop = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DesktopLocation)
                     message = request_start(
-                        desktop, psutil.process_iter(['name']), dispatch,
+                        desktop, lambda: psutil.process_iter(['name']), dispatch,
                         game_path=game_path,
                         open_launcher=lambda path: dispatch(path, cwd=str(path.parent)),
                     )
@@ -535,6 +540,9 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                             window, target, lambda: capture.get_frame(busy_wait=1)):
                         reason = sizing.reason
                     else:
+                        # 取帧可能要几秒，原生设备检查还可能移动窗口。停止和超时由循环开头处理。
+                        if cancelled() or time.monotonic() >= deadline:
+                            continue
                         error = controller.check_device_error()
                         if not error and not cancelled() and time.monotonic() < deadline:
                             current_window = getattr(manager, 'hwnd_window', None)
@@ -549,7 +557,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                                     current_window.enforce_size(sizing.requested)
                                 approve_start(target)
                                 communicate.starting_emulator.emit(True, None, 0)
-                                return True
+                                handed = current_window
+                                break
                         reason = error or '窗口身份已变化，等待再次核验。'
                         sizing.interrupted(reason)
                 else:
@@ -561,17 +570,26 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                         next_refresh = now + 1.0
             communicate.starting_emulator.emit(False, None, max(0, int(deadline - now)))
             controller.exit_event.wait(min(.25, max(0, deadline - time.monotonic())))
-        return False
+        if handed is None:
+            return False
     except (RuntimeError, ValueError, OSError, psutil.Error, pywintypes.error) as exc:
         if not cancelled():
             controller.cancel_start()
             communicate.starting_emulator.emit(True, str(exc), 0)
         return False
     finally:
-        if listener is not None:
-            listener.stop()
-        if locked:
-            lock.unlock()
+        try:
+            if locked:
+                lock.unlock()
+        finally:
+            if listener is not None:
+                listener.stop()  # 放在最后，之前的短按都还能锁存
+    # 授权、发出完成通知、解锁和停止监听期间也可能按下 F10 或取消。返回 True 后 OK 才会让任务开始。
+    if cancelled():
+        approve_start(None)
+        release_enforced_size(handed)
+        return False
+    return True
 
 
 def install_game_start(app):

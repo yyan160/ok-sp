@@ -110,8 +110,13 @@ def trusted_native_launcher(launcher):
 
 
 def request_start(desktop, processes, open_url, *, game_path=None, open_launcher=None):
-    """仅请求一次正常启动。已有客户端或启动器时，不再启动第二个。"""
-    for proc in processes:
+    """仅请求一次正常启动。已有客户端或启动器时，不再启动第二个。
+
+    processes 可以是函数，在签名核验之后才查询进程。"""
+    # 签名核验可能要几秒，先做；期间自己启动的游戏或启动器由后面的进程检查发现。
+    launcher = native_launcher(game_path) if open_launcher else None
+    trusted = trusted_native_launcher(launcher) if launcher is not None else None
+    for proc in processes() if callable(processes) else processes:
         name = (proc.info.get('name') or '').casefold()
         if name == GAME_EXE.casefold():
             return '检测到游戏进程，等待游戏窗口。'
@@ -127,9 +132,7 @@ def request_start(desktop, processes, open_url, *, game_path=None, open_launcher
                                           '/silverpalacelaunchercn/launcher.exe',
                                           f'/{GLOBAL_ROOT}/launcher.exe')):
                 return '启动器已在运行。请在启动器完成启动、登录或更新。'
-    launcher = native_launcher(game_path) if open_launcher else None
     if launcher is not None:
-        trusted = trusted_native_launcher(launcher)
         if trusted is None:
             raise RuntimeError('没能完成白银之城官方启动器的签名核验，未启动。请稍后重试，或从官方入口打开游戏。')
         if not trusted:

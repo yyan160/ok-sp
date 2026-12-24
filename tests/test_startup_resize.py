@@ -239,6 +239,9 @@ class StartHarness(unittest.TestCase):
         self.approved = []
 
         def record(target):
+            if target is None:  # 交回任务前又停止，撤销授权
+                self.approved.clear()
+                return approve(None)
             self.approved.append(target)
             desktop.events.append(('approve', target.hwnd, target.size))
             approve(target)
