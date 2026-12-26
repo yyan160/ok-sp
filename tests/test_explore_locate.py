@@ -12,6 +12,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from src.daily_flow.modules.exploration import locate
 from src.daily_flow.modules.exploration.geo import angle_diff
 from src.daily_flow.modules.exploration.locate import (GROUND, REASONS, Fix, Match, Matcher, MinimapSpec, Rules,
                                                        Tracker, verdict)
@@ -112,6 +113,69 @@ class MatcherTest(unittest.TestCase):
                 self.assertLess(hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]), 1)
                 reasons.add(a.reason)
         self.assertEqual(reasons, {'ok', 'ambiguous'})
+
+    def test_first_pass_keeps_enough_candidates(self):
+        # 18 处缩小后几乎一样、细看不同的街区，排在真正的相似街区前面。候选留得太少就会漏掉它，误以为只有一处。
+        rng = np.random.default_rng(3)
+        ground = synthetic_map(3, 1200, 900).astype(np.float32)
+        grain = cv2.GaussianBlur(rng.normal(0, 1, (170, 170)), (0, 0), 1.6)
+        block = np.clip(ground[100:270, 100:270] * .7 + 30 + 35 * grain / grain.std(), 0, 255)
+        wave = cv2.resize(rng.uniform(-30, 30, (4, 4)), (170, 170), interpolation=cv2.INTER_CUBIC)
+        places = [(x, y) for y in (100, 300, 500, 700) for x in (100, 300, 500, 700, 900)]
+        for x, y in places:
+            ground[y:y + 170, x:x + 170] = cv2.GaussianBlur(block, (0, 0), 4) + rng.normal(0, 1, block.shape)
+        ground[100:270, 100:270], ground[700:870, 900:1070] = block, block + wave
+        ground = np.clip(ground, 0, 255).astype(np.uint8)
+        matcher = Matcher(ground, FIXED)
+        crop = render(ground, FIXED, (185, 185, 0), Look(noise=1, icons=0, blur=.3))
+        self.assertEqual(matcher.locate(crop).reason, 'ambiguous')
+        with patch.object(locate, 'SCOUTED', 16):  # 说明这个例子确实有难度
+            self.assertTrue(matcher.locate(crop).ok)
+
+    def test_places_near_every_border_are_seen_by_the_first_pass(self):
+        # 小地图范围越大，初筛的格子越大。贴边的位置和地图中间的相似街区须同时被看到。
+        for scale, outer in ((4, 60), (2, 40)):
+            spec = MinimapSpec(scale, outer, 6, False)
+            radius = scale * outer
+            width, height = 6 * radius + 71, 5 * radius + 47
+            for side in range(4):
+                for inside in (4, 9):
+                    ground = synthetic_map(20 + side, width, height)
+                    r = radius + inside
+                    u, v = ((r, height // 2), (width - r, height // 2), (width // 2, r), (width // 2, height - r))[side]
+                    x, y = (width // 2, height // 2) if side < 2 else (width // 2 + 2 * r + 4, height // 2)
+                    ground[y - r:y + r, x - r:x + r] = ground[v - r:v + r, u - r:u + r]
+                    quick, full = Matcher(ground, spec), Matcher(ground, spec)
+                    self.assertGreater(quick.scout, quick.coarse)
+                    full.scout = full.coarse
+                    for place in ((u, v, 0), (x, y, 0)):
+                        crop = render(ground, spec, place, Look(icons=2), np.random.default_rng(side))
+                        with self.subTest(radius=radius, side=side, inside=inside, place=place):
+                            a = quick.locate(crop)
+                            self.assertFalse(a.ok)
+                            self.assertEqual(a.reason, full.locate(crop).reason)
+                            seen = [p[1] for p in quick._coarse(crop.astype(np.float32), None, None)]
+                            for at in ((u, v), (x, y)):
+                                self.assertLess(min(hypot(p[0] - at[0], p[1] - at[1]) for p in seen), 2 * quick.coarse)
+
+    def test_minimap_covering_almost_the_whole_map(self):
+        for size, scale, outer in ((256, 1, 124), (300, 4, 36)):
+            ground, spec = synthetic_map(3, size, size), MinimapSpec(scale, outer, 5, False)
+            place = size / 2 + .3, size / 2 - .4
+            self.near(Matcher(ground, spec).locate(render(ground, spec, (*place, 0))), place, 2)
+
+    def test_extended_border_never_becomes_a_position(self):
+        # 初筛把地图四周延长了；即使画面正好像延长出来的部分，候选和结果也只能落在原地图的可用范围内。
+        ground = synthetic_map(2, 700, 600)
+        wide = cv2.copyMakeBorder(ground, 200, 200, 200, 200, cv2.BORDER_REPLICATE)
+        for spec in (MinimapSpec(2, 60, 6, False), MinimapSpec(2, 60, 6, True)):
+            matcher = Matcher(ground, spec)
+            limit = matcher.radius - 1
+            for u, v in ((60, 300), (110, 300), (650, 300), (592, 300), (350, 60), (350, 108), (350, 540), (590, 490)):
+                crop = render(wide, spec, (u + 200, v + 200, 0))
+                for _, (x, y), _ in matcher._coarse(crop.astype(np.float32), None, None):
+                    self.assertTrue(limit <= x <= 700 - limit and limit <= y <= 600 - limit, (u, v, x, y))
+                self.assertFalse(matcher.locate(crop).ok, (u, v))
 
     def test_first_pass_keeps_one_candidate_per_place(self):
         # 初筛的相邻候选细查后常落到同一处；只留一个，否则会挤掉相似街区的名额。

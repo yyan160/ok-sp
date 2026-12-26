@@ -156,7 +156,15 @@ class Matcher:
         self.fine = self._factor(110)
         # 全图初筛用更小的地图：小地图直径约 20 像素，只负责列出足够多的候选，不做判断。
         self.scout = max(self.coarse, int(2 * self.radius / 20))
-        self.levels = {f: self._shrink(ground, f) for f in {self.scout, self.coarse, self.fine}}
+        self.levels = {f: self._shrink(ground, f) for f in {self.coarse, self.fine}}
+        self.margin = 0
+        if self.scout != self.coarse:
+            # 初筛的像素大，取整后四周各有一两格放不下模板，贴边的位置会看不到。先把地图四周延长再缩小，
+            # 使初筛范围大于后两级的可用范围。延长部分只影响初筛排序，细查和判断都用原来的地图。
+            self.margin, (h, w) = 2 * self.scout, ground.shape
+            self.levels[self.scout] = self._shrink(cv2.copyMakeBorder(
+                ground, self.margin, self.margin + -h % self.scout, self.margin, self.margin + -w % self.scout,
+                cv2.BORDER_REPLICATE), self.scout)
         self.masks = {f: self._mask(f) for f in self.levels}
         self.angles = self._turns(self.coarse)
         self.step = 360 / len(self.angles) if spec.rotates else 0.0
@@ -238,6 +246,7 @@ class Matcher:
         found = []
         spread = 180 / len(self.scout_angles) + self.step
         for _, position, angle in self._peaks(best, self.scout, SCOUTED, floor=0.0, drop=2.0) if best else []:
+            position = position[0] - self.margin, position[1] - self.margin
             angles = self.angles[angle_diff(self.angles, angle) <= spread] if self.spec.rotates else self.angles
             local = self._sweep(crop, self.coarse, angles, position, self.scout + self.coarse, templates)
             found += self._peaks(local, self.coarse, 1) if local else []
