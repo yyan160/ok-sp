@@ -1,7 +1,7 @@
 """用小地图裁图在灰度大地图上定位（只读）。不取画面、不发输入、不决定能否移动。
 
-真实小地图的比例、形状、是否旋转、箭头和图标都没有素材可核对，因此全部是 MinimapSpec 的必填参数，
-不提供默认值。Rules 的阈值只用合成图试过，接入录像前须重新校准。在用真实录像校准之前，
+小地图的比例、大小和是否旋转不写死，全部是 MinimapSpec 的必填参数，须由录像测得，不提供默认值。
+Rules 的阈值只用合成图试过，接入录像前须重新校准。在用真实录像校准之前，
 「已确认」（confirmed）只表示通过了这里的规则，不是移动许可。
 
 「未确认」时 position 一律为 None；candidate 只供排查，不能用来移动。
@@ -154,8 +154,8 @@ class Matcher:
             raise ValueError('小地图覆盖范围过小，或大于整张地图')
         self.coarse = self._factor(36)
         self.fine = self._factor(110)
-        # 全图初筛用更小的地图：小地图直径约 20 像素，只负责列出足够多的候选，不做判断。
-        self.scout = max(self.coarse, int(2 * self.radius / 20))
+        # 全图初筛用更小的地图：小地图直径约 24 像素，只负责列出足够多的候选，不做判断。
+        self.scout = max(self.coarse, int(2 * self.radius / 24))
         self.levels = {f: self._shrink(ground, f) for f in {self.coarse, self.fine}}
         self.margin = 0
         if self.scout != self.coarse:

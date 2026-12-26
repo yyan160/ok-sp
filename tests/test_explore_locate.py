@@ -110,7 +110,8 @@ class MatcherTest(unittest.TestCase):
                 self.assertEqual(a.reason, b.reason)
                 self.assertAlmostEqual(a.score, b.score, delta=.02)
                 self.assertAlmostEqual(a.runner_up, b.runner_up, delta=.05)
-                self.assertLess(hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]), 1)
+                if a.ok:  # 分不清时，几处一样好，选中哪一处都可以
+                    self.assertLess(hypot(a.position[0] - b.position[0], a.position[1] - b.position[1]), 1)
                 reasons.add(a.reason)
         self.assertEqual(reasons, {'ok', 'ambiguous'})
 
@@ -120,10 +121,10 @@ class MatcherTest(unittest.TestCase):
         ground = synthetic_map(3, 1200, 900).astype(np.float32)
         grain = cv2.GaussianBlur(rng.normal(0, 1, (170, 170)), (0, 0), 1.6)
         block = np.clip(ground[100:270, 100:270] * .7 + 30 + 35 * grain / grain.std(), 0, 255)
-        wave = cv2.resize(rng.uniform(-30, 30, (4, 4)), (170, 170), interpolation=cv2.INTER_CUBIC)
+        wave = cv2.resize(rng.uniform(-35, 35, (4, 4)), (170, 170), interpolation=cv2.INTER_CUBIC)
         places = [(x, y) for y in (100, 300, 500, 700) for x in (100, 300, 500, 700, 900)]
         for x, y in places:
-            ground[y:y + 170, x:x + 170] = cv2.GaussianBlur(block, (0, 0), 4) + rng.normal(0, 1, block.shape)
+            ground[y:y + 170, x:x + 170] = cv2.GaussianBlur(block, (0, 0), 6) + rng.normal(0, 1, block.shape)
         ground[100:270, 100:270], ground[700:870, 900:1070] = block, block + wave
         ground = np.clip(ground, 0, 255).astype(np.uint8)
         matcher = Matcher(ground, FIXED)
@@ -178,6 +179,39 @@ class MatcherTest(unittest.TestCase):
                 with self.subTest(seed=seed, turn=turn):
                     self.assertGreater(quick.scout, quick.coarse)
                     self.assertIn(quick.locate(np.rot90(crop, turn).copy()).reason, ('ambiguous', 'edge'))
+
+    def test_first_pass_candidate_in_the_extension_is_moved_to_the_border(self):
+        # 初筛的格子落在延长部分最外一格时，离可用范围超过细查半径。四边都要移回来，否则这个候选会丢掉。
+        spec = MinimapSpec(1, 65, 6, False)  # 这个大小时，差距连取整都补不上
+        matcher = Matcher(self.ground, spec)
+        height, width = self.ground.shape
+        edge = matcher.masks[matcher.coarse].shape[0] / 2 * matcher.coarse
+        outmost = matcher.masks[matcher.scout].shape[0] / 2 * matcher.scout - matcher.margin
+        self.assertGreater(edge - outmost, matcher.scout + matcher.coarse)
+        real = matcher._peaks
+        for spot, border in (((outmost, 300), (edge, 300)), ((width - outmost, 300), (width - edge, 300)),
+                             ((500, outmost), (500, edge)), ((500, height - outmost), (500, height - edge)),
+                             ((outmost, outmost), (edge, edge))):
+            first = [[(.9, (spot[0] + matcher.margin, spot[1] + matcher.margin), 0.0)]]
+
+            def peaks(*args, **kw):
+                return first.pop() if first else real(*args, **kw)
+            crop = render(self.ground, spec, (*border, 0)).astype(np.float32)
+            with self.subTest(border=border), patch.object(matcher, '_peaks', peaks):
+                (_, found, _), = matcher._coarse(crop, None, None)
+                self.assertLess(hypot(found[0] - border[0], found[1] - border[1]), 3)
+
+    def test_low_contrast_place_is_not_dropped_by_the_first_pass(self):
+        # 真实位置在大地图上对比度很低，初筛里排名靠后；丢掉它就会把另一处当成唯一位置。
+        spec, r = MinimapSpec(1, 80, 6, False), 86
+        ground = synthetic_map(102, 640, 480).astype(np.float32)
+        block = ground[240 - r:240 + r, 160 - r:160 + r].copy()
+        ground[240 - r:240 + r, 160 - r:160 + r] = 125 + (block - 125) * .071
+        ground[240 - r:240 + r, 480 - r:480 + r] = block * .93 + ground[240 - r:240 + r, 480 - r:480 + r] * .07
+        ground = np.clip(ground, 0, 255).astype(np.uint8)
+        crop = render(ground, spec, (160.5, 240.5, 0), Look(gain=2, bias=-20, noise=2, icons=0),
+                      np.random.default_rng(102))
+        self.assertEqual(Matcher(ground, spec).locate(crop).reason, 'ambiguous')
 
     def test_minimap_covering_almost_the_whole_map(self):
         for size, scale, outer in ((256, 1, 124), (300, 4, 36)):
