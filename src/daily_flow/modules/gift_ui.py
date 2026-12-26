@@ -2,9 +2,12 @@
 
 坐标为 1920×1080，取自 4K 实录（未入库）。"""
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 import re
 
 from src.daily_flow.modules.gift_plan import DAILY_LIMIT, Good, plain, who
+from src.daily_flow.ocr import blank_hint
 
 # 点击位置
 ROSTER, BACK = (1610, 61), (1846, 61)       # 同谋页右上角的「角色列表」，和列表里的返回
@@ -27,10 +30,16 @@ ORDER_NAME_AREA, ORDER_TITLE_AREA = (835, 330, 1330, 374), (475, 270, 620, 312)
 COUNT_AREA, TOTAL_AREA, ORDER_CONFIRM_AREA = (840, 572, 1090, 612), (1190, 572, 1430, 612), (1060, 738, 1200, 788)
 GOT_AREA, GOT_HINT_AREA = (874, 205, 1046, 260), (814, 965, 1106, 1015)
 PROMPT_AREA, CONFIRM_AREA = (440, 495, 1480, 560), (1000, 610, 1260, 670)
+BANNER_AREA = (600, 138, 1330, 181)         # 顶部提示，夹在两条金线之间，约停 3 秒
 OPTIONS_AREA, TALK_AREA = (1030, 480, 1250, 720), (1400, 530, 1640, 740)
 TITLE_AREA, LEFT_AREA, TODAY_AREA = (90, 42, 260, 88), (1700, 733, 1900, 787), (1620, 785, 1880, 825)
 SUBMIT_AREA = (1390, 960, 1870, 1020)
 CARD_X, CARD_STEP, CARDS = 72, 95, 12
+# 格子上「已选/拥有」的白色笔画，已柔化：「1」「2」「3」各宽 14，「/」宽 10。
+COUNT = Path(__file__).resolve().parents[3]/'assets/templates/sp_auto_gift_count_1920x1080_109_904.png'
+SLASH = .65             # 连同缩放、锐化、错开半个像素的画面，有斜杠 .82 以上，没有时最高 .45
+DIGIT, LEAD = .7, .2    # 对的数字 .78 以上，比第二像的多 .27 以上；错的最高 .64
+FRAMED = 120            # 选中的格子有一圈米白色边框：146 以上；鼠标停在上面但没选，最高 57
 
 
 @dataclass(frozen=True)
@@ -42,7 +51,7 @@ class Card:
 
 @dataclass(frozen=True)
 class GiftPage:
-    left: int               # 这个人今天还能收几件
+    left: int               # 这个人今天还能收几件，不含括号里多给的；多给的也用掉后是负数
     today: int              # 今天总共还能送几件
     cards: tuple[Card, ...]
 
@@ -50,7 +59,7 @@ class GiftPage:
 @dataclass(frozen=True)
 class Picked:
     chosen: int
-    owned: int
+    full: bool              # 这一格有几件就选了几件
 
 
 @dataclass(frozen=True)
@@ -125,12 +134,32 @@ def guide(frame, task):
     return find(frame, task, GUIDE_AREA, '送礼指南')
 
 
+def _owned_count(frame, task):
+    """标签已读到，单独读下方的白字。用整串笔画的宽度核对位数，防止把 10 读成 0。"""
+    import cv2
+    line = frame[615:647, 598:694, :3]
+    strokes = (line.min(axis=2) > 130).astype('uint8')
+    left, _, width, height = cv2.boundingRect(strokes)
+    if not 14 <= height <= 22 or abs(left + width/2 - line.shape[1]/2) > 4:
+        return None
+    if not (4 <= width <= 16 or 18 <= width <= 32):
+        return None
+    rows = task.executor.ocr_lib('default').ocr(line[:, left-4:left+width+4], det=False)[0]
+    if rows and len(rows) == 1:
+        text, score = rows[0]
+        if score >= .90 and re.fullmatch(r'0|[1-9][0-9]?', text) and len(text) == (1 if width <= 16 else 2):
+            return int(text)
+
+
 def stock(frame, task):
     """道具说明里的礼物名和「当前拥有数量」。"""
     if find(frame, task, DETAIL_TITLE_AREA, '道具详情') is None:
         return None
     name = plain(single(frame, task, DETAIL_AREA) or '')
     texts = [text for text, _ in read(frame, task, OWNED_AREA, scale=2)]
+    if name and texts == ['当前拥有数量']:
+        count = _owned_count(frame, task)
+        return Stock(name, count) if count is not None else None
     counts = [int(text) for text in texts if text.isdigit()]
     return Stock(name, counts[0]) if name and '当前拥有数量' in texts and len(counts) == 1 else None
 
@@ -169,9 +198,9 @@ def order(frame, task):
 
 
 def received(frame, task):
-    """买完弹出的「已获得」，底部提示点空白处关闭。"""
+    """买完或好感升级后弹出的「已获得」，底部提示点空白处关闭。"""
     return (find(frame, task, GOT_AREA, '已获得') is not None
-            and find(frame, task, GOT_HINT_AREA, '点击空白区域关闭') is not None)
+            and sum(blank_hint(text, '点击空白区域关闭') for text, _ in read(frame, task, GOT_HINT_AREA)) == 1)
 
 
 def prompt(frame, task, name):
@@ -180,6 +209,18 @@ def prompt(frame, task, name):
     if not ('是否' in text and text.endswith(f'向{name}赠送礼物')):
         return None
     return find(frame, task, CONFIRM_AREA, '确认')
+
+
+def banner(frame, task):
+    """顶部提示的文字，如「某某已被任务占用，请取消任务追踪后再试」。没有提示时为空。"""
+    text = ''.join(text for text, _ in sorted(read(frame, task, BANNER_AREA), key=lambda found: found[1]))
+    return text if len(re.findall('[\u4e00-\u9fff]', text)) >= 4 else ''
+
+
+def occupied(text, name):
+    """顶部提示是不是说这个人被任务占用。名字也要对上：上一个人的提示可能还没消失。"""
+    before, said, _ = plain(text).partition('已被任务占用')
+    return bool(said) and who(before) == name
 
 
 def row_selected(frame, y, area=OPTIONS_AREA):
@@ -209,17 +250,49 @@ def gift_page(frame, task):
     if find(frame, task, TITLE_AREA, '赠送礼物') is None:
         return None
     today = [m for text, _ in read(frame, task, TODAY_AREA) if (m := re.search(r'可赠送[：:](\d+)$', text))]
-    left = re.match(r'(\d)/(\d)', ''.join(text for text, _ in read(frame, task, LEFT_AREA, scale=2)))
-    if len(today) != 1 or left is None or int(left[2]) != DAILY_LIMIT or int(left[1]) > DAILY_LIMIT:
+    # 如「1/3 (+1)」：还能收 1 件，今天多给了 1 次。不扣掉多给的，送到 3 件看上去只少了 2 件
+    line = ''.join(text for text, _ in read(frame, task, LEFT_AREA, scale=2))
+    row = re.match(r'(\d)/(\d)(?:.*[(（]\+(\d)[)）])?$', line)
+    if len(today) != 1 or row is None or int(row[2]) != DAILY_LIMIT:
         return None
-    return GiftPage(int(left[1]), int(today[0][1]), cards(frame))
+    left = int(row[1]) - int(row[3] or 0)
+    return GiftPage(left, int(today[0][1]), cards(frame)) if left <= DAILY_LIMIT else None
 
 
-def picked(frame, task, card):
-    """格子右下角的「已选/拥有」，如「2/4」。没选时只写拥有几件，读不出来。"""
+@lru_cache(None)
+def _strokes():
+    import cv2
+    import numpy as np
+    return cv2.imdecode(np.fromfile(COUNT, np.uint8), cv2.IMREAD_GRAYSCALE)
+
+
+def picked(frame, card):
+    """格子右下角的「已选/拥有」，如「2/4」。只写着拥有几件时是选了 0 件；看不清时为 None。
+
+    直接比白字的笔画。文字识别会把斜杠和压在礼物图上的数字认错，同一个画面再读几次也一样错。"""
+    import cv2
     x, y = card.point
-    m = re.fullmatch(r'(\d+)/(\d+)', ''.join(text for text, _ in read(frame, task, (x-28, y+10, x+42, y+37), scale=3)))
-    return Picked(int(m[1]), int(m[2])) if m else None
+    shapes = _strokes()
+    # 只留三个颜色都接近白的部分，礼物的亮处大多就去掉了；笔画才两像素宽，柔化后差半个像素也对得上
+    white = cv2.convertScaleAbs(cv2.subtract(frame[y+4:y+44, x-36:x+39, :3].min(axis=2), 170), alpha=255/65)
+    white = cv2.GaussianBlur(white, (0, 0), .9)
+
+    def best(area, shape):
+        _, score, _, at = cv2.minMaxLoc(cv2.matchTemplate(area, shape, cv2.TM_CCOEFF_NORMED))
+        return score, at
+
+    def digit(left):
+        cell = white[top:top+22, left-1:left+15]
+        _, (second, _), (first, value) = sorted((best(cell, shapes[1:21, 14*i:14*i+14])[0], i+1) for i in range(3))
+        return value if first >= DIGIT and first-second >= LEAD else None
+    score, (left, top) = best(white[4:37, 17:61], shapes[:, 42:])  # 数字靠右写，拥有两三位数时斜杠往左移
+    left, top = left+17, top+4
+    if score < SLASH:
+        edge = frame[y-32:y+28, x+37:x+46, :3].min(axis=2).max(axis=1)
+        return None if (edge > FRAMED).mean() > .8 else Picked(0, False)
+    chosen = digit(left-13)
+    single = left > 41  # 拥有的是一位数
+    return Picked(chosen, single and digit(left+10) == chosen) if chosen else None
 
 
 def choices(page, any_gift):

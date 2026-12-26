@@ -1,6 +1,6 @@
 """main() 的命令行到启动配置路由。
 
-用假 src.windows / src.launcher / pyappify 隔离平台依赖，Linux 也能运行；
+用假 src.windows / pyappify 隔离平台依赖，Linux 也能运行；
 只核对选中了哪个配置工厂和参数消费结果，不连接游戏、不弹窗。
 """
 import ctypes
@@ -21,7 +21,7 @@ FACTORIES = ('choose', 'game_config', 'connect_child_session')
 
 
 def _config(route):
-    # 与 build_config 一致：普通入口给出七项手动任务，register_tasks 只按 --combat/--activities 收窄。
+    # 与 build_config 一致：普通入口给出八项手动任务，register_tasks 只按 --combat/--activities 收窄。
     return {'route': route, 'onetime_tasks': [list(item) for item in MANUAL_TASKS]}
 
 
@@ -30,12 +30,10 @@ class MainCliRoutingTest(unittest.TestCase):
         self.windows = types.ModuleType('src.windows')
         for name in FACTORIES:
             setattr(self.windows, name, Mock(side_effect=lambda route=name, **kw: _config(route)))
-        self.launcher = types.ModuleType('src.launcher')
-        self.launcher.connect_task = Mock(side_effect=lambda: _config('connect_task'))
         pyappify = types.ModuleType('pyappify')
         pyappify.is_package_install = Mock(return_value=False)
         self.enterContext(patch.dict(sys.modules, {
-            'src.windows': self.windows, 'src.launcher': self.launcher, 'pyappify': pyappify}))
+            'src.windows': self.windows, 'pyappify': pyappify}))
         self.enterContext(patch.object(os, 'chdir'))
 
     def run_main(self, args, *, platform='linux', env='', admin=None):
@@ -43,7 +41,6 @@ class MainCliRoutingTest(unittest.TestCase):
         create, admin = Mock(), admin or Mock()
         for name in FACTORIES:
             getattr(self.windows, name).reset_mock()
-        self.launcher.connect_task.reset_mock()
         with patch.object(sys, 'argv', ['main.py', *args]), patch.object(sys, 'platform', platform), \
                 patch.dict(os.environ, {'OK_SP_GAME_EXE': env}), \
                 patch.object(main, 'create_app', create), patch.object(main, 'ensure_task_admin', admin), \
@@ -53,29 +50,27 @@ class MainCliRoutingTest(unittest.TestCase):
         config = create.call_args.args[0]
         create.return_value.start.assert_called_once_with()
         called = [name for name in FACTORIES if getattr(self.windows, name).called]
-        if self.launcher.connect_task.called:
-            called.append('connect_task')
         self.assertEqual(called, [] if config['route'] == 'env' else [config['route']])
         return config['route'], [name for _, name in config['onetime_tasks']], rest, admin
 
     def test_routes_and_arguments_left_for_ok(self):
-        combat, activities = ['CombatTask'], ['CoffeeTask', 'VineTask']
+        combat, activities = ['CombatTask', 'GachaTask'], ['CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'GachaTask']  # 「抽卡总结」页一直在
         for args, route, tasks, rest in (
-                ([], 'game_config', MANUAL, []),
-                (['-e'], 'game_config', MANUAL, ['-e']),
-                (['-h'], 'game_config', MANUAL, ['-h']),
-                (['--headless'], 'game_config', MANUAL, ['--headless']),
-                (['--unknown', 'x'], 'game_config', MANUAL, ['--unknown', 'x']),
-                (['--combat'], 'game_config', combat, []),
-                (['--activities'], 'game_config', activities, []),
-                (['--combat', '--combat'], 'game_config', combat, []),
+                ([], 'game_config', ['LauncherTask', *MANUAL], []),
+                (['-e'], 'game_config', ['LauncherTask', *MANUAL], ['-e']),
+                (['-h'], 'game_config', ['LauncherTask', *MANUAL], ['-h']),
+                (['--headless'], 'game_config', ['LauncherTask', *MANUAL], ['--headless']),
+                (['--unknown', 'x'], 'game_config', ['LauncherTask', *MANUAL], ['--unknown', 'x']),
+                (['--combat'], 'game_config', [*combat, 'LauncherTask'], []),
+                (['--activities'], 'game_config', [*activities, 'LauncherTask'], []),
+                (['--combat', '--combat'], 'game_config', [*combat, 'LauncherTask'], []),
                 (['--tools'], 'choose', MANUAL, []),
                 (['--tools', '--combat'], 'choose', MANUAL, []),
-                (['-t', '1', '-e'], 'connect_task', MANUAL, ['-t', '1', '-e']),
-                (['-h', '-t', '6', '-e'], 'connect_task', MANUAL, ['-h', '-e', '--task', 'CombatTask']),
-                (['-t', 'VineTask'], 'connect_task', MANUAL, ['-t', 'VineTask']),
-                (['--combat', '-t', '1'], 'connect_task', combat, ['-t', '1']),
-                (['--activities', '-t', '2'], 'connect_task', activities, ['-t', '2']),
+                (['-t', '1', '-e'], 'game_config', ['LauncherTask', *MANUAL], ['-t', '1', '-e']),
+                (['-h', '-t', '6', '-e'], 'game_config', ['LauncherTask', *MANUAL], ['-h', '-e', '--task', 'CombatTask']),
+                (['-t', 'VineTask'], 'game_config', ['LauncherTask', *MANUAL], ['-t', 'VineTask']),
+                (['--combat', '-t', '1'], 'game_config', [*combat, 'LauncherTask'], ['-t', '1']),
+                (['--activities', '-t', '2'], 'game_config', [*activities, 'LauncherTask'], ['--task', 'VineTask']),
         ):
             # --no-child-session 目前与默认入口相同，放在哪里、出现几次都不改变结果。
             for extra in (args, ['--no-child-session', *args], ['--no-child-session', *args, '--no-child-session']):
@@ -92,10 +87,10 @@ class MainCliRoutingTest(unittest.TestCase):
                              (7, 'TrainingTask'), (8, 'HotelTask')):
             with self.subTest(number=number):
                 self.assertEqual(self.run_main(['-t', str(number)])[:3],
-                                 ('connect_task', MANUAL, ['--task', name]))
+                                 ('game_config', ['LauncherTask', *MANUAL], ['--task', name]))
 
     def test_child_session_route_never_elevates_the_host(self):
-        for args, tasks, rest in (([], MANUAL, []), (['--activities'], ['CoffeeTask', 'VineTask'], []),
+        for args, tasks, rest in (([], MANUAL, []), (['--activities'], ['CoffeeTask', 'CoffeeIdleTask', 'VineTask', 'GachaTask'], []),
                                   (['-t', '6'], MANUAL, ['--task', 'CombatTask'])):
             with self.subTest(args=args):
                 *result, admin = self.run_main(['--child-session', *args], platform='win32')
@@ -116,7 +111,7 @@ class MainCliRoutingTest(unittest.TestCase):
             with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, message):
                 self.run_main(args, platform='win32', admin=admin)
             admin.assert_not_called()
-            for factory in (*(getattr(self.windows, name) for name in FACTORIES), self.launcher.connect_task):
+            for factory in (getattr(self.windows, name) for name in FACTORIES):
                 factory.assert_not_called()
         with self.assertRaisesRegex(RuntimeError, '只读诊断入口'):
             self.run_main(['--child-session'], env='x.exe')
@@ -145,7 +140,7 @@ class MainCliRoutingTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stopped:
                     self.run_main(args, platform='win32', admin=main.ensure_task_admin)
                 self.assertEqual(stopped.exception.code, 7)
-                self.launcher.connect_task.assert_not_called()
+                self.windows.game_config.assert_not_called()
                 script = str(Path(main.__file__).resolve())
                 sent = shell.ShellExecuteEx.call_args.kwargs
                 self.assertEqual(sent['lpParameters'], subprocess.list2cmdline([script, *args]))

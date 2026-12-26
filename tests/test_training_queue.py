@@ -178,7 +178,7 @@ class FakeGame:
                 return Scene('list', (x, 458), self.energy)
             return self.state
 
-        return SimpleNamespace(sample=sample, guard=guard, turn_probe=None)
+        return SimpleNamespace(sample=sample, guard=guard, turn_probe=None, measure_turn=None)
 
     # 输入替身（参数与真实驱动相同：键名、按住秒数、守卫） ------------------
     def click(self, name, point, guard):
@@ -192,7 +192,8 @@ class FakeGame:
         elif name == 'training_enter':
             self.state = Scene('battle')
         elif name == 'training_confirm':
-            self.case.assertTrue(self.case.journal.has_pending())
+            journal = self.case.journal
+            self.case.assertTrue(journal.path.is_file() or journal.for_module('training').path.is_file())
             self.claims[self.target] = self.claims.get(self.target, 0)+1
             self.energy -= 30
             if self.unclear == (self.target, self.claims[self.target]):
@@ -234,7 +235,7 @@ class FakeGame:
         self.list_jitter = False    # 抖动只在准备完毕后由用例打开（training_nav.prepare 要求两帧完全相同）
         self.state = Scene('list')
 
-    def combat(self, *args, training):
+    def combat(self, *args, training, watch):
         self.moves.append((self.target, 'combat'))
         self.state = Scene('indirect') if self.indirect_after_combat else Scene('reward_walk')
         return '模拟战斗结束'

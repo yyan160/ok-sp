@@ -20,6 +20,26 @@ from src.daily_flow.report import record_summary
 
 ACCOUNT = '某玩家账号'
 UID = '1234567890'
+ARCHIVE, CANCEL = '已核对，归档', '取消'  # 归档确认框的两个按钮
+
+
+def confirm_box():
+    """正在等玩家回答的归档确认框，没有时为 None。"""
+    from PySide6.QtWidgets import QApplication
+    return QApplication.activeModalWidget()
+
+
+def press_button(box, text):
+    """点确认框里写着 text 的按钮；没有就取消，免得测试一直等下去。返回所有按钮上的字。"""
+    from PySide6.QtWidgets import QPushButton
+    buttons = {button.text(): button for button in box.findChildren(QPushButton)}
+    buttons[text].click() if text in buttons else box.reject()
+    return list(buttons)
+
+
+def shown_text(window):
+    from PySide6.QtWidgets import QLabel
+    return '\n'.join(label.text() for label in window.findChildren(QLabel))
 
 
 def daily_record(**extra):
@@ -538,6 +558,15 @@ class RealRecordTests(Fixture):
         self.journal.reserve_overlay_close(token, 'mail')
         self.assertTrue(self.only_record().archivable)
 
+    def test_old_detective_record_explains_when_to_archive(self):
+        journal = self.journal.for_module('detective')
+        journal.begin(ActionPlan('detective', 'detective-3', 'pass_tasks', 'pass_tasks_claim',
+                                 '等待界面回执', mutating=True))
+        hint = self.only_record().check_hint()
+        for phrase in ('纪事', '12000/12000', '经验没变', '归档', '下周刷新后再领', '行录', '不能确认时保留记录'):
+            self.assertIn(phrase, hint)
+        self.assertTrue(journal.has_pending())
+
     def test_hints_follow_the_action_not_just_the_module(self):
         hints = {}
         for name in self.PLANS:
@@ -850,7 +879,8 @@ class CrashSafetyTests(Fixture):
                 journal = self.restarted()
                 if step in self.PRE_MOVE:
                     self.assert_blocked(journal, everywhere=False)
-                    self.assertFalse(journal.coffee_reward().has_pending())  # 已解决的标记不阻止其他作用域
+                    self.assertFalse(journal.blocker_paths())
+                    self.assertTrue(journal.coffee_reward().has_pending())  # 原位的全局记录仍生效
                     [entry] = list_pending_records(journal)
                     self.assertEqual(entry.kind, DAILY)  # 原记录仍在原位，可重新核对归档
                     self.archive(entry)
@@ -1095,7 +1125,7 @@ class CollisionReviewTests(Fixture):
         self.assertTrue(self.result_meta()['status'].startswith('未归档'))
         journal = CrashSafetyTests.restarted(self)
         self.assertTrue(journal.has_pending())
-        self.assertFalse(journal.coffee_reward().has_pending())  # 只由原位记录按平时规则阻止
+        self.assertTrue(journal.coffee_reward().has_pending())  # 只由原位记录按平时规则阻止
 
     def test_guard_publish_never_overwrites_a_name_taken_in_the_window(self):
         # 检查之后、发布之前，标记的正式名被别人占用：不能覆盖。
@@ -1486,7 +1516,8 @@ sys.path.insert(0, root)
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QDialog, QPushButton, QVBoxLayout
+import shiboken6
 app = QApplication([])
 from src.daily_flow.actions import WindowLeaseManager
 from src.daily_flow.journal import ActionJournal
@@ -1504,12 +1535,11 @@ def result_dialog():
     dialog.show()
     return dialog, view
 
-def box():
-    boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
-    return boxes[0] if boxes else None
+def archive():
+    next(b for b in QApplication.activeModalWidget().findChildren(QPushButton) if b.text() == '已核对，归档').click()
 
 def press(key):
-    target = box()
+    target = QApplication.activeModalWidget()
     log.setdefault('boxes', []).append(target is not None)
     if target is not None:
         widget = target.focusWidget() or target
@@ -1528,7 +1558,17 @@ log['after_escape'] = (folder / 'daily-pending.json').exists()
 log['manager_alive_after_result_closed'] = manager.isVisible()
 log['same_manager'] = log['second'][1].open_pending_manager(journal, leases) is manager
 log['second'][0].close()
-QTimer.singleShot(100, lambda: box().button(QMessageBox.StandardButton.Yes).click())
+# 确认框自己或详情窗口在确认期间被销毁：都当作取消，记录不动。
+QTimer.singleShot(100, lambda: shiboken6.delete(QApplication.activeModalWidget()))
+manager.archive_button.click()
+log['after_box_destroyed'] = (folder / 'daily-pending.json').exists()
+manager.destroyed.connect(lambda: QTimer.singleShot(0, archive))  # 详情窗口真的没了才点归档，和机器快慢无关
+QTimer.singleShot(100, manager.close)
+manager.archive_button.click()
+log['manager_destroyed'] = not shiboken6.isValid(manager)
+log['after_manager_destroyed'] = (folder / 'daily-pending.json').exists()
+manager = log['second'][1].open_pending_manager(journal, leases, 'daily-pending.json')
+QTimer.singleShot(100, archive)
 manager.archive_button.click()
 log['after_yes'] = (folder / 'daily-pending.json').exists()
 log['status_says_not_paid'] = '不代表到账' in manager.status.text()
@@ -1552,7 +1592,8 @@ class ManagerLifetimeSubprocessTests(Fixture):
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         log = json.loads(done.stdout.strip().splitlines()[-1])
         self.assertEqual(log, {'boxes': [True], 'after_escape': True, 'manager_alive_after_result_closed': True,
-                               'same_manager': True, 'after_yes': False, 'status_says_not_paid': True})
+                               'same_manager': True, 'after_box_destroyed': True, 'manager_destroyed': True,
+                               'after_manager_destroyed': True, 'after_yes': False, 'status_says_not_paid': True})
 
 
 @unittest.skipUnless(importlib.util.find_spec('PySide6'), '离屏界面测试需要 PySide6（Windows 运行环境自带）')
@@ -1560,8 +1601,11 @@ class PendingRecordsOffscreenTests(Fixture):
     @classmethod
     def setUpClass(cls):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtCore import QCoreApplication, QEvent
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+        # 测试里没有事件循环，关掉的窗口一直排队等删除；拖到进程收尾才删，测试全过了进程也可能崩。
+        cls.addClassCleanup(QCoreApplication.sendPostedEvents, None, QEvent.Type.DeferredDelete)
 
     def tearDown(self):
         from shiboken6 import isValid
@@ -1570,6 +1614,7 @@ class PendingRecordsOffscreenTests(Fixture):
         if overview._manager is not None and isValid(overview._manager):
             overview._manager.close()
         overview._manager = None
+        overview._seen.clear()  # 用例之间不带走「已经看过」
         for widget in QApplication.topLevelWidgets():
             if isinstance(widget, QDialog) and widget.isVisible():
                 widget.close()
@@ -1618,7 +1663,7 @@ class PendingRecordsOffscreenTests(Fixture):
         notice = watch.check()
         self.assertIsNotNone(notice)
         self.assertTrue(notice.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
-        self.assertIn('咖啡工坊', notice.findChildren(__import__('PySide6.QtWidgets', fromlist=['QLabel']).QLabel)[0].text())
+        self.assertIn('咖啡工坊', shown_text(notice))
         notice.close()
         self.assertIsNone(watch.check())  # 同一批记录不重复提示
         lease = self.leases.acquire()
@@ -1685,36 +1730,35 @@ class PendingRecordsOffscreenTests(Fixture):
             app.dialog.close()
 
     def answer_box(self, dialog, key=None, button=None):
-        """确认框弹出后用真实按键或按钮作答，不替换 question()/ask_confirm。"""
+        """确认框弹出后用真实按键或按钮作答，不替换 ask_confirm。都不给时点窗口右上角的关闭。"""
         from PySide6.QtCore import QEvent, Qt, QTimer
         from PySide6.QtGui import QKeyEvent
-        from PySide6.QtWidgets import QApplication, QMessageBox
+        from PySide6.QtWidgets import QApplication, QPushButton
         seen = {}
 
-        def visible_box():
-            boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
-            return boxes[0] if boxes else None
-
         def answer():
-            box = visible_box()
+            box = confirm_box()
             seen['box'] = box is not None and box is dialog.confirm_box
             if box is None:
                 return
-            seen['default'] = box.standardButton(box.defaultButton())
-            seen['escape'] = box.standardButton(box.escapeButton())
-            seen['text'] = box.text()
+            seen['default'] = [b.text() for b in box.findChildren(QPushButton) if b.isDefault()]
+            seen['focus'] = box.focusWidget().text()
+            seen['text'] = shown_text(box)
             if button is not None:
-                box.button(button).click()
+                seen['buttons'] = press_button(box, button)
+                return
+            if key is None:
+                box.close()
                 return
             widget = box.focusWidget() or box
             for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
                 QApplication.sendEvent(widget, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier))
 
-        def give_up():  # 作答失败时按「否」关闭，避免测试卡死在模态循环里。
-            box = visible_box()
+        def give_up():  # 作答失败时取消，避免测试卡死在模态循环里。
+            box = confirm_box()
             if box is not None:
                 seen['gave_up'] = True
-                box.done(QMessageBox.StandardButton.No)
+                box.reject()
 
         # 用 QTimer 对象并在点击返回后停掉：单次定时器留到后面会去答别的用例的确认框（复核 #143）。
         timers = [QTimer(), QTimer()]
@@ -1729,13 +1773,11 @@ class PendingRecordsOffscreenTests(Fixture):
                 timer.stop()
         self.assertNotIn('gave_up', seen)
         self.assertTrue(seen.get('box'), '没有找到由管理窗口持有的确认框')
-        self.assertEqual(seen['default'], QMessageBox.StandardButton.No)
-        self.assertEqual(seen['escape'], QMessageBox.StandardButton.No)
+        self.assertEqual((seen['default'], seen['focus']), ([CANCEL], CANCEL))
         return seen
 
-    def test_real_confirmation_box_defaults_to_no_for_enter_and_escape(self):
+    def test_real_confirmation_box_defaults_to_cancel_for_enter_escape_and_close(self):
         from PySide6.QtCore import Qt
-        from PySide6.QtWidgets import QMessageBox
         files = self.write_all()
         dialog = self.dialog()
         dialog.list.setCurrentRow(0)
@@ -1745,11 +1787,24 @@ class PendingRecordsOffscreenTests(Fixture):
         self.assertIn('已取消', dialog.status.text())
         self.answer_box(dialog, key=Qt.Key.Key_Escape)
         self.assertEqual(self.tree(), before)
-        self.answer_box(dialog, button=QMessageBox.StandardButton.No)
+        self.answer_box(dialog)
         self.assertEqual(self.tree(), before)
-        self.answer_box(dialog, button=QMessageBox.StandardButton.Yes)
+        self.answer_box(dialog, button=CANCEL)
+        self.assertEqual(self.tree(), before)
+        self.answer_box(dialog, button=ARCHIVE)
         self.assertFalse((self.dir / 'daily-pending.json').exists())
         self.assertEqual((self.dir / 'daily-pending-coffee.json').read_bytes(), files['daily-pending-coffee.json'])
+
+    def test_confirmation_names_the_record_and_says_what_each_button_does(self):
+        self.write_all()
+        dialog = self.dialog()
+        dialog.select_record('daily-pending-coffee.json')
+        seen = self.answer_box(dialog, button=CANCEL)
+        self.assertEqual(seen['buttons'], [ARCHIVE, CANCEL])  # 不是系统自带的 Yes / No
+        for part in ('咖啡工坊领奖记录', 'coffee:coffee_reward', 'daily-pending-coffee.json',
+                     '归档后解除的保护', '锁定咖啡、红藤和刷狼人消耗空闲行程的领奖', ARCHIVE_DIR_NAME, '不代表到账',
+                     '不会领取、重跑或计入已核验'):
+            self.assertIn(part, seen['text'])
 
     def test_refresh_with_scoped_journal_shows_nothing_archivable(self):
         from src.overview import PendingRecordsDialog
@@ -1785,8 +1840,7 @@ class PendingRecordsOffscreenTests(Fixture):
         with patch.object(dialog, 'ask_confirm', return_value=False):
             dialog.archive_button.click()
         self.assertIn('已取消', dialog.status.text())
-        from PySide6.QtWidgets import QMessageBox
-        self.answer_box(dialog, button=QMessageBox.StandardButton.No)
+        self.answer_box(dialog, button=CANCEL)
         dialog.close()
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.dialog().list.count(), 4)  # 重新打开（相当于重启后）仍在
@@ -1796,8 +1850,7 @@ class PendingRecordsOffscreenTests(Fixture):
         dialog = self.dialog()
         row = [r.kind for r in dialog.records].index(COFFEE)
         dialog.list.setCurrentRow(row)
-        from PySide6.QtWidgets import QMessageBox
-        seen = self.answer_box(dialog, button=QMessageBox.StandardButton.Yes)
+        seen = self.answer_box(dialog, button=ARCHIVE)
         self.assertIn('不代表到账', seen['text'])
         self.assertNotIn(self.tmp.name, seen['text'])
         self.assertIn('已归档 daily-pending-coffee.json', dialog.status.text())
@@ -1840,18 +1893,16 @@ class PendingRecordsOffscreenTests(Fixture):
         self.assertNotIn(self.tmp.name, dialog.detail.text())
 
     def test_unexpected_os_error_in_archive_is_shown_not_raised(self):
-        from PySide6.QtWidgets import QMessageBox
         self.write('daily-pending.json', daily_record())
         dialog = self.dialog()
         dialog.list.setCurrentRow(0)
         with patch('src.overview.archive_pending_record', side_effect=PermissionError('AV')):
-            self.answer_box(dialog, button=QMessageBox.StandardButton.Yes)
+            self.answer_box(dialog, button=ARCHIVE)
         self.assertIn('未归档', dialog.status.text())
         self.assertIn('PermissionError', dialog.status.text())
         self.assertEqual(dialog.list.count(), 1)
 
     def test_listing_denied_shows_notice_and_overview_entry(self):
-        from PySide6.QtWidgets import QLabel
         from src.daily_flow.contracts import ModuleResult, ModuleStatus
         from src.daily_flow.report import DailyReport
         from src.overview import PENDING_ENTRY, Overview, PendingWatch
@@ -1862,7 +1913,7 @@ class PendingRecordsOffscreenTests(Fixture):
         with patch('os.scandir', side_effect=PermissionError('listing denied')):
             notice = watch.check()
             self.assertIsNotNone(notice)
-            self.assertIn('归档异常保护记录', notice.findChildren(QLabel)[0].text())
+            self.assertIn('归档异常保护记录', shown_text(notice))
             done = DailyReport.create()
             done.modules.append(ModuleResult('mail', ModuleStatus.COMPLETED, '邮件'))
             view = Overview()
@@ -2062,8 +2113,6 @@ RAISE_SITES = [
     ('src/game_start.py', '未找到可核验的官方启动入口。请先从官方启动器进入游戏一次，助手会连接现有窗口。', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/coffee_reward.py', '咖啡工坊领奖结果不明，保留待核验记录，不重试', 'kept'),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖记录缺失，未提交', ''),
-    ('src/daily_flow/modules/riding_reward.py', '骑术领奖结果不明，已保留记录，不重试', 'kept'),
     ('src/daily_flow/modules/vine_reward.py', '红藤领奖记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级记录缺失，未提交', ''),
     ('src/daily_flow/modules/vine_shop.py', '红藤升级结果不明，已停止并保留记录，不重试', 'kept'),
@@ -2083,6 +2132,7 @@ RAISE_SITES = [
     ('src/daily_flow/journal.py', '本次弹层关闭权限无效', ''),
     ('src/daily_flow/journal.py', '待核验记录与本次回执不匹配，保留原记录。', 'kept'),
     ('src/daily_flow/journal.py', '缺少核验证据，不能清除待核验记录。', 'kept'),
+    ('src/daily_flow/journal.py', '待核验记录一直被其他程序占用，没能更新，这一笔按结果不明保留。', 'kept'),
 ]
 
 
@@ -2187,6 +2237,7 @@ class RecoveryOffscreenTests(Fixture):
                 widget.close()
             if hasattr(overview, name):
                 setattr(overview, name, None)
+        overview._seen.clear()  # 用例之间不带走「已经看过」
         for widget in QApplication.topLevelWidgets():
             if isinstance(widget, QDialog) and widget.isVisible():
                 widget.close()
@@ -2215,9 +2266,7 @@ class RecoveryOffscreenTests(Fixture):
         self.addCleanup(lambda: prompt.close() if __import__('shiboken6').isValid(prompt) else None)
         return prompt
 
-    def prompt_text(self, prompt):
-        from PySide6.QtWidgets import QLabel
-        return '\n'.join(label.text() for label in prompt.findChildren(QLabel))
+    prompt_text = staticmethod(shown_text)
 
     def buttons(self, prompt):
         from PySide6.QtWidgets import QPushButton
@@ -2228,7 +2277,7 @@ class RecoveryOffscreenTests(Fixture):
         message = self.message(self.journal.coffee_reward())
         prompt = self.prompt(message)
         text = self.prompt_text(prompt)
-        self.assertIn('咖啡工坊 20 行程领奖记录', text)
+        self.assertIn('咖啡工坊领奖记录', text)
         self.assertIn('coffee:coffee_reward', text)
         self.assertIn('2026-12-19', text)
         self.assertIn('影响', text)
@@ -2252,6 +2301,27 @@ class RecoveryOffscreenTests(Fixture):
         self.assertIn('4 笔', page.summary.text())
         self.assertTrue(self.journal.has_pending())
 
+    def test_prompt_starts_on_cancel_and_enter_or_escape_only_closes_it(self):
+        from PySide6.QtCore import Qt
+        from shiboken6 import isValid
+        from src.daily_flow.failure import ResultView
+        self.write_scoped()
+        message, before = self.message(self.journal.coffee_reward()), self.tree()
+        result = ResultView('咖啡工坊', headline='咖啡工坊：提交结果不明', first='窗口失焦', detail='建议')
+        for extra in (None, result):
+            for key in (Qt.Key.Key_Return, Qt.Key.Key_Space, Qt.Key.Key_Escape):
+                with self.subTest(key=key, diagnosis=extra is not None):
+                    prompt = self.overview().show_blocked_prompt(message, self.journal, self.leases, '咖啡工坊', extra)
+                    self.app.processEvents()
+                    self.assertTrue(prompt.archive_button.isEnabled())
+                    self.assertEqual([b.text() for b in self.buttons(prompt).values() if b.isDefault()], [CANCEL])
+                    self.assertEqual(prompt.focusWidget().text(), CANCEL)
+                    self.press(prompt.focusWidget(), key)
+                    self.assertFalse(isValid(prompt) and prompt.isVisible())
+                    self.assertIsNone(confirm_box())
+                    self.assertIsNone(self.overview()._manager)  # 没有走到归档那一步
+                    self.assertEqual(self.tree(), before)
+
     def test_view_details_opens_manager_on_that_record(self):
         self.write_scoped()
         prompt = self.prompt(self.message(self.journal.vine_shop()))
@@ -2263,15 +2333,15 @@ class RecoveryOffscreenTests(Fixture):
 
     def answer_next_box(self, button):
         from PySide6.QtCore import QTimer
-        from PySide6.QtWidgets import QApplication, QMessageBox
         seen = {}
 
         def answer():
-            boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
-            seen['box'] = bool(boxes)
-            if boxes:
-                seen['text'] = boxes[0].text()
-                boxes[0].button(button).click()
+            box = confirm_box()
+            seen['box'] = box is not None
+            if box is not None:
+                seen['text'] = shown_text(box)
+                seen['center'] = box.geometry().center()
+                press_button(box, button)
 
         timer = QTimer()
         timer.setSingleShot(True)
@@ -2288,19 +2358,18 @@ class RecoveryOffscreenTests(Fixture):
         loop.exec()
 
     def test_archive_this_one_moves_only_that_record_and_refreshes(self):
-        from PySide6.QtWidgets import QMessageBox
         files = self.write_scoped()
         page = api(self, 'PendingPage', self.overview())(self.journal, self.leases)
         self.addCleanup(page.deleteLater)
         prompt = self.prompt(self.message(self.journal.coffee_reward()))
         before = self.tree()
-        seen = self.answer_next_box(QMessageBox.StandardButton.No)
+        seen = self.answer_next_box(CANCEL)
         self.buttons(prompt)['我已核对，归档此笔'].click()
         self.assertTrue(seen.get('box'))
-        self.assertEqual(self.tree(), before)  # 二次确认选「否」：不动任何文件
+        self.assertEqual(self.tree(), before)  # 二次确认选「取消」：不动任何文件
         self.assertTrue(prompt.isVisible())  # 未归档时提示留着，并说明原因
         self.assertIn('已取消', self.prompt_text(prompt))
-        seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+        seen = self.answer_next_box(ARCHIVE)
         self.buttons(prompt)['我已核对，归档此笔'].click()
         self.assertIn('daily-pending-coffee.json', seen['text'])
         self.assertIn('不代表到账', seen['text'])
@@ -2317,13 +2386,12 @@ class RecoveryOffscreenTests(Fixture):
         self.assertIn('不代表到账', self.overview()._manager.status.text())
 
     def test_archive_refuses_when_record_changed_after_prompt(self):
-        from PySide6.QtWidgets import QMessageBox
         self.write_scoped()
         prompt = self.prompt(self.message(self.journal.coffee_reward()))
         replaced = coffee_record()
         replaced['token'] = 'coffee:coffee_reward:1766000000000000099'
         data = self.write('daily-pending-coffee.json', replaced)
-        seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+        seen = self.answer_next_box(ARCHIVE)
         self.buttons(prompt)['我已核对，归档此笔'].click()
         self.settle()
         self.assertFalse(seen.get('box'))  # 不对换过的那一笔弹确认
@@ -2386,7 +2454,6 @@ class RecoveryOffscreenTests(Fixture):
 
     def test_notification_during_confirmation_is_shown_afterwards(self):
         from PySide6.QtCore import QTimer
-        from PySide6.QtWidgets import QApplication, QMessageBox
         self.write_scoped()
         overview = self.overview()
         prompt = self.prompt(self.message(self.journal.coffee_reward()))
@@ -2395,8 +2462,7 @@ class RecoveryOffscreenTests(Fixture):
 
         def notify_then_answer():
             during['kept'] = overview.show_blocked_prompt(vine_message, self.journal, self.leases) is prompt
-            boxes = [w for w in QApplication.topLevelWidgets() if isinstance(w, QMessageBox) and w.isVisible()]
-            boxes[0].button(QMessageBox.StandardButton.No).click()
+            press_button(confirm_box(), CANCEL)
 
         timer = QTimer()
         timer.setSingleShot(True)
@@ -2454,7 +2520,7 @@ class RecoveryOffscreenTests(Fixture):
         manager = self.overview()._manager
         self.assertIsNone(manager.selected())
         self.assertIn('可能已核验或归档', manager.detail.text())
-        seen = self.answer_next_box(__import__('PySide6.QtWidgets', fromlist=['QMessageBox']).QMessageBox.StandardButton.Yes)
+        seen = self.answer_next_box(ARCHIVE)
         self.buttons(prompt)['我已核对，归档此笔'].click()
         self.settle()
         self.assertFalse(seen.get('box'))  # 不对别的记录弹确认
@@ -2493,7 +2559,6 @@ class RecoveryOffscreenTests(Fixture):
         self.assertIn('查看详情', self.buttons(prompt))
 
     def test_manager_keeps_selection_by_name_and_never_preselects(self):
-        from PySide6.QtWidgets import QMessageBox
         self.write('daily-pending-coffee.json', coffee_record())
         self.write('daily-pending-vine-shop.json', vine_record())
         dialog = self.dialog()
@@ -2506,7 +2571,7 @@ class RecoveryOffscreenTests(Fixture):
         self.assert_detail_matches_selection(dialog)
         lease = self.leases.acquire()
         try:
-            seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+            seen = self.answer_next_box(ARCHIVE)
             dialog.archive_button.click()
         finally:
             lease.release()
@@ -2514,7 +2579,7 @@ class RecoveryOffscreenTests(Fixture):
         self.assertEqual(dialog.selected().kind, VINE_SHOP)  # 被拒绝时仍是这一笔
         self.assert_detail_matches_selection(dialog)
         self.settle()
-        seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+        seen = self.answer_next_box(ARCHIVE)
         dialog.archive_button.click()
         self.assertTrue(seen.get('box'))
         self.assertFalse((self.dir / 'daily-pending-vine-shop.json').exists())
@@ -2629,14 +2694,13 @@ class RecoveryOffscreenTests(Fixture):
         self.assert_picked(manager, row)
 
     def test_nothing_is_picked_again_after_archiving_one(self):
-        from PySide6.QtWidgets import QMessageBox
         self.write_scoped()
         prompt = self.prompt(self.message(self.journal.coffee_reward()))
         manager = self.open_manager()
         self.click_row(manager, 0)
         for left, button in ((2, manager.archive_button), (1, self.buttons(prompt)['我已核对，归档此笔'])):
             with self.subTest(left=left):
-                seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+                seen = self.answer_next_box(ARCHIVE)
                 button.click()
                 self.settle()
                 self.assertTrue(seen.get('box'))
@@ -2647,13 +2711,12 @@ class RecoveryOffscreenTests(Fixture):
                 self.assert_picked(manager, None)
 
     def test_refused_archive_keeps_prompt_and_record_while_task_runs(self):
-        from PySide6.QtWidgets import QMessageBox
         self.write_scoped()
         prompt = self.prompt(self.message(self.journal.coffee_reward()))
         before = self.tree()
         lease = self.leases.acquire()  # 有任务正在操作游戏窗口
         try:
-            seen = self.answer_next_box(QMessageBox.StandardButton.Yes)
+            seen = self.answer_next_box(ARCHIVE)
             self.buttons(prompt)['我已核对，归档此笔'].click()
         finally:
             lease.release()
@@ -2711,6 +2774,18 @@ class RecoveryOffscreenTests(Fixture):
         page.open_button.click()
         self.assertEqual(self.overview()._manager.list.count(), 1)
 
+    def test_page_shows_separate_locks_and_their_scopes(self):
+        self.journal.for_module('mail').begin(ActionPlan('mail', 'mail-1', 'reward_mail', 'mail_all', '邮件'))
+        self.journal.for_module('estate').begin_estate('当前可领取')
+        page = self.overview().PendingPage(self.journal, self.leases)
+        self.addCleanup(page.deleteLater)
+        self.assertIn('2 笔', page.summary.text())
+        for record in list_pending_records(self.journal):
+            self.assertIn(record.scope, page.records_text())
+            self.assertIn(record.operation, page.records_text())
+        page.open_button.click()
+        self.assertEqual(self.overview()._manager.list.count(), 2)
+
     def test_page_shows_empty_records_and_read_error_states(self):
         page = api(self, 'PendingPage', self.overview())(self.journal, self.leases)
         self.addCleanup(page.deleteLater)
@@ -2735,7 +2810,6 @@ class RecoveryOffscreenTests(Fixture):
         self.assertEqual((page.state.tone, len(page.records.rows)), ('warning', 4))
 
     def test_watch_refreshes_page_and_reports_read_errors(self):
-        from PySide6.QtWidgets import QLabel
         overview = self.overview()
         page = api(self, 'PendingPage', overview)(self.journal, self.leases)
         self.addCleanup(page.deleteLater)
@@ -2750,8 +2824,146 @@ class RecoveryOffscreenTests(Fixture):
                 patch.object(_journal_module, 'list_pending_records', side_effect=PermissionError('denied')):
             notice = watch.check()
             self.assertIsNotNone(notice)
-            self.assertIn('无法读取', notice.findChildren(QLabel)[0].text())
+            self.assertIn('无法读取', shown_text(notice))
             self.assertIn('无法读取', page.summary.text())
+
+    # ---- 提醒：页面或详情窗口开着时不弹，看过的不再弹，新的一笔照常弹 ----
+    def watch(self):
+        watch = self.overview().PendingWatch(None, self.journal, self.leases, interval_ms=3_600_000)
+        self.addCleanup(watch.deleteLater)
+        self.app.processEvents()  # 启动时的第一次检查，这时还没有记录
+        return watch
+
+    def new_estate_record(self):
+        self.write('estate-pending.txt', '2026-12-18 08:30:00 可获得奖励'.encode('utf8'))
+
+    def test_no_reminder_over_the_open_detail_window(self):
+        watch = self.watch()
+        self.write_scoped()
+        manager = self.open_manager()
+        self.assertIsNone(watch.check())
+        self.new_estate_record()  # 详情窗口不会自己刷新，这一笔还没列出来
+        self.assertIsNone(watch.check())
+        manager.close()
+        self.app.processEvents()
+        notice = watch.check()
+        self.assertIsNotNone(notice)  # 关掉详情窗口后再提醒，不会漏掉
+        self.assertIn('地产领取记录', shown_text(notice))
+        self.open_manager()
+        watch.check()
+        self.app.processEvents()
+        self.assertFalse(__import__('shiboken6').isValid(notice))  # 已弹出的提醒也收起
+        self.overview()._manager.close()
+        self.app.processEvents()
+        self.assertIsNone(watch.check())  # 四笔都在详情窗口里列过
+
+    def test_no_reminder_while_the_page_is_open(self):
+        from PySide6.QtCore import Qt
+        watch = self.watch()
+        page = watch.page = self.overview().PendingPage(self.journal, self.leases)
+        self.addCleanup(page.deleteLater)
+        page.show()
+        self.write_scoped()
+        self.assertIsNone(watch.check())
+        self.assertIn('3 笔', page.summary.text())
+        page.hide()
+        self.assertIsNone(watch.check())  # 刚在页面上看过
+        page.show()
+        page.setWindowState(Qt.WindowState.WindowMinimized)
+        self.new_estate_record()
+        self.assertIsNotNone(watch.check())  # 主窗口最小化时看不到页面，照常提醒
+
+    def test_no_second_reminder_for_the_rest_after_archiving_one(self):
+        watch = self.watch()
+        self.write_scoped()
+        watch.check().close()
+        coffee = next(r for r in list_pending_records(self.journal) if r.kind == COFFEE)
+        archive_pending_record(coffee, confirmed=True, journal=self.journal, lease_manager=self.leases)
+        self.assertIsNone(watch.check())
+        self.new_estate_record()
+        notice = watch.check()
+        self.assertIsNotNone(notice)
+        self.assertIn('3 笔', shown_text(notice))
+
+    def test_read_error_is_reported_again_when_it_comes_back_but_records_are_not(self):
+        watch = self.watch()
+        self.write_scoped()
+        watch.check().close()
+        unreadable = patch.object(self.overview(), 'list_pending_records', side_effect=PermissionError('denied'))
+        with unreadable:
+            watch.check().close()
+            self.assertIsNone(watch.check())
+        self.assertIsNone(watch.check())  # 恢复读取后，那三笔早就提醒过
+        with unreadable:
+            self.assertIn('无法读取', shown_text(watch.check()))
+
+    def test_popups_open_over_the_app_and_mid_screen_only_when_it_is_minimized(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QVBoxLayout, QWidget
+        overview = self.overview()
+        self.write_scoped()
+
+        def assert_near(center, target):
+            far = max(abs(center.x() - target.x()), abs(center.y() - target.y()))
+            self.assertLessEqual(far, 45)  # Qt 会给标题栏留出 40 像素
+
+        app = QWidget()
+        self.addCleanup(app.deleteLater)
+        screen = app.screen().availableGeometry()
+        app.setGeometry(screen.x(), screen.y(), screen.width(), screen.height()*7//10)  # 靠上，不在屏幕正中
+        with patch.object(overview, '_pages', []):
+            page = overview.PendingPage(self.journal, self.leases)
+            QVBoxLayout(app).addWidget(page)
+            page.hide()  # 主界面停在别的页
+            app.show()
+            watch = self.watch()
+            assert_near(watch.notice.geometry().center(), app.geometry().center())
+            manager = self.open_manager()
+            assert_near(manager.geometry().center(), app.geometry().center())
+            manager.setGeometry(screen.x(), screen.y(), 560, 480)
+            manager.list.setCurrentRow(0)
+            seen = self.answer_next_box(CANCEL)
+            manager.archive_button.click()
+            assert_near(seen['center'], manager.geometry().center())
+            manager.close()
+            prompt = self.prompt(self.message(self.journal.coffee_reward()))
+            assert_near(prompt.geometry().center(), app.geometry().center())
+            app.setWindowState(Qt.WindowState.WindowMinimized)  # Windows 把最小化的窗口移到屏幕外很远
+            self.new_estate_record()
+            assert_near(watch.check().geometry().center(), screen.center())
+
+    def test_popups_keep_every_line_at_the_smallest_size_with_one_main_button(self):
+        from PySide6.QtWidgets import QLabel, QPushButton
+        from ok.ui.qt.kit import Button
+        from src.daily_flow.failure import ResultView
+        overview = self.overview()
+        self.write_scoped()
+        message = self.message(self.journal.coffee_reward())
+        result = ResultView('咖啡工坊', headline='咖啡工坊：提交结果不明', first='窗口失焦', detail='建议\n'*20)
+        plain, explained = (overview.BlockedPrompt(message, self.journal, self.leases, '咖啡工坊', extra)
+                            for extra in (None, result))
+        notice = self.watch().notice
+        box = overview.ConfirmBox(plain.target)
+        for name, popup in (('提醒', notice), ('受阻提示', plain), ('带诊断的受阻提示', explained), ('确认框', box)):
+            self.addCleanup(popup.close)
+            popup.show()
+            if popup is explained:
+                popup.expand_button.click()
+                popup.note.setText('未归档：' + '有任务正在操作游戏窗口，请先停止任务。'*4)
+            for width in (popup.minimumWidth(), popup.minimumWidth() + 300):
+                with self.subTest(name, width=width):
+                    popup.resize(width, 0)
+                    for _ in range(3):
+                        self.app.processEvents()
+                    for label in popup.findChildren(QLabel):
+                        if label.isVisible() and label.wordWrap():
+                            self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()), label.text())
+                    buttons = [b for b in popup.findChildren(QPushButton) if b.isVisible()]
+                    for button in buttons:
+                        self.assertIsInstance(button, Button)
+                        place = button.rect().translated(button.mapTo(popup, button.rect().topLeft()))
+                        self.assertTrue(popup.rect().contains(place), button.text())
+                    self.assertEqual([b.variant for b in buttons].count('primary'), 1)
 
     def test_blocked_daily_overview_links_each_blocking_record(self):
         from src.daily_flow.contracts import ModuleResult, ModuleStatus
@@ -2818,7 +3030,9 @@ class RecoveryOffscreenTests(Fixture):
             app.on_show_main_window(window)
             if hasattr(app, '_on_notification'):  # disconnect(None) 会清掉全部订阅
                 self.addCleanup(communicate.notification.disconnect, app._on_notification)
-            self.assertEqual([(text, icon) for _w, icon, text, _s in window.pages], [('待核验记录', 'alert')])
+            self.assertEqual([(text, icon) for _w, icon, text, _s in window.pages],
+                             [('待核验记录', 'alert'), ('打轴', 'timer'),
+                              ('抽卡总结', 'layers'), ('路线编辑', 'globe')])
             page = window.pages[0][0]
             self.assertIn('1 笔', page.summary.text())
             # 其他测试可能重新导入过 src.overview：用 preview 实际引用的那份模块。

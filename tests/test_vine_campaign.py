@@ -38,11 +38,21 @@ class CampaignTests(unittest.TestCase):
         self.inputs.append((key, point))
         self.native.point = None
 
+    def follow(self, stream):
+        """逐次给出下一个状态。回合开始页点击前的复核读到的仍是同一页，不占用脚本里的状态（#241）。"""
+        last = [None]
+
+        def step(*args):
+            if self.native.point is None or last[0] is not self.start:
+                last[0] = next(stream, self.done)
+            return last[0]
+        return step
+
     def simulate(self, states):
         stream = iter(states)
         def player():
             p = vine.Player()
-            p.step = Mock(side_effect=lambda *a: next(stream, self.done))
+            p.step = Mock(side_effect=CampaignTests.follow(self, stream))
             self.players.append(p)
             return p
         with acquire_window_lease() as lease:
@@ -205,9 +215,10 @@ class CampaignTests(unittest.TestCase):
         self.settings.update({'领取次数':2, vine.PAID_ADVANCE_OPTION:True})
         result=dict(page='result',won=True)
         exit_win=dict(page='exit_win',label='退出结算，前往下一关',click=(799,989))
+        stage=dict(page='stage',label='开始竞秘',click=(1668,988))  # 从关卡页开始，才知道是哪位角色
         with patch('src.daily_flow.modules.vine_reward.claim_once',return_value=5) as claim:
-            self.simulate([self.start]*2+[result]*2+[exit_win]*3)
-        self.assertEqual([k for k,_ in self.inputs],['activity_round','activity_exit_win'])
+            self.simulate([stage]*3+[self.start]*2+[result]*2+[exit_win]*3)
+        self.assertEqual([k for k,_ in self.inputs],['activity_stage','activity_round','activity_exit_win'])
         self.assertEqual(claim.call_args.args[-1],10)
 
     def test_entry_gap_between_paid_claims_keeps_the_verified_total(self):
@@ -258,7 +269,7 @@ class RewardReasonCampaignTests(unittest.TestCase):
         reads = list(samples)
         seen = []
 
-        def read(frame, task, hit, *, why=None):
+        def read(frame, task, hit, *, why=None, **_):
             # 每次读数都必须是活动刚取得的新帧，且不重复。
             self.assertIs(frame, self.frames[-1])
             self.assertFalse(any(frame is f for f in seen))
@@ -332,13 +343,13 @@ class RewardReasonCampaignTests(unittest.TestCase):
                     self.assertIn(part, text)
                 self.assertNotIn('奖励或行程未确认', text)
                 self.assertEqual([k for k, _ in self.inputs], ['activity_round', 'vine_claim'])
-                self.assertTrue(self.journal.has_pending())
+                self.assertTrue(self.journal.for_module('vine').has_pending())
                 # 恢复后再次运行：待核记录阻止领奖，不重发。
                 self.inputs.clear()
                 with self.assertRaises(RuntimeError):
                     self.run_reads(won, [before]*4)
                 self.assertNotIn('vine_claim', [k for k, _ in self.inputs])
-                self.journal.path.unlink()
+                self.journal.for_module('vine').path.unlink()
 
     def test_free_route_with_zero_claims_never_reads_reward(self):
         from src.daily_flow.modules import vine_reward

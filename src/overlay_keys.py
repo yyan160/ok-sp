@@ -10,6 +10,186 @@ HOLD = .6          # 长按秒数
 SETTLE = 1.5       # 任务刚结束这段时间内开始的按下不算开启，避免本想结束却又启动一轮
 DEFAULT_TASK = 'DailyUnifiedTask'
 ASSIST = '实时辅助'
+TOGGLE_SWITCH = 'F10 快捷开关常驻战斗'
+DEBOUNCE_SECONDS = 0.45
+
+_toggle_lock = threading.Lock()
+
+
+def _find_combat_assist(executor):
+    for task in getattr(executor, 'trigger_tasks', ()) or ():
+        if type(task).__name__ == 'CombatAssist':
+            return task
+    return None
+
+
+def _emit_notice(message, title='F10 快捷键', error=False):
+    try:
+        from ok.core.events import communicate
+        communicate.notification.emit(message, title, error, False, None, None, None)
+    except Exception:
+        pass
+
+
+def _update_task_ui(task):
+    try:
+        from ok.core.events import communicate
+        if hasattr(communicate, 'task'):
+            communicate.task.emit(task)
+    except Exception:
+        pass
+
+
+def quick_toggle_enabled():
+    try:
+        from ok import og
+        return og.global_config.get_config('高级').get(TOGGLE_SWITCH) is True
+    except Exception:
+        return False
+
+
+class QuickToggleLogic:
+    """F10 快捷开关常驻战斗状态机：按下边沿立即急停，空闲完整按下并松开后才开启。"""
+
+    def __init__(self, *, settle=SETTLE, debounce=DEBOUNCE_SECONDS):
+        self.settle = settle
+        self.debounce = debounce
+        self.mode = None          # None | 'stop' | 'disable' | 'arm_enable' | 'ignore'
+        self.busy_until = 0.0
+        self.last_action = -1e9
+
+    def cancel(self):
+        self.mode = None
+
+    def step(self, now, f10, busy, assist_enabled):
+        if busy:
+            self.busy_until = max(self.busy_until, now + self.settle)
+        if f10:
+            if self.mode is None:
+                if busy:
+                    self.mode = 'stop'
+                    self.busy_until = max(self.busy_until, now + self.settle)
+                    return 'stop_onetime'
+                if assist_enabled:
+                    self.mode = 'disable'
+                    self.busy_until = max(self.busy_until, now + self.settle)
+                    return 'disable'
+                if now >= self.busy_until and now - self.last_action >= self.debounce:
+                    self.mode = 'arm_enable'
+                else:
+                    self.mode = 'ignore'
+                return None
+            # 按住期间若出现新任务、排队或启动等待，急停永远优先，取消开启意图。
+            if busy and self.mode != 'stop':
+                self.mode = 'stop'
+                self.busy_until = max(self.busy_until, now + self.settle)
+                return 'stop_onetime'
+            if self.mode in ('stop', 'disable'):
+                self.busy_until = max(self.busy_until, now + self.settle)
+            return None
+        # F10 松开边沿：只有本次按下全程空闲且未曾停止任务，才在松开后开启，避免刚开启即被 F10 停掉。
+        action = None
+        if (self.mode == 'arm_enable' and not busy and not assist_enabled
+                and now >= self.busy_until and now - self.last_action >= self.debounce):
+            self.last_action = now
+            action = 'enable'
+        self.mode = None
+        return action
+
+
+def _resolve_runtime(executor=None, start_controller=None):
+    if executor is None:
+        try:
+            from ok import og
+            executor = getattr(og, 'executor', None)
+            if start_controller is None:
+                start_controller = getattr(getattr(og, 'app', None), 'start_controller', None)
+        except Exception:
+            executor = None
+    elif start_controller is None:
+        start_controller = getattr(executor, 'start_controller', None)
+    return executor, start_controller
+
+
+def _quick_state(executor, start_controller):
+    trigger = _find_combat_assist(executor)
+    current = getattr(executor, 'current_task', None)
+    queued = [t for t in (getattr(executor, 'onetime_task_queue', ()) or ())
+              if t is not trigger and getattr(t, 'enabled', False)]
+    starting = bool(getattr(start_controller, 'starting', False))
+    other_running = (current is not None and current is not trigger and getattr(current, 'enabled', True))
+    busy = bool(other_running or queued or starting)
+    combat_enabled = bool(trigger is not None and getattr(trigger, 'enabled', False))
+    return busy, trigger, combat_enabled, current, queued, starting
+
+
+def apply_quick_toggle(action, executor=None, start_controller=None):
+    """执行一次 F10 状态机动作（'stop_onetime' / 'disable' / 'enable'）。"""
+    executor, start_controller = _resolve_runtime(executor, start_controller)
+    if executor is None or action not in ('stop_onetime', 'disable', 'enable'):
+        return 'noop'
+    with _toggle_lock:
+        busy, trigger, combat_enabled, current, queued, starting = _quick_state(executor, start_controller)
+        if action == 'stop_onetime':
+            name = getattr(current, 'name', None) if (current is not None and current is not trigger) else None
+            if current is not None and current is not trigger:
+                try:
+                    current.disable()
+                except Exception:
+                    pass
+            for queued_task in queued:
+                if name is None:
+                    name = getattr(queued_task, 'name', None)
+                try:
+                    queued_task.disable()
+                except Exception:
+                    pass
+            if starting and callable(getattr(start_controller, 'cancel_start', None)):
+                try:
+                    start_controller.cancel_start()
+                except Exception:
+                    pass
+                if name is None:
+                    name = '启动等待'
+            if assists() and not getattr(executor, 'paused', False) and callable(getattr(executor, 'pause', None)):
+                try:
+                    executor.pause()
+                except Exception:
+                    pass
+            _emit_notice(f'已按 F10 停止「{name or "当前任务"}」；松开后再按 F10 可开关常驻自动战斗。')
+            return 'stopped_onetime'
+
+        if trigger is None:
+            return 'noop'
+
+        if action == 'disable':
+            if not combat_enabled:
+                return 'noop'
+            trigger.disable()
+            if hasattr(trigger, 'info_set'):
+                trigger.info_set('状态', '已关闭（按 F10 开启）')
+            _emit_notice('已关闭常驻自动战斗（再按 F10 开启）')
+            _update_task_ui(trigger)
+            return 'disabled'
+
+        # action == 'enable'：复核仍为空闲且未开启，防止按键松开与任务入队竞态。
+        if busy or combat_enabled:
+            return 'skipped_busy'
+        trigger.enable()
+        if getattr(executor, 'paused', False) and callable(getattr(executor, 'start', None)):
+            try:
+                executor.start()
+            except Exception:
+                pass
+        if hasattr(trigger, 'info_set'):
+            trigger.info_set('状态', '待机监听中（按 F10 关闭）')
+        _emit_notice('已开启常驻自动战斗（按 F10 关闭）')
+        _update_task_ui(trigger)
+        return 'enabled'
+
+
+def _dispatch_quick_toggle(action, executor, start_controller):
+    threading.Thread(target=apply_quick_toggle, args=(action, executor, start_controller), daemon=True).start()
 
 
 class KeyLogic:
@@ -71,13 +251,16 @@ class Hotkeys:
         self.last = None        # 最近用过的任务；None 表示实时辅助（没打开任何一项时用一键日常）
         self.stopping = False
         self.asked = 0.         # 上次要求开启的时刻，供小窗立刻显示「正在开启」
+        self.quick_logic = QuickToggleLogic()
         self.logic = KeyLogic()
 
     def next_task(self):
         """长按 F10 会开启的任务；None 表示开启实时辅助。"""
         from ok import og
-        if self.last is not None or assists():
+        if self.last is not None and getattr(self.last, 'visible', True):
             return self.last
+        if assists():
+            return None
         tasks = getattr(getattr(og, 'executor', None), 'onetime_tasks', None) or ()
         return next((t for t in tasks if type(t).__name__ == DEFAULT_TASK), None)
 
@@ -112,9 +295,25 @@ class Hotkeys:
                (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT, win32con.VK_LWIN)):
             down = [False, False]
             self.logic.since = None
+            self.quick_logic.cancel()
+        if quick_toggle_enabled():
+            now = time.monotonic()
+            executor, start_controller = _resolve_runtime()
+            if executor is not None:
+                busy, _, combat_enabled, _, _, _ = _quick_state(executor, start_controller)
+                quick_action = self.quick_logic.step(now, down[0], busy, combat_enabled)
+                if quick_action is not None:
+                    _dispatch_quick_toggle(quick_action, executor, start_controller)
+            else:
+                self.quick_logic.cancel()
+            action = self.logic.step(now, False, down[1], False, active())
+            if action == 'toggle':
+                self.toggle()
+            return
+        self.quick_logic.cancel()
         task = running_task()
         waiting = assisting()
-        if task is not None:
+        if task is not None and getattr(task, 'visible', True):     # 页面上点的导入不算，长按 F10 仍是原来那项
             self.last = task
         elif waiting and not self.stopping:
             self.last = None

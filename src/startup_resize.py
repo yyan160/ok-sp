@@ -1,20 +1,24 @@
 """启动阶段的调窗判断（#144）。不导入 Windows 或 OK，调窗与取帧由 src.windows 执行。
 
 顺序：确认不是启动初期的临时窗口 → 核实身份 → 调窗 → 句柄、客户区和连续新帧尺寸一致 → 才允许开始任务。
-游戏接受后又自己改回时，重新核实并只再调一次；游戏拒绝时不重复调整，只等待尺寸变好。
-没有 --resize 且自动调窗关闭时不改变窗口，只说明原因。
+尺寸不受支持（如 1920×1200）时直接改成屏幕放得下的标准尺寸，并在游戏画面上方用大白话说明；「高级」里关掉后只说明。受支持的尺寸从不改动。
+游戏接受后又改回时，重新核实并只再调一次；游戏拒绝时不重复调整，只告诉玩家怎么改并等尺寸变好。
 """
+from typing import NamedTuple
+
 from src.daily_flow.frame_gate import FrameGate
-from src.resolution import supported_size, unsupported_reason
+from src.log_overlay import BAD, GOOD, INFO, WARN
+from src.resolution import MIN_SIZE, RESIZE_TO, size_problem, supported_size, unsupported_reason
 
 CONFIRM_FRAMES = 2      # 调窗后须连续取得的新帧数
 CONFIRM_SECONDS = 10.0  # 等待客户区与截图一致的时限，另加窗口稳定时间
 STARTUP_SECONDS = 30.0  # 进程启动不足此时长时，窗口可能仍是会被替换的临时窗口
-MAX_RESIZES = 2         # 首次调整，加游戏自己改回后的一次
+MAX_RESIZES = 2         # 首次调整，加改回后的一次；实时辅助等待时沿用同一个计数
 
 READY, RESIZE, BLOCKED = 'ready', 'resize', 'blocked'
-KEEP_HINT = ('自动调窗已关闭，未改动游戏窗口。请在游戏内改为 1280×720 至 3840×2160 的 16:9 无黑边窗口，'
-             '或在「基本设置」开启「自动调整游戏分辨率」。等待期间改好会自动继续，超时后请重新点击开始。')
+WHERE = '请在游戏里改：按 Esc → 齿轮 → 图像'
+AGAIN = '改好后再点一次开始'
+SWITCH = '分辨率不对时自动改'  # 「高级」里的开关，默认开；关掉后只说明，不动窗口（#144）
 
 
 def requested_size(og):
@@ -23,10 +27,8 @@ def requested_size(og):
     return args.get('resize') or None
 
 
-def auto_resize_enabled(og):
-    """OK「基本设置」中的自动调窗开关。读不到时按关闭处理。"""
-    config = getattr(og, 'global_config', None)
-    return config is not None and config.get_config('Basic Options').get('Auto Resize Game Window') is True
+def switched_on(og):
+    return og.global_config.get_config('高级').get(SWITCH, True)
 
 
 def release_enforced_size(window):
@@ -41,22 +43,72 @@ def _text(size):
     return f'{size[0]}×{size[1]}'
 
 
+class Room(NamedTuple):
+    """游戏窗口能放多大。edges 是外框四边比客户区多出的像素，work 是屏幕去掉任务栏后的区域；顺序都是左、上、右、下。"""
+    edges: tuple
+    monitor: tuple
+    work: tuple
+
+    def fit(self):
+        """放得下的最大标准客户区，和外框应摆的 (x, y, 宽, 高)；都放不下时为 None。
+
+        有标题栏的窗口要避开任务栏，两侧和底部的边框是看不见的拖动边，可以伸出屏幕。无边框窗口可以占用整块屏幕。"""
+        left, top, right, bottom = self.edges
+        for width, height in RESIZE_TO:
+            for x0, y0, x1, y1 in (self.work,) if top else (self.work, self.monitor):
+                x, y = x0+(x1-x0-width)//2, y0+(y1-y0-top-height)//2
+                if x >= x0 and y >= y0:
+                    return (width, height), (x-left, y, width+left+right, height+top+bottom)
+        return None
+
+    def advice(self):
+        """没能自动改好时，玩家自己改的两步。"""
+        size = self.monitor[2]-self.monitor[0], self.monitor[3]-self.monitor[1]
+        if size[0] < MIN_SIZE[0] or size[1] < MIN_SIZE[1]:
+            return f'屏幕太小，放不下最低的 {_text(MIN_SIZE)}', '请先调高 Windows 的显示分辨率'
+        fit = self.fit()
+        if fit is None or supported_size(size):
+            return WHERE, '「显示模式」选「全屏」'
+        return WHERE, f'「显示模式」选「窗口」，「分辨率」选 {_text(min(fit[0], (1920, 1080)))}'
+
+
+# 游戏画面上方的提醒，每行是 (等级, 文字)，由 log_overlay.alert 显示。
+
+def wrong(size):
+    return ((BAD, size_problem(size)),)
+
+
+def fixing(size, goal):
+    return *wrong(size), (WARN, f'正在帮你改成 {_text(goal)}…')
+
+
+def waiting(size):
+    return *wrong(size), (WARN, '有任务正在操作游戏，等它让开就帮你改')
+
+
+def fixed(size):
+    return ((GOOD, f'已改成 {_text(size)}，继续'),)
+
+
 class StartupResize:
-    """一次开始点击中的调窗状态。requested 为 --resize 尺寸，auto_enabled 返回自动调窗是否开启。
+    """一次开始点击中的调窗状态。requested 为 --resize 尺寸；没有时只调不受支持的尺寸，目标见 fit。
 
-    launched 为 True 表示游戏由本次启动打开：没有调窗也须取得连续新帧（#211）。"""
+    launched 为 True 表示游戏由本次启动打开：没有调窗也须取得连续新帧（#211）。
+    allowed 每次要调之前问一遍玩家的开关，等待中关掉也立刻生效；--resize 是明确的要求，不问。"""
 
-    def __init__(self, requested=None, auto_enabled=lambda: False, launched=False):
+    def __init__(self, requested=None, launched=False, allowed=lambda: True):
         if requested is not None:
             requested = tuple(requested)
             reason = unsupported_reason(requested)
             if reason:
                 raise RuntimeError(f'--resize 指定的尺寸不受支持：{reason}。未改动游戏窗口，未运行任务。')
         self.requested = requested
-        self.auto_enabled = auto_enabled
         self.launched = launched
+        self.allowed = allowed
         self.resizes = 0
         self.reason = ''
+        self.fit = None  # 没有 --resize 时，下一次调窗的目标和外框（Room.fit）
+        self.off = False  # 本来能改，只是玩家关了开关
         self._reached = False  # 最近一次调窗后，客户区达到过目标
         self._deadline = None
         # 连续新帧数，只对 _counted 这一个窗口和客户区有效。_gate 始终保留上一帧，拒绝重复画面。
@@ -80,27 +132,42 @@ class StartupResize:
         if self.resizes and self._deadline is None:
             self._deadline = now + stable_for + CONFIRM_SECONDS
 
-    def plan(self, size, now, stable_for):
-        """按已核实窗口的客户区决定下一步；BLOCKED 时原因见 reason。"""
+    def plan(self, size, now, stable_for, room=None):
+        """按已核实窗口的客户区决定下一步；BLOCKED 时原因见 reason。没有 --resize 且尺寸不受支持时要给出 room。"""
         if self.accepts(size):
             if self.requested is not None and not self.resizes:
                 return RESIZE  # 尺寸已符合时原生接口不动窗口，只开启尺寸保持
             self._start_deadline(now, stable_for)
             return READY
-        if self.resizes:
-            if self._reached and self.resizes < MAX_RESIZES:
-                return RESIZE
-            wanted = f'，目标 {_text(self.requested)}' if self.requested is not None else ''
-            self._not_confirmed(f'调窗后客户区仍为 {_text(size)}{wanted}。可能是屏幕放不下或游戏拒绝，请在游戏内调整分辨率')
-            if self.requested is None:
-                self._deadline = None  # 自动调窗在正常启动时限内继续等待
-            else:
-                self._start_deadline(now, stable_for)
-            return BLOCKED
-        if self.requested is not None or self.auto_enabled():
+        if self.requested is None:
+            return self.correct(size, room)
+        if self.may_resize():
             return RESIZE
-        self.reason = f'{unsupported_reason(size)}。{KEEP_HINT}'
+        self._not_confirmed(f'调窗后客户区仍为 {_text(size)}，目标 {_text(self.requested)}。'
+                            '可能是屏幕放不下或游戏拒绝，请在游戏内调整分辨率')
+        self._start_deadline(now, stable_for)
         return BLOCKED
+
+    def may_resize(self):
+        """还能不能再调：调成过又被改回时只再调一次，游戏拒绝过就不再试。"""
+        return not self.resizes or self._reached and self.resizes < MAX_RESIZES
+
+    def correct(self, size, room):
+        """没有 --resize 而尺寸不受支持时：改成 Room.fit，次数见 may_resize；不改时 reason 是给玩家的话。"""
+        self.fit = room.fit() if self.may_resize() else None
+        self.off = self.fit is not None and not self.allowed()
+        self._deadline = None  # 在正常启动时限内等别的任务让开，或等玩家改好；调窗后重新计时
+        if self.fit and not self.off:
+            return RESIZE
+        what, *steps = (text for _, text in self.stuck(size, room, AGAIN))
+        self._not_confirmed(f'{what}。{"，".join(steps)}。')
+        return BLOCKED
+
+    def stuck(self, size, room, then='改好会自动继续'):
+        """correct 决定不改之后给玩家看的几行：自己怎么改；只是开关关着的话，也写明在哪里打开。"""
+        where, choice = room.advice()
+        lines = *wrong(size), (INFO, where), (INFO, f'{choice}，{then}')
+        return (*lines, (INFO, f'想让助手帮你改，打开「高级」里的「{SWITCH}」')) if self.off else lines
 
     def unsettled(self, size, stable, settle, age):
         """首次调整或提示前，窗口须稳定 settle 秒且进程已过启动初期。系统时钟异常时只看稳定时间。"""

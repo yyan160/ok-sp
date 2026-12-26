@@ -1,4 +1,6 @@
 """已验证布局的历练，复用战斗入口的窗口检查与配置。默认单场，可按场数和总预算连续挑战。"""
+from dataclasses import replace
+
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import (
@@ -41,7 +43,8 @@ class TrainingTask(CombatTask):
                           training_goal.GOAL: '打培养目标列表里第一个能自动打的，没有才打上方副本。',
                           training_goal.ONLY: '关：看全部材料。开：只看当前危情等级用得上的材料。',
                           ENABLE: '开启后按队列执行，忽略上方副本。',
-                          QUEUE: '点「修改」添加「分类 · 副本 · 场数」，最多 8 项。'},
+                          QUEUE: '点「修改」添加「分类 · 副本 · 场数」，最多 8 项。',
+                          TIMEOUT: '整轮合计（队列按每项算），连打多场时要调大。'},
             tips={**combat.TIPS, **tips,
                   training_goal.GOAL: '每次运行开始时读一次历练页的「培养目标」，整轮打同一个副本；'
                                       '周本、采集、大世界敌人和还不能快速移动的副本会跳过。'
@@ -60,7 +63,13 @@ class TrainingTask(CombatTask):
     def describe(self, outcome, info, run):
         if self._queue is not None:
             return stop_outcome.queue_result(self.name, outcome, info, run, self._queue)
-        return stop_outcome.training_result(self.name, outcome, info, run, self._receipt)
+        found = stop_outcome.training_result(self.name, outcome, info, run, self._receipt)
+        fee = training_run.cost(self)
+        if found.quiet and not found.action and fee and self.config.get(training_run.RUNS) == 1:
+            # 场数默认 1，藏在高级设置里；只填预算也还是一场。
+            budget = '' if self.config.get(training_run.BUDGET) >= 2*fee else f'，并填写「{training_run.BUDGET}」'
+            return replace(found, action=f'想多打几场，在高级设置调大「{training_run.RUNS}」{budget}')
+        return found
 
     def extra_lines(self, outcome, info, run):
         lines = super().extra_lines(outcome, info, run)
@@ -180,6 +189,7 @@ class TrainingTask(CombatTask):
         journal = ActionJournal()
         with acquire_window_lease() as lease:
             self.note_start(journal)
+            journal = journal.for_module('training')
             journal.assert_clear()
             native = self.executor.interaction.foreground_input()
             try:

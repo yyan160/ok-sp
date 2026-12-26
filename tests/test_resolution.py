@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
-from src.resolution import client_point, normalize_frame, supported_size, unsupported_reason
+from src.resolution import client_point, normalize_frame, size_problem, supported_size, unsupported_reason
 
 SIZES = ((1280, 720), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440), (3840, 2160))
 
@@ -45,6 +45,13 @@ class ResolutionTests(unittest.TestCase):
                 self.assertIn(reason, unsupported_reason(size))
                 with self.assertRaisesRegex(RuntimeError, reason):
                     client_point((960, 540), size)
+
+    def test_players_get_a_plain_sentence(self):
+        for size, text in (((1920, 1200), '分辨率不对：现在是 1920×1200，只认 16:9'), ((1024, 768), '分辨率不对：现在是 1024×768，只认 16:9'),
+                           ((1024, 576), '窗口太小：现在是 1024×576，至少要 1280×720'),
+                           ((5120, 2880), '分辨率太高：现在是 5120×2880，最高 3840×2160')):
+            with self.subTest(size=size):
+                self.assertEqual(size_problem(size), text)
 
     def test_client_center_and_edges(self):
         for w, h in SIZES:

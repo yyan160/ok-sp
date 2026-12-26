@@ -40,7 +40,7 @@ class NavigationTests(unittest.TestCase):
         def hit(key, *args, **kwargs):
             return hits.get(key)
 
-        for mode, point in (('coffee', (203, 544)), ('riding', (491, 528)), ('vine', (786, 534))):
+        for mode, point in (('coffee', (203, 544)), ('vine', (786, 534))):
             with self.subTest(mode=mode), patch.object(nav.ROUTES[mode], 'step', return_value=None):
                 def observe():
                     return nav.observe(mode, frame, None, hit)
@@ -52,6 +52,13 @@ class NavigationTests(unittest.TestCase):
                 x, y = point
                 frame[y-25:y+25, x-25:x+25] = 180
                 self.assertEqual(observe(), (mode, point))
+                # 只看到目标与中间列时，仍能定位。连中间的标签也消失时禁止操作。
+                other = 'activity_vine' if mode == 'coffee' else 'activity_coffee'
+                edge = hits.pop(other)
+                self.assertEqual(observe(), (mode, point))
+                middle = hits.pop('activity_riding')
+                self.assertIsNone(observe())
+                hits.update({other: edge, 'activity_riding': middle})
                 label = hits.pop('activity_'+mode)
                 self.assertIsNone(observe())
                 hits['activity_'+mode] = label
@@ -83,7 +90,7 @@ class NavigationTests(unittest.TestCase):
         native,status = self.run_steps('coffee',[('approach','w')]*20)
         self.assertIn('停止前进',status)
         self.assertEqual(native.activity_keys.call_count,8)
-        native,status = self.run_steps('riding',[('course',(1490,990))]*2)
+        native,status = self.run_steps('vine',[('travel',(1419,990))]*2)
         self.assertIn('位置异常',status)
         native.click_client.assert_not_called()
 
@@ -91,6 +98,36 @@ class NavigationTests(unittest.TestCase):
 @unittest.skipIf(cv2 is None, '需要 opencv')
 class BrightSkyTests(unittest.TestCase):
     """天空太亮时左上角整块 H 模板没过线。画面用仓库内模板合成，不含游戏截图。"""
+
+    def test_inner_keys_open_menu_and_confirm_activity_markers(self):
+        from types import SimpleNamespace as NS
+        from tests.test_training_reward_glow import template
+        keys = {'sp_auto_'+name: NS(mat=template(name)) for name in ('hud_h', 'hud_tab')}
+        from tests.test_combat_task_entry import load_entry
+        task = load_entry().BaseSPTask()
+        task.executor.feature_set = NS(feature_dict=keys)
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        for name, x, y in (('hud_h', 322, 41), ('hud_tab', 1822, 1026)):
+            key = keys['sp_auto_'+name].mat
+            h, w = key.shape[:2]
+            frame[y+4:y+h-4, x+4:x+w-4] = key[4:-4, 4:-4]
+
+        hits = {}
+        def hit(name, *args, **kwargs):
+            return hits.get(name)
+
+        def match(frame, features, spec, *args):
+            return (1838, 104) if spec.name == 'sp_auto_hud_alt' else None
+
+        with patch('src.daily_flow.modules.pc_ui.unique_hit', match):
+            for mode in ('coffee', 'vine'):
+                self.assertEqual(nav.observe(mode, frame, task, hit), ('menu', 'esc'))
+        for mode, markers, action in (
+                ('coffee', dict(coffee_nav_cup=(839, 375), coffee_nav_counter=(837, 433)), ('approach', 'w')),
+                ('vine', dict(vine_nav_cards=(944, 266), vine_nav_title=(946, 312)), ('approach', 'w')),
+        ):
+            hits = markers
+            self.assertEqual(nav.observe(mode, frame, task, hit, local_only=True), action, mode)
 
     def start_from_world(self, border):
         """用真的 run_activity 走到第一次操作。整块模板一律当作没过线，只看补充核对。"""
@@ -111,12 +148,15 @@ class BrightSkyTests(unittest.TestCase):
                 answers.append((hit('hud_h', 310, 25, 365, 88, threshold=.84), hit('menu_anchor', 250, 255, 475, 355)))
                 return {'page': 'unknown'}
 
-        window, task = NS(hwnd=1), Mock()
+        from tests.test_combat_task_entry import load_entry
+        window, task = NS(hwnd=1), load_entry().BaseSPTask()
+        task.sleep = Mock()
+        task.check_exit_policy = Mock()
         features = NS(check_size=lambda frame: True, feature_exists=lambda name: True,
                       feature_dict={'sp_auto_hud_h': NS(mat=key)})
         task.executor = NS(method=NS(hwnd_window=window), feature_set=features, _last_frame_time=0)
         task.config = {'总超时（秒）': 60, '末关额外次数': 0, '当前关为末关': False, '通关后进入下一关': False, '领取次数': 0}
-        task.ocr.return_value = []
+        task.ocr = Mock(return_value=[])
 
         def next_frame():
             task.executor._last_frame_time += 1
@@ -236,18 +276,15 @@ class CoffeeAlignScenarioTests(unittest.TestCase):
         self.assertTrue(send.called)
 
     def test_align_target_is_ignored_outside_coffee(self):
-        # 骑术与红藤的状态表不含纠偏，即使收到也不横移。
-        for mode in ('vine', 'riding'):
-            with self.subTest(mode=mode):
-                events = [('travel', (1618, 988))]*2 + [('align', ('a', 700))]*30
-                native, task = Mock(), Mock()
-                clock = iter(range(0, 10**6))   # 每次读时钟前进 1 秒，超时后停止
-                with patch.object(nav, 'observe', side_effect=events[1:]+[None]*400), \
-                        patch.object(nav, 'monotonic', lambda: next(clock)):
-                    status = nav.navigate(mode, events[0], task, native, Mock(assert_clear=Mock()),
-                                          Mock(), Mock(), Mock())
-                native.activity_keys.assert_not_called()
-                self.assertIn('未确认下一步', status)
+        events = [('travel', (1618, 988))]*2 + [('align', ('a', 700))]*30
+        native, task = Mock(), Mock()
+        clock = iter(range(0, 10**6))   # 每次读时钟前进 1 秒，超时后停止
+        with patch.object(nav, 'observe', side_effect=events[1:]+[None]*400), \
+                patch.object(nav, 'monotonic', lambda: next(clock)):
+            status = nav.navigate('vine', events[0], task, native, Mock(assert_clear=Mock()),
+                                  Mock(), Mock(), Mock())
+        native.activity_keys.assert_not_called()
+        self.assertIn('未确认下一步', status)
 
 
 if __name__ == '__main__':

@@ -28,6 +28,20 @@ class ReadGoalTests(unittest.TestCase):
         with patch.object(tg, '_read', ocr):
             return tg.read_goal(frame, None, lambda name, *a: (664, 239) if name == 'training_heading' and heading else None)
 
+    def test_price_crop_excludes_flower_and_keeps_both_digits(self):
+        frame = FRAME.copy()
+        frame[437:464, 1343:1370] = (230, 100, 200)
+        frame[443:460, 1375:1386] = 210
+        frame[443:460, 1388:1400] = 210
+
+        def ocr(frame, **kwargs):
+            self.assertEqual(frame.shape[0], (866-385)*3)
+            self.assertTrue(np.array_equal(frame[:, :, 0], frame[:, :, 1]))
+            self.assertEqual((frame[:, :, 0] > 100).any(axis=0).sum(), 23*3)
+            return []
+
+        tg._read(SimpleNamespace(ocr=ocr), frame, tg.PRICES)
+
     def test_only_known_dungeons_with_normal_price(self):
         words = row('告别与焚毁', 450, '60') + row('于采集区获取', 600, None) + row('纯化实验', 740)
         self.assertEqual(self.read(words).rows, (('纯化实验', 740),))

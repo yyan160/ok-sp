@@ -662,6 +662,65 @@ class AutoSwitchFlowTests(_Flow):
         self.assertEqual(self.keys(), ['vine_next_role', 'activity_challenge', 'activity_stage'], result)
 
 
+class AutoSwitchFromWorldTests(_Flow):
+    """从大世界启动，一路走到角色页再决定换不换人。"""
+    WALK = ['esc', 'activity_city', 'activity_hub', 'activity_vine', 'activity_travel', 'w', 'f']
+
+    def setUp(self):
+        super().setUp()
+        self.settings[vine_roles.AUTO_ROLE_OPTION] = True
+        self.executor.feature_set.feature_dict = {}
+        self.executor.check_enabled = Mock()
+        self.native.send_reward_esc = lambda guard: self.click('esc', None, guard)
+        self.native.activity_keys = lambda names, seconds, guard: self.click(names[0], None, guard)
+
+    def walk_in(self, *phases):
+        from src.daily_flow.modules.pc_ui import HOME, MENU
+        table = {'hud_h': (335, 55), 'vine_nav_cards': (918, 200), 'vine_nav_title': (918, 255)}
+        pages = (dict(marks={'hud_h': (335, 55)}, page=HOME),
+                 dict(marks={'menu_anchor': (360, 300), 'activity_city': (448, 598)}, page=MENU),
+                 dict(marks={'activity_hub': (960, 412), 'activity_income': (520, 590), 'activity_insights': (1380, 590)}),
+                 dict(marks={'activity_vine': (790, 790), 'activity_coffee': (190, 790), 'activity_vine_art': (790, 540)}),
+                 dict(marks={'vine_nav_map': (1470, 60), 'vine_nav_pin': (150, 260), 'vine_nav_location': (1500, 140),
+                             'vine_nav_travel': (1618, 988)}),
+                 dict(marks=table),
+                 dict(marks={**table, 'vine_nav_key': (950, 565), 'vine_nav_prompt': (1082, 565)}))
+        self.script(*(([dict(page, texts={})], key) for page, key in zip(pages, self.WALK)), *phases)
+        return self.run_flow([
+            patch.object(self.task, 'main_page', side_effect=lambda frame: self.current.get('page'), create=True),
+            patch('src.daily_flow.modules.vine_roles.next_role_arrow', return_value=(1848, 533))])
+
+    def test_cleared_role_is_switched_before_any_challenge(self):
+        from tests.test_vine_progress import VineProgressTests
+
+        def first_row(frame):
+            board = VineProgressTests().image(0, completed=(), locked=(1, 2))
+            board[900:1080, 1400:1920] = 220
+            return board
+        result = self.walk_in(([carousel(1, status='已通关 8/8')], 'vine_next_role'), ([carousel(2)], 'activity_challenge'),
+                              ([dict(stage(), paint=first_row)], 'activity_stage'), ([NOTICE], None))
+        self.assertEqual(self.keys(), self.WALK + ['vine_next_role', 'activity_challenge', 'activity_stage'], result)
+        self.assertEqual(self.players[-1].chapter, (2, 3))
+
+    def test_everything_else_still_enters_the_role_on_screen(self):
+        done = carousel(1, status='已通关 8/8')
+        for name, screens, settings in (
+                ('还差一关', [carousel(1, status='已通关 7/8')], {}),
+                ('只有一眼读成全部通关', [done, carousel(1, status='已通关 7/8')], {}),
+                ('有牌局进行中', [carousel(1, status='进行中：难度 VIII 5/12')], {}),
+                ('没开自动换人', [done], {vine_roles.AUTO_ROLE_OPTION: False}),
+                ('领奖先打一局', [done], {'领取次数': 2, vine.PAID_ADVANCE_OPTION: True})):
+            with self.subTest(name):
+                self.setUp()
+                self.settings.update(settings)
+                result = self.walk_in((screens, 'activity_challenge'), ([NOTICE], None))
+                self.assertEqual(self.keys(), self.WALK + ['activity_challenge'], result)
+
+    def test_nobody_left_to_switch_to_stops_without_a_useless_game(self):
+        result = self.walk_in(([carousel(6, status='已通关 3/3')], None))
+        self.assertEqual((self.keys(), result), (self.WALK, '已到最后一个挑战角色，不重复循环'))
+
+
 class AutoSwitchMissBudgetTests(_Flow):
     def test_role_switch_starts_a_fresh_recheck_budget(self):
         from tests.test_vine_progress import VineProgressTests

@@ -1,15 +1,17 @@
 """旅馆走门、走到东西旁边的合成房间。只用模拟时钟和替身输入，不读截图、不连游戏。
 
-镜头位置、门标高度、跑动、转视角和 real() 里各间房的摆法取自 12-24 的录像和实机；其他摆法都是假设，只用来核对
+镜头位置、门标高度和字的大小、跑动、转视角、real() 里各间房的摆法取自 12-24、12-25 的录像和实机；其他摆法都是假设，只用来核对
 同一套决定在挡路、门标被遮、转角和速度不准、镜头往下看、取帧慢等情况下会不会走进门，或说明原因停下。
 
-复跑：python tests/hotel_walk_sim.py [随机房间数 [things]]
+复跑：python tests/hotel_walk_sim.py [随机房间数 [things]]，用 gains 比较各种转角比例
 """
 from dataclasses import dataclass, replace
 from math import atan2, cos, degrees, exp, hypot, radians, sin
 from pathlib import Path
 from random import Random
+from statistics import median
 from types import SimpleNamespace
+from unittest.mock import patch
 import sys
 
 import cv2
@@ -18,8 +20,10 @@ import numpy as np
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.daily_flow import turn_rate
 from src.daily_flow.camera_turn import check_run, check_view_turn
 from src.daily_flow.modules import hotel_walk as hw
+from src.daily_flow.modules.hotel_gate import Gate
 
 BODY = .3                          # 角色半径（米）
 BOOM, SHOULDER = 2.3, .317         # 镜头在身后多少米、往右是它的多少倍
@@ -60,6 +64,7 @@ class Thing:
     reach: float                   # 离多近出现 F 提示
     body: float = 0.
     cone: float = 80.
+    late: float = 0.               # 过多少秒才显出名字
 
 
 @dataclass(frozen=True)
@@ -72,6 +77,8 @@ class Room:
     yaw: float = 0.
     down: float = 0.               # 镜头往下看多少度
     high: float = 2.21             # 门标比镜头高多少米
+    jump: float = float('inf')     # 玩家在第几秒碰了鼠标。之后单独一次横移放大 4.2 倍，来回小动几下才恢复
+    heals: bool | None = True      # 来回小动几下能不能恢复；None 为碰运气，30 帧时就这样，没放大的也可能被弄成放大
     gain: float = 1.               # 实际转角是 RATE 的多少倍
     burst: int = 0                 # 第几次转视角被游戏放大到 4.24 倍；0 为没有
     smooth: float = .07            # 转视角慢慢转完的时间常数（秒）；0 为一下到位
@@ -94,6 +101,13 @@ class Room:
     touch: float = 1.2             # 离门中间多近算碰到门口的光；人还在门外房号就变了
     page: bool = False             # 走进去马上弹出别的页面或开打，看不到房号
     device: Thing | None = None    # 下一间里开打用的东西：房号变了才有，标记与门标同名
+    dim: float = 0.                # 门标离镜头多近才认得出，再远只看得到门洞；0 为都认得出
+    fakes: tuple = ()              # 看着像门洞的别的东西：(x, z)
+
+
+def letters(far):
+    """标记离镜头 far 米时每个字多少像素：12 米以内越近越大，12 到 19 米反而越远越大，再远就按透视缩小。"""
+    return 11.5+60/far if far < 12 else 400/far if far > 19 else 16.5+4.5*(far-12)/7
 
 
 def nearest_on(block, x, z):
@@ -108,14 +122,17 @@ class World:
     """既是房间，也是 walk_through 看到的输入驱动和 see。"""
 
     def __init__(self, room):
+        self.read = None
         self.room, self.random = room, Random(room.seed)
         self.x, self.z = self.cx, self.cz = room.at      # 角色；镜头跟着的那一点，跑起来会落在后面
         self.yaw, self.t = room.yaw, 0.
         self.v, self.swing = (0., 0.), 0.                # 速度；横着跑以后镜头还要跟着转多少度
         self.turns, self.swiped, self.count = [], -1., 0 # 还没转完的视角；上一次发出的时刻；次数
+        self.touch, self.wild, self.small = room.jump, 1., 0     # 玩家什么时候碰鼠标；现在放大几倍；连着小动了几下
         self.keys, self.pressed, self.tail = (), 0., ()  # 按着的键；从什么时候起作用；刚松开、还在起作用的键
         self.back = 0.                                   # 掉头到什么时候
         self.frames, self.places = 0, []                 # 取过几张画面；每张的 (时间, 镜头位置, 朝向)
+        self.shots = 0, None                             # 在同一个地方朝同一边看了几张
         self.next, self.through = None, None             # 房号从什么时候起变成下一间；人在哪扇门的另一边
         self.thing = room.thing                          # 正在找的东西
         self.facing = room.yaw                           # 角色朝哪边
@@ -249,6 +266,26 @@ class World:
                 return None
         return px, py
 
+    def openings(self, camera):
+        """看得到的门洞。第二张起知道有没有东西在动，第三张起看得准。"""
+        room, view = self.room, tuple(round(v, 2) for v in (*camera, self.yaw))
+        self.shots = (self.shots[0]+1 if self.shots[1] == view else 1), view
+        found = []
+        for x, z in (*((e.x, e.z) for e in room.exits), *room.fakes):
+            at = self.project(x, z, -hw.FLOOR, camera)
+            if at and 40 < at[0] < 1880 and not 520 < at[0] < 800 and 2.5 < at[2] < 40:
+                found.append(Gate(at[0]+self.random.gauss(0, 8), at[1]+self.random.gauss(0, 8), 1.2*FOCAL/at[2], .9))
+        found.sort(key=lambda gate: -gate.y)
+        return None if self.shots[0] < (3 if found else 2) else tuple(found)
+
+    def picture(self):
+        return self.yaw
+
+    def turned(self, before, after):
+        self.advance(.2)                          # 比较两张画面要这么久
+        angle = hw.wrap(after-before)*self.random.gauss(1, .01)+self.random.gauss(0, .05)      # 实机画面也是这么准
+        return angle if abs(angle) <= turn_rate.FURTHEST else None
+
     def see(self, door=None):
         room, self.frames = self.room, self.frames+1
         self.violations += door is None and bool(self.keys)      # 认整张画面要松键
@@ -267,16 +304,20 @@ class World:
         if thing is None and room.device and counted:
             marks.append((room.device, room.exits[0].kind))
         for e, kind in marks:
-            at = self.label(e, camera) if here else None
+            at = self.label(e, camera) if here and now >= getattr(e, 'late', 0) else None
             if at is None or self.random.random() < room.miss or door is None and at[1] < 55:
                 continue
-            size = (11.5+60/hypot(e.x-camera[0], e.z-camera[1]))*hypot(960, at[0]-960)/960
+            if room.dim and thing is None and hypot(e.x-camera[0], e.z-camera[1]) > room.dim:
+                continue
+            size = letters(hypot(e.x-camera[0], e.z-camera[1]))*hypot(960, at[0]-960)/960
             seen.append(hw.Door(kind, at[0]+self.random.gauss(0, room.noise), at[1]+self.random.gauss(0, room.noise),
                                 size*self.random.uniform(.97, 1.03)))
         if door is not None:                      # 只跟一扇门：同一种门标里离预计位置最近的
-            seen = sorted((d for d in seen if d.kind == door.kind and 0 <= door.x < 1920 and door.y >= 0),
+            seen = sorted((d for d in seen if door.kind in (d.kind, hw.GATE) and 0 <= door.x < 1920 and door.y >= 0),
                           key=lambda d: abs(d.x-door.x))[:1]
-        look = hw.Look(now, self.frames, here, tuple(seen), door is None, still, next=counted and thing is None,
+        gates = self.openings(camera) if room.dim and door is None and not seen else ()
+        look = hw.Look(now, self.frames, here, tuple(seen), door is None, still, gates, (.5, .6, .9 if gates else 0.) if room.dim else (),
+                       picture=self.yaw, fresh=self.read, next=counted and thing is None,
                        # 提示要一会儿才显出来，偶尔认不出
                        prompt=self.near is not None and now-self.near > .15 and self.random.random() > .1)
         self.advance((room.full if door is None else room.quick)*self.random.uniform(.8, 1.3)+.15*look.prompt)   # 有提示时还要认字
@@ -286,10 +327,16 @@ class World:
     def view_turn(self, units, guard):
         check_view_turn(units, (1920, 1080))
         guard()
-        self.violations += self.t-self.swiped < .05-1e-9           # 隔得太近会被游戏放大
+        gap, tiny = self.t-self.swiped, abs(units) <= 2
+        self.violations += not tiny and not self.small and gap < .05-1e-9           # 隔得太近会被游戏放大
         self.calls.append(('turn', units))
-        self.count += 1
-        angle = units*RATE*self.room.gain*(4.24 if self.count == self.room.burst else 1)
+        if self.t >= self.touch:
+            self.touch, self.wild = float('inf'), 4.2
+        self.small = (self.small+1 if .016 < gap < .06 else 1) if tiny else 0
+        if self.small == 6 and self.room.heals is not False:
+            self.wild = 4.2 if self.room.heals is None and self.random.random() < .5 else 1.
+        self.count += not tiny
+        angle = units*RATE*self.room.gain*self.wild*(4.24 if self.count == self.room.burst and not tiny else 1)
         self.swiped = self.t
         self.turns.append([self.t+self.random.uniform(.02, .05), angle])
         self.advance(.003)
@@ -326,19 +373,32 @@ def press(world, kind, walker=None, note=None, seconds=25.):
     return end
 
 
-def run(room, walker=None, limit=25.):
-    """走到门或东西那里；limit 是走到东西旁边的时限。"""
-    hw.DoorWalker.rate = hw.RATE                  # 每间都从头学转角
-    world, notes, seconds = World(room), [], 0.
+def run(room, walker=None, limit=25., rate=None):
+    """给 rate 时模拟画面核对，几间房可共用。原来的寻路用例只给门标，按已知的 RATE 起步。"""
+    world = World(room)
+    if rate is None:
+        rate = turn_rate.TurnRate()
+        rate.learn(1, RATE)
+    else:
+        world.read = world.picture
+    with patch.object(turn_rate, 'TURN', rate), patch.object(turn_rate, 'turned', world.turned):
+        return _run(world, walker, limit)
+
+
+def _run(world, walker, limit):
+    room, notes, seconds = world.room, [], 0.
     walker = walker or (hw.ThingWalker(room.thing.kind, limit) if room.thing else hw.DoorWalker())
     note = lambda text: notes.append((round(world.t, 1), text))
     if room.thing:
         end, passed = press(world, room.thing.kind, walker, note, limit), world.pressed_f
     else:
         end = hw.walk_through(world, world.see, lambda: None, walker, note, world.advance)
+        while end.action == hw.GONE and not world.through:       # 和旅馆流程一样：还是原来的房号就接着走
+            world.advance(.3)
+            end = hw.walk_through(world, world.see, lambda: None, walker, note, world.advance)
         seconds = world.t
         world.advance(1.)                         # 松键以后还会滑一段；停下时得在门的另一边
-        passed = end.action == hw.PASSED and world.through is not None
+        passed = end.action in (hw.PASSED, hw.GONE) and world.through is not None
     return SimpleNamespace(room=room, passed=passed, reason=end.reason, seconds=round(seconds or world.t, 1),
                            through=world.through, notes=notes, calls=world.calls, path=world.path, walker=walker,
                            violations=world.violations)
@@ -361,6 +421,15 @@ def pillar(x, z, r=.35):
     return Block(x, z, x, z, r, True)
 
 
+def wing(door, side):
+    """站在房里面朝门，左扇为 -1，右扇为 1。"""
+    r = radians(door.face)
+    hinge = -side*(OPENING/2+.05)
+    x, z = door.x+cos(r)*hinge, door.z-sin(r)*hinge
+    lean = r-radians(10)*side
+    return Block(x, z, x+sin(lean)*OPENING*.9, z+cos(lean)*OPENING*.9, .04)
+
+
 def closed(left, near, right, far, exits=()):
     """四面墙，门洞处断开，每扇门带一扇开着的门。"""
     blocks = []
@@ -377,11 +446,7 @@ def closed(left, near, right, far, exits=()):
             start = 0. if gap is None else gap+OPENING/2+.1
     for e in exits:
         if e.leaf:
-            r = radians(e.face)
-            hinge = -e.leaf*(OPENING/2+.05)       # 站在房里面朝门：左边是 face 方向看去的右边
-            x, z = e.x+cos(r)*hinge, e.z-sin(r)*hinge
-            lean = r-radians(10)*e.leaf
-            blocks.append(Block(x, z, x+sin(lean)*OPENING*.9, z+cos(lean)*OPENING*.9, .04))
+            blocks.append(wing(e, e.leaf))
     return tuple(blocks)
 
 
@@ -419,6 +484,24 @@ def hall(name, *blocks, door=None, width=7., **more):
     return Room(name, (door,), (*closed(-width, -1.5, width, 10, (door,)), *blocks), **more)
 
 
+def double_doors():
+    """两扇门都开进房里。录像里隔着柱子仍看得见门标，贴着门扇外侧时房号没变。"""
+    door = exit_far(0, 10)
+    blocks = (*closed(-24, -14, 24, 10, (door,)), wing(door, 1))
+    room = Room('双开门', (door,), blocks, solid=False, touch=.7)
+    for far in range(4, 21, 4):
+        yield replace(room, name=f'正面 {far} 米', at=(0, 10-far))
+    for far in range(4, 21, 4):
+        for gap in (.8, 1.5):
+            for side in (-1, 1):
+                x = side*far
+                yield replace(room, name=f'沿墙从 {x} 米处来，离墙 {gap} 米', at=(x, 10-gap), yaw=-90*side)
+    # 12-25 第 2 间（4K）和第 6 间（2K）。按门标、墙面和来路估的起点和朝向。
+    for number, at, yaw, down in ((2, (8.2, 5.), 126, 5), (6, (12.3, 9.3), 94, 8)):
+        room = real(number, at=at, yaw=yaw, down=down, quick=.036, full=.08, solid=False, touch=.7)
+        yield replace(room, blocks=(*room.blocks, wing(room.exits[0], -1), wing(room.exits[0], 1)))
+
+
 def mirror(room):
     """左右对调的同一间房。"""
     return replace(room, name=f'{room.name}（左右对调）', at=(-room.at[0], room.at[1]), yaw=-room.yaw,
@@ -427,12 +510,12 @@ def mirror(room):
                    signs=tuple((-x, z, high) for x, z, high in room.signs), thing=room.thing and replace(room.thing, x=-room.thing.x))
 
 
-def with_thing(kind, x, z, **more):
-    """空房间里放一样东西，她在 (0, 0)，四面墙都在 8 米以外。高低和多近有提示取自截图和实机。"""
+def with_thing(kind, x, z, size=8, late=0., **more):
+    """空房间里放一样东西，她在 (0, 0)，四面墙都在 size 米以外。高低和多近有提示取自截图和实机。"""
     high, reach, body = {'住宿激励': (.84, 1.4, 0.), '退房离店': (2.1, 1.6, .2), '补给商店': (.8, 1.4, 0.), '恢复生命值': (.33, 2.3, .93)}[kind]
-    door = exit_far(0, 10),
-    return Room(f'{kind}在右 {x} 前 {z} 米', door, (*closed(-8, -8, 8, 10, door), *((table(x, z, body),) if body else ())),
-                thing=Thing(kind, x, z, high, reach, body), **more)
+    door = exit_far(0, size+2),
+    return Room(f'{kind}在右 {x} 前 {z} 米', door, (*closed(-size, -size, size, size+2, door), *((table(x, z, body),) if body else ())),
+                thing=Thing(kind, x, z, high, reach, body, late=late), **more)
 
 
 def beyond(room, far=3.5, side=0., body=0.):
@@ -551,7 +634,37 @@ def thing_room(seed):
             return replace(room, thing=thing, blocks=blocks, name=f'{kind} {seed}')
 
 
+def gains():
+    """每档从头量一次，之后各间接着用。突变按正常走完各间所需时间的一半算。"""
+    rooms = cases()
+    for gain in (1, .2, .4, 2, 4.2, 8.4):
+        rate = turn_rate.TurnRate()
+        results = [run(replace(room, gain=gain), rate=rate) for room in rooms]
+        if gain == 1:
+            halfway = [r.seconds/2 for r in results]
+        yield gain, results
+
+    def jump(room, t, known=True, **more):
+        rate = turn_rate.TurnRate()
+        if known:
+            rate.learn(1, RATE)
+        return run(replace(room, jump=t, **more), rate=rate)
+
+    yield '开始前碰过鼠标', [jump(room, 0, known=False) for room in rooms]
+    yield '走到一半碰鼠标', [jump(room, t) for room, t in zip(rooms, halfway)]
+    yield '开始前碰过，恢复不了', [jump(room, 0, known=False, heals=False) for room in rooms]
+    yield '走到一半碰，恢复不了', [jump(room, t, heals=False) for room, t in zip(rooms, halfway)]
+
+
 def main():
+    if sys.argv[1:] == ['gains']:
+        for gain, results in gains():
+            good = [r.seconds for r in results if r.passed]
+            print(gain, len(good), len(results), median(good), sum(r.violations for r in results))
+            for r in results:
+                if not r.passed:
+                    print(r.room.name, r.reason)
+        return
     if len(sys.argv) > 1:
         return survey(int(sys.argv[1]), thing_room if sys.argv[2:] else random_room)
     for room in cases():

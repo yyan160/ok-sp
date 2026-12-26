@@ -76,7 +76,7 @@ def build(name):
     if name == 'loss_paid':                 # 失败，已领奖：右侧变为重新挑战
         return Scene(marks={'items': .9, 'failed': .9, 'exit_free': .95, 'again2': .9})
     if name in ('win', 'win_paid'):
-        return Scene(marks={'items': .9, 'exit_free': .95, 'again2': .9}, text={WIN_TITLE: '竞秘成功'})
+        return Scene(marks={'items': .9, 'exit_free': .95, 'again2': .9}, text={WIN_TITLE: '竞秘成功', 'result': 'exit'})
     if name in ('skip', 'exit'):
         return Scene(marks={'items': .9}, text={WIN_TITLE: '竞秘成功', 'result': name})
     if name in ('blank', 'interrupt'):
@@ -441,9 +441,10 @@ class ArchiveScopeTests(NewGameCase):
         for data in (b'{broken', b'['*200000, json.dumps({'module_id': 'coffee'}).encode()):
             with self.subTest(data[:20]):
                 self.path.write_bytes(data)
-                game = self.play(['stage', *GAME], shops=['ok'])
-                self.assert_kept(game, data)
-                self.assertTrue(any('未能留档' in note for note in game.shop_notes()), game.shop_notes())
+                game = Game(self.open(), ['stage', *GAME], shops=['ok'])
+                with self.assertRaises(PendingOperationError):
+                    game.run()
+                self.assertEqual((game.inputs, self.archived(), self.path.read_bytes()), ([], [], data))
 
     def test_record_replaced_after_the_new_game_click_is_kept(self):
         self.leave_record()
@@ -541,7 +542,7 @@ class ArchiveInterfaceTests(NewGameCase):
 
     OTHER = b'{"other": 1}'
 
-    def test_swapped_record_blocks_only_the_shop_after_restart(self):
+    def test_swapped_record_blocks_all_if_damaged_after_restart(self):
         for readable in (True, False):
             with self.subTest(readable=readable):
                 self.path.unlink(missing_ok=True)
@@ -562,9 +563,13 @@ class ArchiveInterfaceTests(NewGameCase):
                 self.assertEqual(self.path.read_bytes(), self.OTHER if readable else original)
                 self.assertEqual(self.archived(), [] if readable else [self.OTHER])       # 读不出的那份留着
                 restarted = self.open()
-                self.assertFalse(restarted.has_pending())
-                self.assertFalse(restarted.coffee_reward().has_pending())
+                self.assertEqual(restarted.has_pending(), readable)
+                self.assertEqual(restarted.coffee_reward().has_pending(), readable)
                 self.assertTrue(restarted.vine_shop().has_pending())
+                if readable:  # 放回的是无法识别的替换内容
+                    with self.assertRaises(PendingOperationError):
+                        self.play(['resume', *GAME], shops=['ok'])
+                    continue
                 game = self.play(['resume', *GAME], shops=['ok'])
                 self.assertEqual(game.sales, [])
 

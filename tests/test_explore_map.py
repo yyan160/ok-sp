@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -277,19 +278,67 @@ class PackTest(unittest.TestCase):
 
 
 class IsolationTest(unittest.TestCase):
-    """定位只离线使用：正常启动和任务都不引用它，它也不引用输入、窗口或任务。同一个包里的其他探索功能不在此检查。"""
+    """定位只离线使用：正常启动和任务都不引用定位算法，定位模块也不引用输入、窗口或任务。
+
+    #388 桌面路线编辑器只允许在 src/route_editor_page.py 的延迟加载函数内引用纯离线路线数据模块
+    （route / route_recorder），不得在顶层引用，且整个主程序与页面仍严格禁止引用定位四模块。
+    """
     PACKAGE = ROOT / 'src/daily_flow/modules/exploration'
     MODULES = ('geo', 'locate', 'pack', 'replay')
+    OFFLINE_ROUTE_MODULES = ('route', 'route_recorder')
     ALLOWED = {'dataclasses', 'math', 'json', 'os', 'pathlib', 're', 'contextlib', 'struct', 'time', 'cv2', 'numpy',
                'src.daily_flow.frame_gate'}
+    ROUTE_TOPLEVEL_ALLOWED = {'contextlib', 'dataclasses', 'json', 'math', 'os', 'pathlib', 're', 'tempfile', 'typing'}
+
+    @staticmethod
+    def _imported_targets(tree):
+        """返回 [(is_top_level, module_or_target)]。"""
+        top_ids = {id(node) for node in tree.body}
+        out = []
+        for node in ast.walk(tree):
+            is_top = id(node) in top_ids
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    out.append((is_top, alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                base = '.' * node.level + (node.module or '')
+                out.append((is_top, base))
+                for alias in node.names:
+                    out.append((is_top, f'{base}.{alias.name}' if base else alias.name))
+        return out
 
     def test_nothing_else_mentions_the_package(self):
         files = [ROOT / 'main.py', *(ROOT / 'src').rglob('*.py')]
         self.assertGreater(len(files), 80)
         self.assertEqual((self.PACKAGE / '__init__.py').read_bytes(), b'')  # 与其他探索任务共用，保持为空
-        users = [p.relative_to(ROOT).as_posix() for p in files if self.PACKAGE not in p.parents
-                 and any(word in p.read_text(encoding='utf-8') for word in ('exploration', 'explore_replay'))]
-        self.assertEqual(users, [])
+        inside = 'src.daily_flow.modules.exploration'
+        forbidden_loc = {f'{inside}.{name}' for name in self.MODULES}
+        allowed_route = {f'{inside}.{name}' for name in self.OFFLINE_ROUTE_MODULES}
+
+        bad_users = []
+        for path in files:
+            if self.PACKAGE in path.parents:
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            text = path.read_text(encoding='utf-8')
+            if re.search(r'explore_replay', text):
+                bad_users.append(f'{rel}: 禁止引用 explore_replay')
+            tree = ast.parse(text, filename=rel)
+            mentioned_by_regex = bool(re.search(r'modules[./]exploration|import exploration', text))
+            if rel != 'src/route_editor_page.py':
+                if mentioned_by_regex:
+                    bad_users.append(f'{rel}: 非白名单文件引用了 exploration 包')
+                continue
+            # 仅 src/route_editor_page.py 允许在函数体内延迟导入离线路线数据模块，严禁顶层导入或引用定位四模块
+            for is_top, target in self._imported_targets(tree):
+                if target in forbidden_loc or any(target.startswith(m + '.') for m in forbidden_loc):
+                    bad_users.append(f'{rel}: 禁止引用定位模块 {target}')
+                if target == inside or target.startswith(inside + '.'):
+                    if is_top:
+                        bad_users.append(f'{rel}: 禁止在顶层导入 {target}（须延迟加载）')
+                    if not any(target == m or target.startswith(m + '.') for m in allowed_route):
+                        bad_users.append(f'{rel}: 仅允许延迟导入离线路线模块，禁止导入 {target}')
+        self.assertEqual(bad_users, [])
 
     def test_package_imports_only_pure_modules(self):
         inside = 'src.daily_flow.modules.exploration'
@@ -300,6 +349,19 @@ class IsolationTest(unittest.TestCase):
                          else [node.module] if isinstance(node, ast.ImportFrom) else [])
                 for name in names:
                     self.assertIn(name, allowed, f'{path.name} 引用了 {name}')
+
+    def test_offline_route_modules_toplevel_never_pull_locator_or_input(self):
+        """桌面页面延迟加载 route/route_recorder 时，顶层绝不连带拉入 geo/locate/pack/replay、Qt 或输入驱动。"""
+        inside = 'src.daily_flow.modules.exploration'
+        allowed = self.ROUTE_TOPLEVEL_ALLOWED | {f'{inside}.{name}' for name in self.OFFLINE_ROUTE_MODULES}
+        for name in self.OFFLINE_ROUTE_MODULES:
+            path = self.PACKAGE / f'{name}.py'
+            tree = ast.parse(path.read_text(encoding='utf-8'), filename=path.name)
+            for node in tree.body:
+                targets = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                           else [node.module] if isinstance(node, ast.ImportFrom) else [])
+                for target in targets:
+                    self.assertIn(target, allowed, f'{path.name} 顶层不应导入 {target}')
 
 
 if __name__ == '__main__':

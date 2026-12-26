@@ -620,7 +620,7 @@ class LimitReportTests(StateCase):
                     patch.object(vine_sale, 'read_sale', lambda *a: vine_sale.Sale((900, 480), 2)):
                 vine_sale.execute_sale(task, native, lease, journal, read, guard, offer=offer, index=0,
                                        held=[{'name': '甲'}, {'name': '乙'}], all_offers=lambda *a, **k: [offer],
-                                       shop=lambda hit: True, clues=lambda *a: 9, refund=2)
+                                       shop=lambda *a: True, clues=lambda *a: 9, refund=2)
         game = Script([(SHOP, 0.)]*2)
         real = game.native.click_client
 
@@ -680,7 +680,7 @@ class LimitReportTests(StateCase):
             self.drive(game, 领取次数=1, **{TIMEOUT: 60})
         line = self.task.info['结果']
         self.assertIn('红藤秘弈 · 结算领奖｜已提交待核验：', line)
-        self.assertTrue(self.journal.has_pending())
+        self.assertTrue(self.journal.for_module('vine').has_pending())
         self.assertEqual([key for key, _ in game.inputs].count('vine_claim'), 1)
 
     def test_limit_while_a_key_is_held_releases_it(self):

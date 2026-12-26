@@ -5,8 +5,6 @@ from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.modules import training_nav, training_return, training_run
-from src.daily_flow.modules.pc_ui import read_pc
-from src.daily_flow.modules.reward_ui import HOME
 from src.resolution import supported_size
 
 
@@ -25,8 +23,7 @@ def _back_in_world(task, native, lease, gateway):
                 or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
             return False
-        view = read_pc(frame, task, task.executor.feature_set, 'roam')
-        stable = stable+1 if view.page == HOME else 0
+        stable = stable+1 if task.in_world(frame) else 0
         if stable >= 2:
             native.check()
             return True

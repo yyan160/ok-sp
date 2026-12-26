@@ -11,7 +11,7 @@ from unittest.mock import Mock
 try:
     import cv2
     import numpy as np
-    from src.daily_flow.modules import combat
+    from src.daily_flow.modules import combat, hotel_fight
 except ModuleNotFoundError as error:
     if error.name not in ('numpy', 'cv2'):
         raise
@@ -266,6 +266,38 @@ class PackagedTemplateTests(unittest.TestCase):
     def read(self, frame):
         hit = combat.frame_hit(frame, self.features)
         return combat.center_parry(hit), combat.center_dodge(hit)
+
+    def test_hotel_720p_parry_needs_the_e_key_and_fight(self):
+        from unittest.mock import patch
+        from src import resolution
+        self.addCleanup(resolution._LAST_SOURCE.__setitem__, 0, resolution.source_size())
+        frame = resolution.normalize_frame(np.zeros((720, 1280, 3), np.uint8))
+        task = SimpleNamespace(config={combat.OPTIONAL['parry']: True})
+        hit = combat.frame_hit(frame, self.features)
+
+        def paste(name, point):
+            self.assertTrue(self.features.feature_exists('sp_auto_'+name))
+            _paste(frame, self.features.feature_dict['sp_auto_'+name].mat, point)
+
+        paste('combat_parry_icon', KEY)
+        paste('fight_icon', (52, 272))
+        paste('combat_e_small', (1767, 898))
+        self.assertEqual(hotel_fight.RoomPlayer().step(frame, task, hit)['page'], 'unknown')
+        frame[870:928, 1740:1855] = 0
+        paste('combat_clock', (930, 177))
+        self.assertEqual(hotel_fight.RoomPlayer().step(frame, task, hit)['page'], 'unknown')
+        for x in (1767, 1827):
+            frame[870:928, 1740:1855] = 0
+            paste('combat_e_small', (x, 898))
+            player, decision = hotel_fight.RoomPlayer(), combat.Decision()
+            actions = [decision.next_action(player.step(frame, task, hit, t), task.config, t)
+                       for t in (0., .125, .25)]
+            self.assertEqual(actions, [None, 'parry', None])
+        with patch.object(combat.fight_icon, 'cleared', new=lambda frame: True):
+            self.assertEqual(hotel_fight.RoomPlayer().step(frame, task, hit)['page'], 'unknown')
+        self.assertEqual(combat.Player().step(frame, task, hit)['page'], 'unknown')
+        resolution.normalize_frame(frame)
+        self.assertEqual(hotel_fight.RoomPlayer().step(frame, task, hit)['page'], 'unknown')
 
     def test_prompts_on_blue_and_red_backgrounds_at_full_and_fade_in_scale(self):
         for bg in ('blue', 'red'):

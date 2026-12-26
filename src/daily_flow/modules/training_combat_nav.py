@@ -292,3 +292,8 @@ class ShadowRecorder:
             self.last = text
             self.task.info_set(OPTION, text)
         return intent
+
+
+def recorder(task):
+    """历练开打时交给 run_combat 的 watch。默认关闭，返回 None。"""
+    return ShadowRecorder(task).record if task.config.get(OPTION) is True else None

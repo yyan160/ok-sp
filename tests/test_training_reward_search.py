@@ -123,6 +123,19 @@ class RewardSearchTrajectoryTest(unittest.TestCase):
                     self.assertLessEqual(r['turns'], 8)
                     self.assertFalse(r['timeout'])
 
+    def test_marker_lost_before_the_first_move_is_reread(self):
+        # 2026-12-25 实机：战后刚确认屏边指引，下一帧没读到就按页面变化停下，奖励没领。
+        world = tr.Scene('reward_world')
+        for side, bearing in (('right', 2700), ('left', 300)):  # 先向右转一次后，正好落在这一侧屏边
+            edge = tr.Scene(f'reward_{side}_edge')
+            for name, script in (('补找后丢一帧', [world]*3 + [edge]*2 + [world]),
+                                 ('补找后持续丢标', [world]*3 + [edge]*2 + [world]*40),
+                                 ('战后首读后丢一帧', [edge]*2 + [world])):
+                with self.subTest(side=side, name=name):
+                    r = sim.run(tr, sim.Trajectory(name, bearing, script=script))
+                    self.assertTrue(r['found'], r['error'])
+                    self.assertEqual(r['wrong'], 0)
+
     def test_mirror_cases_turn_toward_their_own_side(self):
         for stem in ('初始在{}（画内）', '初始在{}（屏边箭头）', '转向后短暂消失（{}）'):
             for side, label in (('right', '右'), ('left', '左')):

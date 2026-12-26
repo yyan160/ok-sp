@@ -36,20 +36,26 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(config['windows']['exe'], ['test.EXE'])
         self.assertFalse(config['windows']['start_exe'])
         self.assertFalse(config['custom_tasks'])
+        self.assertTrue(config['plugin'])
+        self.assertFalse(build_config('test.exe', diagnostics=True)['plugin'])
         self.assertFalse(config['mcp']['enabled'])
         self.assertEqual(config['trigger_tasks'], [['src.tasks.FramePumpTask', 'FramePumpTask'],
                                                    ['src.tasks.AssistTask', 'CombatAssist'],
+                                                   ['src.tasks.AssistTask', 'AxisTask'],
                                                    ['src.tasks.AssistTask', 'StoryAssist'],
                                                    ['src.tasks.AssistTask', 'TravelAssist']])
-        # #142：普通手动任务只有七项，按首屏顺序；独立地产入口已移除。
+        # #142：普通手动任务只有八项，按首屏顺序；独立地产入口已移除。最后一项由「抽卡总结」页启动，不在列表里。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
             ['src.tasks.CombatTask', 'CombatTask'],
             ['src.tasks.TrainingTask', 'TrainingTask'],
             ['src.tasks.ActivityTask', 'CoffeeTask'],
+            ['src.tasks.ActivityTask', 'CoffeeIdleTask'],
             ['src.tasks.ActivityTask', 'VineTask'],
             ['src.tasks.HotelTask', 'HotelTask'],
-            ['src.tasks.BountyTask', 'BountyTask']])
+            ['src.tasks.BountyTask', 'BountyTask'],
+            ['src.tasks.StreetHuntTask', 'StreetHuntTask'],
+            ['src.tasks.GachaTask', 'GachaTask']])
         self.assertEqual(build_config('test.exe', diagnostics=True)['onetime_tasks'], [
             ['src.tasks.ConnectionCheckTask', 'ConnectionCheckTask'],
             ['src.tasks.PreviewTask', 'PreviewTask'], ['src.tasks.ScreenReadTask', 'ScreenReadTask'],

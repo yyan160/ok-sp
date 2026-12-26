@@ -159,7 +159,7 @@ class NativeResizeTest(unittest.TestCase):
             now = 1000.0
             desktop = Desktop((960, 540))
             desktop.now = now
-            double = HwndDouble(desktop, lambda: True)
+            double = HwndDouble(desktop)
             self.client = (960, 540)
             self.refresh()
             self.enterContext(patch.object(self.native.time, 'time', side_effect=lambda: now))

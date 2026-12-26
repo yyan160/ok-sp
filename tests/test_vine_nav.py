@@ -64,8 +64,10 @@ class VineNavigationTest(unittest.TestCase):
         def hit(name, x, y, r, b, threshold=.9):
             return markers.get(name.removeprefix('vine_nav_'))
 
-        with patch('src.daily_flow.ocr.read_region_words', return_value=('爵区莫戈街临河区',)):
+        with patch('src.daily_flow.ocr.read_region_words', return_value=('爵区莫戈街临河区',)) as read:
             self.assertEqual(vine_nav.step(self.frame, task, hit), ('travel', (1618, 988)))
+        # 真实 2K 窗口：地区行下面的装饰小字（y 152～157）会多读出一个「L08」，整行就对不上，不能读进去。
+        self.assertLess(read.call_args.args[-1], 152)
         for words in ((), ('其他街区',)):
             with patch('src.daily_flow.ocr.read_region_words', return_value=words):
                 self.assertIsNone(vine_nav.step(self.frame, task, hit))

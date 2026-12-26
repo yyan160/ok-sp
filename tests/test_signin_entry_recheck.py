@@ -246,13 +246,46 @@ class SigninEntryRecheckTests(Harness):
         config = {'自动执行授权': True}
         with patch('src.daily_flow.modules.reward_cycle.RewardModule.run', simulate):
             report = DailyOrchestrator(self.task, modules, self.gateway, config=config).run()
-        self.assertEqual(self.driver.sent, ['events_entry', ESC, ESC, 'mail_entry', ESC, ESC])
+        # 签到虽只部分完成，但已确认停在主菜单；邮件支持菜单入口，
+        # 因此直接在菜单进入邮件，邮件结束后也可停在菜单，无需再回大世界。
+        self.assertEqual(self.driver.sent, ['events_entry', ESC, ESC, 'mail_entry', ESC])
         signin, mail = report.modules
         self.assertEqual(signin.status, ModuleStatus.PARTIAL)
         self.assertIn('十四日推演卡片3次复核仍未读全', signin.note)
         self.assertIn('开幕签到入口未匹配', signin.note)
         self.assertEqual(mail.status, ModuleStatus.SKIPPED_NO_WORK)
+        # 签到仍在旧的 partial 路径回大世界；邮件支持从主菜单入口进入，
+        # 且作为最后一项可以直接停在已确认的主菜单。
+        self.assertTrue(signin.returned_home)
+        self.assertFalse(signin.returned_menu)
+        self.assertTrue(mail.returned_menu)
+        self.assertFalse(mail.returned_home)
+        self.assertFalse(report.returned_home)
+        self.assertTrue(report.returned_menu)
+        self.assertIn('返回主界面 否（停在主菜单）', report.summary())
+        self.assertFalse(report.pending)
+
+    # 旧路径回归：后续模块不接受主菜单入口时，部分完成的签到仍先回大世界。
+    def test_partial_signin_still_returns_home_for_non_menu_followup(self):
+        def simulate(module, task, lease, gateway, **options):
+            return module.execute(task, lease, gateway, self.driver, self.screens, **options)
+        self.screens = Screens(self.clock, [[MENU_V], [EV_UNREAD_NO_ENTRY], [HOME_V], [MAIL_MENU],
+                                            [page(MAIL, payload=('all_done',))], [MAIL_MENU], [HOME_V]])
+        self.driver = Driver(self.screens, self.task)
+        profile = Profile(execution_scope=PC)
+        signin, mail = SignInModule(profile), MailModule(profile)
+        mail.supports_menu = False  # 模拟尚未适配主菜单入口的后续模块。
+        config = {'自动执行授权': True}
+        with patch('src.daily_flow.modules.reward_cycle.RewardModule.run', simulate):
+            report = DailyOrchestrator(self.task, [signin, mail], self.gateway, config=config).run()
+        self.assertEqual(self.driver.sent, ['events_entry', ESC, ESC, 'mail_entry', ESC, ESC])
+        signin_result, mail_result = report.modules
+        self.assertTrue(signin_result.returned_home)
+        self.assertFalse(signin_result.returned_menu)
+        self.assertTrue(mail_result.returned_home)
+        self.assertFalse(mail_result.returned_menu)
         self.assertTrue(report.returned_home)
+        self.assertFalse(report.returned_menu)
         self.assertFalse(report.pending)
 
 

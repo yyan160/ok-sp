@@ -340,11 +340,11 @@ def enter_after_start(dm, executor, switch, f10):
 
 
 def _entry_task(executor, f10):
-    """标题进入用到的识别和等待方法来自 OK 的 BaseTask；这个任务不登记，界面上看不到。"""
-    from ok import BaseTask
+    """子会话独立登录时复用游戏页面识别，不注册到任务列表。"""
     from ok.task.exceptions import TaskDisabledException
+    from src.tasks.BaseSPTask import BaseSPTask
 
-    class EntryTask(BaseTask):
+    class EntryTask(BaseSPTask):
         was_paused = executor.paused  # 还没开始过任务时，执行器本来就是暂停状态
 
         def sleep(self, seconds):

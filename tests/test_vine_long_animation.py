@@ -301,9 +301,9 @@ class ReviewRegressionTests(unittest.TestCase):
 
 BANNER = {'win_banner': .9}
 CLUE = {'win_clue': .9}
-BLANK_HINT = {'blank': .9}          # 区域中心 (971, 961)，落在已验证的继续提示位置
+BLANK_HINT = {'blank': .9}          # 区域中心 (971, 961)，在允许范围内
 SHOP = {'shop': .9, 'refresh': .9, 'next': .9}
-WIN_CLICK = ('activity_round_win', (971, 961))
+WIN_CLICK = ('activity_round_win', (962, 972))         # 确认后点提示的原位置，不随命中点移动（#241）
 SHOP_CLICK = ('activity_shop', (1197, 969))
 PLAY_CLICK = ('activity_hand', (1117, 692))
 

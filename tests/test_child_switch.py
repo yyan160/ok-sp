@@ -701,7 +701,10 @@ class ExecutorLoopTests(SwitchCase):
             current_task=None, current_job=None, _exclusive_owner=None, debug_mode=False, scene=None, _frame=None,
             _last_frame=None, _last_frame_time=0, lock=threading.RLock(), _wake_condition=threading.Condition(),
             _wake_version=0, _job_queue=[], onetime_tasks=[], onetime_task_queue=[], trigger_task_index=-1,
-            basic_options={'Trigger Interval': 1}, blur_overlay_processor=None, trigger_tasks=[])
+            basic_options={'Trigger Interval': 1}, trigger_tasks=[],
+            # 叠加一直需要新画面，模糊保持就会不停取帧
+            blur_overlay_processor=SimpleNamespace(enabled=lambda: True, visible=True, overlay_active=False,
+                                                   last_submitted=0, interval=lambda: 0, next_frame=lambda frame: None))
 
         class Fighter(AssistTask.Assist):
             """接手、租约、让开和报错都用真实的 Assist.run，只替换识别和战斗内容。"""

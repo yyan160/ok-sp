@@ -304,6 +304,39 @@ class VineShopTest(unittest.TestCase):
         self.assertEqual(self.task.vine_hand_count, 9)
         self.assertFalse(self.journal.has_pending())
 
+    def test_empty_slot_uses_4k_threshold(self):
+        seen = {}
+
+        def hit(name, x, y, r, b, threshold=.9):
+            seen[name] = threshold
+            if name == 'vine_notice':
+                return None
+            if name in self.marks:
+                return (1, 1)
+            if self.phase == 'empty' and name == 'vine_shop_empty' and (x, y) in ((592, 522), (1132, 522)):
+                return (x + 100, 623) if threshold <= .78 else None
+            if name == 'vine_shop_buy' and self.phase == 'empty':
+                return None
+            return {('vine_shop_flush', 582, 492): (740, 542), ('vine_shop_cost3', 786, 672): (823, 697),
+                    ('vine_shop_buy', 851, 672): (894, 697)}.get((name, x, y))
+
+        self.phase = 'offer'
+        self.assertTrue(self.shop._shop(self.frame, hit))
+        self.assertFalse(self.shop._shop(self.frame, lambda name, *a, **kw: None if name == 'vine_shop' else hit(name, *a, **kw)))
+
+        offer = self.shop.Offer('同族', (15, 3), 30, (0, 222), (894, 697), name='同心拉格')
+        stream = iter([('empty', 27), ('empty', 27)])
+
+        def read():
+            self.phase, self.balance = next(stream)
+            return self.frame, hit
+
+        bought, updated = self.shop._buy_one(self.task, self.native, self.lease, self.journal, read, lambda: None, offer, set())
+        self.assertTrue(bought)
+        self.assertEqual(updated, {})
+        self.assertEqual(seen.get('vine_shop_empty'), .78)
+        self.native.click_client.assert_called_once()
+
 
 class VineShopPendingScopeTest(unittest.TestCase):
     def test_old_shop_record_unblocks_other_modules_but_never_replays_same_shop(self):
@@ -318,6 +351,7 @@ class VineShopPendingScopeTest(unittest.TestCase):
             p=root/'pending.json'
             a=ActionJournal(p,root/'estate.txt')
             record={'module_id':'vine','action_id':'shop_upgrade','target_key':'vine_upgrade',
+                    'expected_effect':'升级','created_at':'2026-12-19T20:00:00+08:00',
                     'expected_page':'shop','token':'vine:shop_upgrade:123','uncertain':'结果未知'}
             p.write_text(json.dumps(record),encoding='utf8')
             self.assertFalse(a.has_pending())
@@ -346,6 +380,6 @@ class VineShopPendingScopeTest(unittest.TestCase):
             a=ActionJournal(p,Path(td)/'estate.txt')
             a.begin(ActionPlan('vine','reward','result','vine_claim','行程',mutating=True))
             self.assertTrue(a.has_pending())
-            self.assertFalse(a.vine_shop().has_pending())
+            self.assertTrue(a.vine_shop().has_pending())
             p.write_text('{',encoding='utf8')
             self.assertTrue(a.has_pending())

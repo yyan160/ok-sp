@@ -13,6 +13,28 @@ _AFTER = {'pin': _END | {'map', 'list'}, 'map': _END | {'list'},
           'detail': _END | {'map', 'list'}, 'list': _END, 'menu': {'world'}}
 
 
+def _title_score(frame, template):
+    """不同窗口大小下字距差一两个像素。图标、待办、事项、历、练各自对齐，取最低分。"""
+    import cv2
+
+    def smooth(image):
+        return cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+
+    title = smooth(template)
+    # 模板左上角在 (47, 38)，各块只在原位前后 4 像素内找。
+    area = smooth(frame[34:99, 43:192])
+    parts = ((0, 0, 61, 57), (61, 0, 102, 24), (102, 0, 141, 24),
+             (61, 24, 90, 57), (90, 24, 121, 57))
+    return min(cv2.matchTemplate(area[y:b+8, x:r+8], title[y:b, x:r], cv2.TM_CCOEFF_NORMED).max()
+               for x, y, r, b in parts)
+
+
+def _list_title(frame, features, hit):
+    name = 'sp_auto_todo_training'
+    return (features.feature_exists(name) and _title_score(frame, features.feature_dict[name].mat) >= .90
+            or hit('todo_training', 26, 24, 222, 110))
+
+
 def recognize(frame, task, features, hit):
     # 即使背景仍有可识别的地图或菜单，也不在战斗或奖励页发送返回。
     if (hit('combat_clock', 870, 140, 999, 214, .74)
@@ -48,7 +70,7 @@ def recognize(frame, task, features, hit):
             return 'detail', None
         return None
     if hit('training_heading', 560, 182, 784, 290):
-        if (hit('todo_training', 26, 24, 222, 110)
+        if (_list_title(frame, features, hit)
                 and frame[225:255, 540:600, :3].mean() > 135):
             return 'list', None
         return None

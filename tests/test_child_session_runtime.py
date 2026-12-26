@@ -11,8 +11,21 @@ from unittest.mock import ANY, Mock, patch
 from src.config import GAME_CLASS, GAME_EXE, build_config, child_session_config
 from src.estate_run import BONUS, ESC, INCOME
 from src import child_session_runtime as rt
-from src.daily_flow.modules.riding_input import _manual_guard
 from tests.child_agent_fakes import FakeAgentClient, WireClient
+
+
+class TrainingTurnTests(unittest.TestCase):
+    def test_child_chest_turns_follow_measured_rate(self):
+        from src.daily_flow import turn_rate
+        driver = SimpleNamespace(size=(1920, 1080))
+        with (patch.object(turn_rate, 'TURN', turn_rate.TurnRate()) as rate,
+              patch.object(rt, 'turn') as send):
+            for gain in (.2, .4, 1, 2, 4.2, 8.4):
+                rate.learn(1000, 6.2*gain)
+                for direction, angle, divisor in (('right_small', 6.2, 1), ('left_far', -18.6, 4)):
+                    with self.subTest(gain=gain, direction=direction):
+                        rt.ChildInputBase.training_turn(driver, direction, lambda: None, divisor=divisor)
+                        self.assertAlmostEqual(send.call_args.args[1]*rate.value, angle/divisor, delta=.05)
 
 
 class FakeClient(FakeAgentClient):
@@ -377,13 +390,6 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         self.assertEqual(client.names()[-2:], ["key_down", "key_up"])
         self.assertEqual([kw["key"] for cmd, kw in client.calls[-2:]], ["esc", "esc"])
         self.assertEqual(guard.call_count, 1)
-
-    def test_child_riding_guard_uses_agent_state_not_host(self):
-        native = SimpleNamespace(is_child_session=True, manual_keys_pressed=lambda: {87, 160})
-        _manual_guard({"w": (None, "w"), "shift": (None, "shift")}, native)
-        native.manual_keys_pressed = lambda: {87, 160, 161}
-        with self.assertRaisesRegex(RuntimeError, "手动"):
-            _manual_guard({"w": (None, "w"), "shift": (None, "shift")}, native)
 
     def test_host_f10_and_agent_latch_block_actions(self):
         adapter, client, window = make_adapter()
@@ -1196,7 +1202,8 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 self.task_executor = object.__new__(TaskExecutor)
                 self.app = SimpleNamespace(start_controller=object.__new__(StartController))
                 self.device_manager = fake_manager(config)
-                self.global_config = SimpleNamespace(get_config=lambda options: {"Start/Stop": "None"})
+                self.global_config = SimpleNamespace(get_config=lambda options: {"Start/Stop": "None"},
+                                                     config_options={"ok-sp": SimpleNamespace(config_type={})})
         def fake_ok(config):
             seen["config"] = config
             from ok.child_session import host
@@ -1204,7 +1211,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
             return App(config)
         basic = SimpleNamespace(name="ok-sp")
         with patch("pyappify.is_package_install", return_value=True), \
-             patch("ok.OK", side_effect=fake_ok), patch("ok.ConfigOption"), \
+             patch("ok.OK", side_effect=fake_ok), patch("ok.ConfigOption"), patch("src.look.install"), \
              patch("ok.util.GlobalConfig.basic_options", basic), \
              patch("ok.util.GlobalConfig.CREATE_DESKTOP_SHORTCUT", "d"), \
              patch("ok.util.GlobalConfig.CREATE_START_MENU_SHORTCUT", "m"), \
@@ -1217,6 +1224,9 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         self.assertEqual(app.device_manager.config["capture"], "ChildSession")
         self.assertIsNone(app.device_manager._temp_capture)
         self.assertEqual(app.device_manager._ok_switch_seq, 1)
+        # 尺寸不对时一律自动改，框架自己的开关不再起作用，不显示。
+        self.assertEqual(app.global_config.config_options["ok-sp"].config_type,
+                         {"Auto Resize Game Window": {"hidden": True}})
 
     def test_main_child_session_flag_skips_host_window_discovery(self):
         import importlib

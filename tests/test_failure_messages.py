@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from src import tasks
 from src.daily_flow import activities
 from src.daily_flow.actions import ActionGateway, WindowLeaseManager
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
@@ -44,7 +45,7 @@ def failure():
     return module
 
 
-def load_activity():
+def load_activity(case):
     """用替身 OK 导入真实 ActivityTask；info_set 与 OK 一样写入 info。"""
     class Base:
         def __init__(self):
@@ -65,11 +66,20 @@ def load_activity():
     ok.og = NS(my_app=NS(ready=NS(emit=lambda frame, view: shown.append(view))))
     kit.icon = lambda name: name
     modules = {'ok': ok, 'ok.ui.qt.kit': kit}
-    with patch.dict(sys.modules, modules):
-        spec = importlib.util.spec_from_file_location('test_failure_activity', ROOT / 'src/tasks/ActivityTask.py')
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    return module, modules, shown
+    # 只还原替身涉及的键。整表回滚会删掉执行期间首次导入的模块，
+    # 但父包和其他模块仍引用原对象，下次导入就会产生两份单例。
+    for name in (*modules, 'src.tasks.BaseSPTask'):
+        if name in sys.modules:
+            case.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+        else:
+            case.addCleanup(sys.modules.pop, name, None)
+    case.enterContext(patch.object(tasks, 'BaseSPTask', None, create=True))
+    sys.modules.update(modules)
+    sys.modules.pop('src.tasks.BaseSPTask', None)
+    spec = importlib.util.spec_from_file_location('test_failure_activity', ROOT / 'src/tasks/ActivityTask.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, shown
 
 
 class TaskDisabledException(Exception):
@@ -86,8 +96,7 @@ class CoffeeRunTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.dir = Path(folder.name)
         self.journal = ActionJournal(self.dir / 'daily-pending.json', self.dir / 'estate-pending.txt')
-        self.module, modules, self.shown = load_activity()
-        self.enterContext(patch.dict(sys.modules, modules))
+        self.module, self.shown = load_activity(self)
         self.enterContext(patch.object(self.module, 'ActionJournal', lambda: self.journal))
         self.enterContext(patch.object(self.module, 'acquire_window_lease', WindowLeaseManager().acquire))
         self.now = 0.
@@ -403,8 +412,30 @@ class CoffeeRunTests(unittest.TestCase):
         line = self.go(self.task(self.paid_states(), {'领取次数': 1}, [self.READY] * 3 + [self.PAID]))
         self.assertIn('· 本轮结束｜已核验：领奖到账画面已核验，共消耗 20 点空闲行程（已核验 1/1 次）｜建议：无需操作', line)
         self.now = 0.
-        self.assertIn('｜已结束：到达结算页，未领奖', self.go(self.task(self.paid_states())))
+        line = self.go(self.task(self.paid_states()))
+        self.assertIn('｜已结束：到达结算页，未领奖｜建议：想接着打下一关，打开「通关后进入下一关」，从营业列表启动', line)
         self.assertEqual(self.shown, [])
+
+    def test_coffee_start_names_its_own_reward_before_global_and_broken_files(self):
+        coffee = self.journal.coffee_reward()
+        coffee.begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim', '行程'))
+        self.journal.begin(ActionPlan('mail', 'mail_all', 'MAIL', 'mail_all', '领邮件'))
+        self.journal.vine_shop().path.write_text('{', encoding='utf8')
+        for count, expected in ((1, coffee.path), (0, self.journal.path)):
+            line = self.go(self.task([], {'领取次数': count}), PendingOperationError)
+            self.assertIn('未提交', line)
+            self.assertIn(expected.name, str(self.error))
+            self.assertEqual(self.shown[-1].record, expected.name)
+            self.assertTrue(self.shown[-1].prompted)
+        self.assertEqual(self.clicks, [])
+
+    def test_migrated_trip_record_still_counts_as_an_existing_block(self):
+        vine = self.journal.for_module('vine')
+        vine.begin(ActionPlan('vine', 'vine_reward', 'result', 'vine_claim', '核对行程'))
+        vine.path.rename(self.journal.path)
+        line = self.go(self.task([], {'领取次数': 1}), PendingOperationError)
+        self.assertIn('未提交', line)
+        self.assertEqual(self.shown[-1].record, vine.path.name)
 
     def test_existing_record_blocks_and_points_to_the_manager(self):
         self.journal.coffee_reward().begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim', '行程',
@@ -874,6 +905,10 @@ SITES = [
     ('modules/activity_nav.py', '活动导航按钮位置异常', None, 'CONFLICT'),
     ('modules/hotel_roster.py', '秒没有进展，停在「', '选人页 20 秒没有进展，停在「上阵2号位（第1排第5个）」。', 'TIMEOUT'),
     ('modules/hotel.py', '没有认出现在停在哪个画面', '没有认出现在停在哪个画面，去不了旅馆，已停止。请回到大世界再启动。', 'UNRECOGNIZED'),
+    ('modules/hotel.py', '现在这场战斗不在旅馆里', '现在这场战斗不在旅馆里，已停止。请回到大世界再启动。', 'STOPPED'),
+    ('modules/hotel.py', '都没有打开。请先在游戏里点一下，看看是不是还没解锁。',
+     '点了几次「摩登时代层级」都没有打开。请先在游戏里点一下，看看是不是还没解锁。', 'STOPPED'),
+    ('modules/hotel.py', '」的进度，打开的却是「', '保留的是「窃语与秘辛」的进度，打开的却是「摩登时代」，没有续订。', 'CONFLICT'),
     ('modules/coffee_nav.py', '，已停止以免来回横移', '纠偏后咖啡柜台越过正前方（1→2），已停止以免来回横移', 'STOPPED'),
     ('modules/coffee_nav.py', '纠偏后咖啡柜台偏差增大', '纠偏后咖啡柜台偏差增大（1→2），已停止', 'STOPPED'),
     ('modules/coffee_nav.py', '次无进展', '纠偏连续 3 次无进展（1→2），已停止', 'STOPPED'),
@@ -1000,6 +1035,7 @@ class WindowTests(unittest.TestCase):
         from PySide6.QtWidgets import QApplication
         from src import overview
         self.app, self.overview = QApplication.instance() or QApplication([]), overview
+        overview.theme.stylesheet()  # 框架用到时才导入样式表；有的用例会把 ok 换成空壳，要先导入
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.journal = ActionJournal(Path(folder.name) / 'daily-pending.json', Path(folder.name) / 'estate-pending.txt')
@@ -1154,6 +1190,34 @@ class WindowTests(unittest.TestCase):
         shown.window = QWidget()
         self.addCleanup(shown.window.deleteLater)
         return shown
+
+    def test_daily_links_only_to_the_records_in_the_report(self):
+        from src.daily_flow.journal import list_pending_records
+        self.journal.for_module('mail').begin(ActionPlan('mail', 'mail-1', 'reward_mail', 'mail_all', '领邮件'))
+        self.journal.for_module('gift').begin(ActionPlan('gift', 'gift_give', 'gift', 'gift_submit', '送礼'))
+        report = DailyReport.create()
+        report.locked(list_pending_records(self.journal))
+        result = report.finish('uncertain').to_observation()
+        self.journal.coffee_reward().path.write_text('{', encoding='utf8')
+        view = self.show(result)
+        self.assertIsNone(result.record)
+        for name in ('daily-pending-mail.json', 'daily-pending-gift.json'):
+            self.assertIn(self.overview.PENDING_LINK + '#' + name, view.toHtml())
+        self.assertNotIn('daily-pending-coffee.json', view.toHtml())
+
+    def test_global_notice_cannot_be_redirected_by_an_old_error_in_the_record(self):
+        self.journal.begin(ActionPlan('mail', 'mail_all', 'MAIL', 'mail_all',
+                                     '咖啡工坊，旧的 estate-pending.txt，待核文件=daily-pending-coffee.json'))
+        self.journal.for_module('coffee').path.write_text('{', encoding='utf8')
+        task = NS(config={'自动执行授权': True})
+        report = DailyOrchestrator(task, [], ActionGateway(task, self.journal)).run()
+        result = report.to_observation()
+        self.assertEqual(result.record, self.journal.path.name)
+        self.assertIn('记录文件 daily-pending.json', result.items[0].evidence)
+        self.assertNotIn('咖啡工坊', result.items[0].evidence)
+        html = self.show(result).toHtml()
+        self.assertIn(self.overview.PENDING_LINK + '#daily-pending.json', html)
+        self.assertNotIn(self.overview.PENDING_LINK + '#daily-pending-coffee.json', html)
 
     def test_result_view_links_to_the_record_it_names(self):
         self.journal.coffee_reward().begin(ActionPlan('coffee', 'coffee_reward', 'result', 'coffee_claim', '行程',

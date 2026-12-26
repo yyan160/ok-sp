@@ -63,6 +63,12 @@ def next_stage_selection(frame, count=8, *, allow_first=False):
     return None
 
 
+def no_next_stage(frame, count=8) -> bool:
+    """每一关不是打过了就是还锁着。"""
+    _, states = _observe(frame, count)
+    return bool(states) and all(cleared != locked for cleared, locked in states)
+
+
 def stage_evidence(frame, count=8):
     selected, states = _observe(frame, count)
     labels = {(True,False):'已通关',(False,True):'锁定',(False,False):'无勾锁',(True,True):'冲突'}

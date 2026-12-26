@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 try:
     import numpy as np
-    from src.daily_flow.modules import combat
+    from src.daily_flow.modules import combat, hotel_fight
     from tests import test_combat_entries as entries
     from tests.test_combat_entries import DODGE, ENTRIES, HAS_OK, HUD, PARRY, answers, frames, lefts, play
     from tests.test_combat_parry_timing import DT
@@ -389,7 +389,8 @@ class PlayerBoundaryTests(unittest.TestCase):
         calls = []
         self.task.ocr = lambda **_: calls.append(1) or ()
         self.image[694:716, 940:980:3] = self.image[727:745, 944:976:3] = 220
-        player = combat.Player(timed_only=True, read_dodge=True)
+        player = hotel_fight.RoomPlayer()
+        player.dodge = True
         self.confirmed(player, self.image)
         self.assertEqual(len(calls), 3)
         self.assertEqual(player.step(self.image, self.task, scored_hit(DIM['d']), .12)['page'], 'unknown')

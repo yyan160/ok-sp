@@ -30,6 +30,7 @@ class ModuleStatus(str, Enum):
     COMPLETED = 'completed'
     SKIPPED_NO_WORK = 'skipped_no_work'
     SKIPPED_COOLDOWN = 'skipped_cooldown'
+    SKIPPED_PENDING = 'skipped_pending'
     PARTIAL = 'partial'
     UNCONFIRMED = 'unconfirmed'
     NOT_IMPLEMENTED = 'not_implemented'

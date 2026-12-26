@@ -36,7 +36,7 @@ def _training_task():
 
     with patch.dict(sys.modules, stubs):
         from src.tasks import TrainingTask as module
-        with patch('src.tasks.CombatTask.BaseTask.__init__', base_init), \
+        with patch('src.tasks.CombatTask.BaseSPTask.__init__', base_init), \
                 patch('src.tasks.CombatTask.icon', return_value=None):
             task = module.TrainingTask()
     return module, task

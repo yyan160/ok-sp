@@ -1,15 +1,18 @@
 """State retained for one hotel task, independent of its eventual room count."""
 from dataclasses import dataclass, field
 
+from src.daily_flow.modules.hotel_catalog import exact_item
+
 
 @dataclass
 class HotelRound:
     """一局的完成情况。每个宝箱房的胜利和领奖分开记，退出结算也确认后才算完成一轮。"""
     won: set = field(default_factory=set)        # 战后回到选门提示或通关结算的宝箱房
     claimed: dict = field(default_factory=dict)  # 房号 → 已核验扣掉的精力
-    skipped: set = field(default_factory=set)    # 没开领奖，或确认房里没有宝箱
+    skipped: set = field(default_factory=set)    # 没开领奖，或确认房里没有宝箱，或接手时末房已经打完
     short: str = ''                              # 精力不够、放弃了宝箱的说明；这一局不算按设置完成
     left: bool = False                           # 退出结算后已回到旅馆页面或大世界
+    collect_free: bool = False
 
     @property
     def complete(self):
@@ -24,6 +27,7 @@ class HotelProgress:
         self.conflict = False
         self.door_walked = False
         self.passed = False   # 看着走过了门，下一间的房号还没核对
+        self.next_seen = False   # 走门时已经读到过一次下一间的房号
         self.provisional = False
         self.sent = set()
         self.buff_groups = {}
@@ -31,11 +35,24 @@ class HotelProgress:
         self.pending_names = None
         self.pending_choice = None
 
-    def new_buff_group(self, kind, names):
-        # 类别之间不共享已领记录。原页重现、换序或单个字误识别都不足以认定新组。
+    def new_buff_group(self, kind, names, left=False):
+        """换了两张以上就是新一组。只换一张时，要 left（选牌页中间消失过），六张牌也都要认得。"""
         old_groups = self.buff_groups.get(kind, ())
-        return bool(names and old_groups and all(
-            old and len(set(names) - set(old)) >= 2 for old in old_groups))
+        return bool(names and old_groups and all(self._other_group(kind, set(names), set(old or ()), left)
+                                                 for old in old_groups))
+
+    @staticmethod
+    def _other_group(kind, current, previous, left):
+        added = current - previous
+        if len(added) != 1:
+            return bool(previous) and len(added) >= 2
+        if not left or len(current) != 3 or len(previous) != 3:
+            return False
+        before, = previous - current
+        after, = added
+        # 绿铜矿和斑铜矿只差一个字，不能排除误读。
+        return (all(exact_item(kind, name) for name in current | previous)
+                and not (len(before) == len(after) and sum(a != b for a, b in zip(before, after)) == 1))
 
     def _reset_actions(self):
         self.sent.clear()
@@ -51,8 +68,8 @@ class HotelProgress:
         return None
 
     def observe(self, raw):
-        """连续两次读到同一个房号才算。刚看着走过门时，读到一次正好是下一间就算。"""
-        stable = raw is not None and (raw == self.candidate or raw == self.next_room)
+        """连续两次读到同一个房号才算。走门时已经读到过一次下一间的，再读到一次就算。"""
+        stable = raw is not None and (raw == self.candidate or self.next_seen and raw == self.next_room)
         self.candidate = raw
         if raw is not None and raw == self.room:
             self.passed = False                # 还读得到原来的房号，其实没过去

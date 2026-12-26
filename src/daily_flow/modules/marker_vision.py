@@ -1,10 +1,12 @@
 """认大世界里要走去的目标：画面里的标记、贴在屏幕边缘的标记、小地图上的同款图标和离目标的距离。
 
-只读画面，不发输入。标记有两种，由调用方指明跟哪一种，两种同时在画面里也不会混：
+只读画面，不发输入。标记有三种，由调用方指明跟哪一种，同时在画面里也不会混：
 - QUEST：任务栏里正在追踪的任务，菱形。样子取自同一张画面里任务栏自己的图标，不另存模板，所以主线（米白）、
   支线（青）、对决强敌（粉）通用，画面缩放带来的清晰度差别也一并抵消。距离读任务栏上的。
 - BOUNTY：悬赏目标身上的白色四角星，灰蓝底牌，不进任务栏。样子固定，按量得的形状画出来比对。距离读星下方的。
-数值由 12-23、12-24 的本机录像和 12-24 的六张悬赏实机截图量得。悬赏目标在画面外时是什么样还没有见过。
+- PATROL：正在追踪的高危人员巡逻点，纯白边的菱形，里面是狼人、蜡尸或女妖的头像。只认白边，三种通用。小地图上一直有，
+  走到约 15 米内会消失。距离按小地图上离中心多远算，图标贴着外圈时才读画面里标记下方的。
+数值由 12-23、12-24、12-25 的本机录像和 12-24 的六张悬赏实机截图量得。悬赏目标在画面外时是什么样还没有见过。
 """
 import re
 from dataclasses import dataclass
@@ -16,18 +18,22 @@ import numpy as np
 
 from src.daily_flow.ocr import read_region_words
 
-QUEST, BOUNTY = 'quest', 'bounty'
+QUEST, BOUNTY, PATROL = 'quest', 'bounty', 'patrol'
 
 ICON_X = 68.6                       # 任务栏图标的中心；第一条 y 为 254.3，往下每条 +171
 PANEL = (40, 220, 98, 760)          # 在这一竖条里找图标
 WORLD, MAP = .91, .61               # 画面里、小地图上的图标相对任务栏图标的大小
 STAR, STAR_MAP = .5, .335           # 画面里、小地图上的悬赏标记相对 4K 原图的大小
+BORDER, BORDER_MAP = .96, .88       # 画面里、小地图上的巡逻点白边相对 _border 的大小
 RING = (960, 497, 701, 324)         # 目标在画面外时标记贴着的椭圆：中心和半径
 MAP_AT = (190, 141, 66)             # 小地图中心，以及远处目标的图标所在的外圈半径
 FOCAL = 975                         # 画面内偏移换算成角度用的焦距
 PITCH = .25                         # 默认镜头俯角的正弦，只在小地图认不出时用来估计画面外目标的方向
 BADGE = (124, 88, 76)               # 悬赏标记底牌的颜色（BGR）
 DIAMOND, GLYPH, TINT = 60, .8, 25   # 轮廓或白线的反差、图案相似度、颜色差的界限
+WHITE, NEUTRAL = 140, 10            # 巡逻点白边至少这么亮、三个颜色最多差这么多：实测最多差 9，任务标记最少差 11
+WHITE_RISE, WHITE_RISE_MAP = 75, 50     # 白边的反差：画面里 81 以上，别的最高 67；小地图上 59 以上，别的白色东西最高 49
+MAP_METRES = .563                   # 小地图上每像素多少米
 
 
 @dataclass(frozen=True)
@@ -41,28 +47,42 @@ class Marker:
     score: float
 
 
-@lru_cache(maxsize=8)
-def _outline(scale):
-    """菱形的四条亮边（各一个核）、紧贴其内的暗圈，以及四边合在一起。"""
-    n, fine = ceil(17*scale)+1, 4
+def _grid(reach, scale):
+    """画菱形核用的细网格：(半边长, 横坐标, 纵坐标, 把遮罩缩成归一核的函数)。"""
+    n, fine = ceil(reach*scale)+1, 4
     axis = (np.arange((2*n+1)*fine)+.5)/fine-n-.5
-    x, y = np.meshgrid(axis/scale, axis/scale)
-    far = abs(x)+abs(y)
 
     def kernel(mask):
         area = mask.astype('float32').reshape(2*n+1, fine, 2*n+1, fine).mean((1, 3))
         return area/area.sum()
+    return n, *np.meshgrid(axis/scale, axis/scale), kernel
+
+
+@lru_cache(maxsize=8)
+def _outline(scale):
+    """菱形的四条亮边（各一个核）、紧贴其内的暗圈，以及四边合在一起。"""
+    n, x, y, kernel = _grid(17, scale)
+    far = abs(x)+abs(y)
     line = (far >= 13.4) & (far <= 15.2)
     sides = [kernel(line & (x*a > 1.2) & (y*b > 1.2)) for a in (-1, 1) for b in (-1, 1)]
     return n, sides, kernel((far >= 8.8) & (far <= 10.6) & (y <= 0)), kernel(line)
 
 
-def _peaks(rise):
+@lru_cache(maxsize=4)
+def _border(scale):
+    """巡逻点白边的四条边，每条三个核：边本身、紧贴里侧、紧贴外侧。"""
+    n, x, y, kernel = _grid(18.6, scale)
+    far = abs(x)+abs(y)
+    return n, [[kernel((far >= near) & (far <= away) & (x*a > 1.2) & (y*b > 1.2))
+                for near, away in ((12.8, 14.8), (8, 10.4), (16.6, 18.6))] for a in (-1, 1) for b in (-1, 1)]
+
+
+def _peaks(rise, floor=DIAMOND):
     """反差够大的各处，由强到弱，彼此隔开半个图标。"""
     found = []
     while True:
         _, best, _, (x, y) = cv2.minMaxLoc(rise)
-        if best < DIAMOND:
+        if best < floor:
             return found
         found.append((x, y))
         rise[max(0, y-14):y+15, max(0, x-14):x+15] = 0
@@ -76,6 +96,24 @@ def _diamonds(frame, box, scale):
     dark = cv2.matchTemplate(gray, inner, cv2.TM_CCORR)
     rise = np.minimum.reduce([cv2.matchTemplate(gray, side, cv2.TM_CCORR) for side in sides])-dark
     return [(x+px+n, y+py+n) for px, py in _peaks(rise)]
+
+
+def _whites(frame, box, scale, floor):
+    """box 内纯白边的菱形中心：至少三条边比里外两侧都亮。余下一条可能被方位字母或小地图上别的图标盖住。"""
+    n, sides = _border(scale)
+    x, y, r, b = box
+    area = frame[y:b, x:r, :3]
+    gray = area.min(axis=2).astype('float32')
+    rise = []
+    for side in sides:
+        line, inner, outer = (cv2.matchTemplate(gray, kernel, cv2.TM_CCORR) for kernel in side)
+        rise.append(line-np.maximum(inner, outer))
+    whole, found = sum(side[0] for side in sides)/4, []
+    for px, py in _peaks(np.partition(rise, 1, axis=0)[1], floor):
+        tint = np.tensordot(whole, area[py:py+2*n+1, px:px+2*n+1], 2)
+        if tint.min() >= WHITE and np.ptp(tint) <= NEUTRAL:
+            found.append((x+px+n, y+py+n))
+    return found
 
 
 def tracked(frame):
@@ -216,15 +254,45 @@ def _quests(frame, box, panel):
     return hits
 
 
+def _patrol(frame, task, box):
+    """正在追踪的巡逻点。方位只看小地图；远处的图标贴着外圈，距离要看画面里的标记，它贴着画面边缘时下方没有数字。"""
+    cx, cy, rim = MAP_AT
+    reach = rim+20
+    spots = [(degrees(atan2(x-cx, cy-y)), hypot(x-cx, y-cy), x, y) for x, y in
+             _whites(frame, (cx-reach, cy-reach, cx+reach+1, cy+reach+1), BORDER_MAP, WHITE_RISE_MAP)
+             if hypot(x-cx, y-cy) <= rim+5]
+    if len(spots) == 1 and spots[0][1] <= rim-4:
+        bearing, far, x, y = spots[0]
+        return Marker(x, y, False, bearing, False, round(far*MAP_METRES), 1.)
+    if not spots or len(spots) == 1 and (task is None or abs(spots[0][0]) >= 45):
+        world = []
+    else:
+        world = _whites(frame, box, BORDER, WHITE_RISE)
+    if len(spots) > 1 and len(world) == 1:      # 路过别的巡逻点时它也在小地图上，画面里却只标追踪的那个：取同一方向的图标
+        x, y = world[0]
+        way = screen_bearing(x, y, hypot((x-RING[0])/RING[2], (y-RING[1])/RING[3]) >= .985)
+        spots = [min(spots, key=lambda spot: abs((spot[0]-way+180) % 360-180))]
+    if len(spots) != 1:
+        return None
+    bearing, _, x, y = spots[0]
+    metres = None
+    if world and task and abs(bearing) < 45:
+        wx, wy = world[0]
+        metres = _metres(frame, task, (wx-48, wy+20, wx+49, wy+50)) if len(world) == 1 else None
+    return Marker(x, y, False, bearing, False, metres, 1.)
+
+
 def find_marker(frame, task=None, name='', kind=QUEST):
     """要跟的那个标记。看不到、对不上或分不清是哪一个时返回 None，不猜。
 
-    kind 指明跟 QUEST 还是 BOUNTY。任务栏同时有几条任务时，用 name 指明标题或目标文字里的字样。
+    kind 指明跟 QUEST、BOUNTY 还是 PATROL。任务栏同时有几条任务时，用 name 指明标题或目标文字里的字样。
     task 用来读文字，不给就没有距离。"""
     if frame is None or frame.shape[:2] != (1080, 1920):
         return None
     cx, cy, rx, ry = RING
     box = (cx-rx-20, cy-ry-20, cx+rx+21, cy+ry+30)
+    if kind == PATROL:
+        return _patrol(frame, task, box)
     if kind == BOUNTY:
         hits = _stars(frame, box, STAR)
     else:

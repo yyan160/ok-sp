@@ -16,7 +16,7 @@ body:
       description: 与 AGENTS.md 的优先级一致
       options:
         - P0 自动战斗、自动历练、一键日常
-        - P1 咖啡工坊、骑术、地产派遣
+        - P1 咖啡工坊、地产派遣
         - P2 红藤秘弈策略及其他扩展
     validations:
       required: true
@@ -31,7 +31,7 @@ body:
     id: boundary
     attributes:
       label: 文件边界
-      description: 允许修改的文件或目录；共用接口（如 src/daily_flow/contracts.py）的改动需先在卡下说明
+      description: 列出文件、关键函数与复用入口。改共享接口时说明判断归属、受影响调用方和分工，参考 docs/architecture.md。
       placeholder: |
         - src/daily_flow/modules/xxx.py
         - tests/test_xxx.py

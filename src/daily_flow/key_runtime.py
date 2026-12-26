@@ -1,6 +1,21 @@
 """持键生命周期与非阻塞停止检查，供各任务复用。"""
 from contextlib import ExitStack
+from functools import wraps
 from time import monotonic, sleep
+
+
+def one_action(method):
+    """标在驱动的每一种输入上：从第一次核对到松开都算正在操作，见各驱动的 busy。
+
+    中途的 guard、release_when 会取新画面。那时光标已经挪到目标上，或正按着键，不能再插进别的输入。"""
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        outer, self.acting = getattr(self, 'acting', False), True
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self.acting = outer
+    return run
 
 
 def hold_keys(controller, keys, seconds, guard, release_when=None):

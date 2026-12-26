@@ -15,28 +15,15 @@ import os
 import threading
 import time
 
+from src.daily_flow import click_policy
 from src.config import GAME_CLASS, GAME_EXE, child_selected
 from src.daily_flow.actions import default_lease_manager, refused
-from src.daily_flow.camera_turn import check_run, check_view_turn, turn
+from src.daily_flow.camera_turn import check_run, check_view_turn, training_units, turn
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
+from src.daily_flow.key_runtime import one_action
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT, hard_stop
 from src.estate_run import BONUS, ESC, INCOME, TARGETS, button
 from src.resolution import client_point, supported_size, unsupported_reason
-
-REWARD_AREAS = {
-    "training_tab": (547, 200, 775, 276),
-    "settings_menu": (1519, 281, 1600, 359),
-    "settings_settings": (1194, 31, 1256, 96),
-    "settings_classic": (1544, 510, 1715, 587),
-    "settings_fold": (1544, 510, 1715, 587),
-    "settings_pick_simple": (1550, 680, 1715, 737),
-    "settings_simple": (1793, 15, 1896, 111),
-    "roam_entry": (501, 445, 619, 515), "roam_tab": (279, 201, 484, 277),
-    "roam_claim": (1470, 342, 1601, 781), "footprint_claim": (291, 308, 365, 722),
-    "pass_entry": (1395, 392, 1535, 516),
-    "pass_tasks_tab": (850, 27, 931, 103), "pass_track_tab": (760, 25, 836, 102),
-    "pass_track_claim": (1314, 950, 1498, 1025), "pass_tasks_claim": (1314, 950, 1498, 1025),
-}
 
 # 标题的唤醒和确认点击每个游戏进程各一次，用法见 src/child_title.py。这里列出阻止重复点击的字段：先后各个适配器读写同一份字典，不做复制，
 # 所以点击还在等应答时断开或切换，旧任务稍后写入的结果也不会丢。读写都在执行器线程，下一个任务总在写入之后。
@@ -209,6 +196,7 @@ class WindowIdentity:
 class ChildInputBase:
     """Shared guarded primitives; mixin is used by plain and estate drivers."""
     is_child_session = True
+    acting = False  # 正在做一次输入，由 one_action 记
 
     def __init__(self, adapter, *, estate=False):
         self._switch_seq = _switch_seq()  # 之后只要切换过，即使切回来，这个驱动也不再发送
@@ -433,6 +421,11 @@ class ChildInputBase:
     def held_names(self):
         return sorted(self._held_keys | self._held_buttons)
 
+    @property
+    def busy(self):
+        """约定见 LiveInput.busy。有人在子会话里按着键时，动手前的核对本来就会停下。"""
+        return self.acting or bool(self.held_names())
+
     def release_all(self, suppress=False, *, retry_stalled=False):
         errors = []
         with self._lock:
@@ -635,16 +628,7 @@ class ChildInputBase:
             self._call("input_text", text=str(text))
 
     # ---- controls used by ok-sp tasks ----
-    def _reward_areas(self, action):
-        if action in REWARD_AREAS:
-            l, t, r, b = REWARD_AREAS[action]
-            return lambda x, y: l <= x < r and t <= y < b
-        if action in {"events_entry", "sign_entry", "calendar_entry", "mail_entry",
-                      "signin_claim", "mail_claim", "reward_close_overlay",
-                      "calendar_claim", "mail_all"}:
-            return lambda x, y: 0 <= x < 1920 and 0 <= y < 1080
-        return None
-
+    @one_action
     def send_reward_esc(self, guard):
         self.point = None
         guard()
@@ -652,19 +636,13 @@ class ChildInputBase:
         self._press_key("esc", .06)
 
     def send_reward_point(self, action, point, guard):
-        allowed = self._reward_areas(action)
-        if allowed is None:
-            raise RuntimeError("不支持的日常输入")
-        x, y = point
-        if not allowed(x, y):
-            raise RuntimeError("日常目标超出允许区域")
-        self.click_client(action, point, guard)
+        target = click_policy.check_reward(action, point, full_frame_as_area=True)
+        self.click_client(action, target, guard)
 
+    @one_action
     def click_client(self, action, point, guard, *, once=None):
         """once 是包住最后一次按下的上下文管理器：全部核验通过后才进入，用来在发送前登记只能点一次的操作。"""
-        x, y = point
-        if not (0 <= x < 1920 and 0 <= y < 1080):
-            raise RuntimeError("目标超出客户区")
+        x, y = click_policy.check_point(point)
         if self._held_buttons:
             raise RuntimeError("鼠标按钮已按住，拒绝同时点击")
         self.point = None
@@ -679,15 +657,13 @@ class ChildInputBase:
     def _click_client_locked(self, action, x, y, guard, once):
         guard()
         self.clickable()
-        w, h = self.size
-        client = round(x * w / 1920), round(y * h / 1080)
-        if not (0 <= client[0] < w and 0 <= client[1] < h):
-            raise RuntimeError("目标超出实际客户区")
+        client = click_policy.to_client((x, y), self.size)
+        timing = click_policy.timing(action, y)
         with self._guarded():
             self.check()
             self._call("move", x=client[0], y=client[1])
             self.point = client
-            time.sleep(.045 if action == "activity_hand" and y in (780, 938, 965) else .09)
+            time.sleep(timing.hover)
             guard()
             self.clickable()
             probe = self._probe(client[0], client[1])
@@ -695,19 +671,18 @@ class ChildInputBase:
             if not (probe.get("cursor_at_point") and probe.get("point_clear") and probe.get("cursor_on_game")):
                 raise RuntimeError("子会话点击目标未确认或被遮挡，停止点击。")
             with once:
-                self._press_call("click", "left", x=client[0], y=client[1], key="left", down_time=.06)
+                self._press_call("click", "left", x=client[0], y=client[1], key="left", down_time=timing.hold)
         return True
 
+    @one_action
     def training_turn(self, direction, guard, *, divisor=1):
-        # 和 LiveInput.training_turn 一样
-        step = {"left": -1000, "right": 1000, "left_small": -1000, "right_small": 1000,
-                "left_edge": -3000, "right_edge": 3000,
-                "left_far": -3000, "right_far": 3000}.get(direction)
+        step = training_units(direction)
         if step is None or divisor not in (1, 2, 4, 8, 16) or not supported_size(self.size):
             raise RuntimeError("历练视角方向、步长或尺寸不明")
         turn(self, round(step / divisor), guard)
         return "turned"
 
+    @one_action
     def center_cursor(self, units, guard):
         """约定见 LiveInput.center_cursor。"""
         x, y = self.size[0] // 2, self.size[1] // 2
@@ -720,6 +695,7 @@ class ChildInputBase:
             if not self._probe(x + units, y).get("point_clear"):
                 raise RuntimeError("子会话转向落点被遮挡，未调整视角")
 
+    @one_action
     def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None):
         point = client_point(point, self.size)
         with self._guarded():
@@ -814,6 +790,7 @@ class ChildInputBase:
             self._require_front(probe, check_blocked=True)
             return set(probe.get("down") or [])
 
+    @one_action
     def view_turn(self, units, guard):
         """发一次横移转视角，约定见 LiveInput.view_turn。"""
         check_view_turn(units, self.size)
@@ -828,6 +805,7 @@ class ChildInputBase:
             self._call("move_relative", dx=units, dy=0)
             self._call("move", x=x, y=y)
 
+    @one_action
     def run(self, keys, seconds, guard, release_when):
         """按住方向键跑，约定见 LiveInput.run。"""
         check_run(keys, seconds, release_when)
@@ -853,6 +831,7 @@ class ChildInputBase:
             raise RuntimeError("不支持的操作")
         self._guarded_activity_keys(keys, seconds, guard, release_when)
 
+    @one_action
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):
         self.point = None
         guard()
@@ -890,6 +869,7 @@ class ChildInput(ChildInputBase):
 
 class ChildEstateInput(ChildInputBase):
     """Estate-only driver: same journal/lock contract as src.estate_input.EstateInput."""
+    journal = None
 
     def send(self, action, boxes):
         with self._guarded():
@@ -916,7 +896,10 @@ class ChildEstateInput(ChildInputBase):
                 self._require_front(probe)
                 if not (probe.get("cursor_at_point") and probe.get("point_clear") and probe.get("cursor_on_game")):
                     raise RuntimeError("子会话地产目标被遮挡或位置变化，未点击。")
-                if action in (BONUS, INCOME):
+                if action in (BONUS, INCOME) and self.journal:
+                    self.token = self.journal.begin_estate(action)
+                    self.pending = action
+                elif action in (BONUS, INCOME):
                     if self.pending is not None:
                         raise RuntimeError('上一笔提交尚未核验，未点击。')
                     # Must be on disk before the press. Any failure leaves the pending marker.
@@ -935,7 +918,10 @@ class ChildEstateInput(ChildInputBase):
     def confirmed(self, action):
         if self.pending != action:
             raise RuntimeError("提交与回执不匹配。")
-        LOCK.unlink()
+        if self.journal:
+            self.journal.confirm(self.token, action)
+        else:
+            LOCK.unlink()
         self.pending = None
 
 
@@ -1480,7 +1466,8 @@ TITLE_LOAD_TIMEOUT = 120.0
 TITLE_BUTTON_TEXT = ('公告', '设置', '登出', '退出', '修复', '注销')
 TITLE_ENTRY_TASKS = ('src.tasks.DailyUnifiedTask', 'src.tasks.ActivityTask',
                      'src.tasks.CombatTask', 'src.tasks.TrainingTask',
-                     'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.AutoEstateTask')
+                     'src.tasks.HotelTask', 'src.tasks.BountyTask', 'src.tasks.StreetHuntTask',
+                     'src.tasks.AutoEstateTask')
 
 
 def _task_needs_title_entry(task):
@@ -1567,14 +1554,11 @@ def _task_start_page(frame, task):
         return None
     from ok.task.exceptions import FinishedException, TaskDisabledException
     try:
-        from src.daily_flow.modules.pc_ui import read_pc
-        view = read_pc(frame, task, features, 'roam')
+        return task.main_page(frame)
     except (FinishedException, TaskDisabledException):
         raise
     except Exception:
         return None
-    from src.daily_flow.modules.reward_ui import HOME, MENU
-    return view.page if view.page in (HOME, MENU) else None
 
 
 def maybe_enter_title_for_executor(executor, f10):

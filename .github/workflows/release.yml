@@ -1,82 +1,227 @@
-name: Windows x64 release
+name: Windows x64 发布
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 用已有标签演练，不发布（如 v0.0.36）
+        type: string
+        required: true
 permissions:
-  actions: write
-  contents: write
+  contents: read
 env:
-  # 只对已确认的正式标签发布两个安装包。后续测试标签使用 -beta.N，避免被 Git 启动器当作正式版。
-  RELEASE_CHANNEL: ${{ (github.ref_name == 'v0.0.29' || github.ref_name == 'v0.0.30' || github.ref_name == 'v0.0.31' || github.ref_name == 'v0.0.32' || github.ref_name == 'v0.0.33' || github.ref_name == 'v0.0.34' || github.ref_name == 'v0.0.35' || github.ref_name == 'v0.0.36') && 'stable' || 'beta' }}
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  PYTHONUTF8: '1'
 jobs:
   package:
-    if: github.ref_type == 'tag'
     runs-on: windows-2022
     timeout-minutes: 50
+    outputs:
+      channel: ${{ steps.verified.outputs.channel }}
+      sha256: ${{ steps.verified.outputs.sha256 }}
+      portable: ${{ steps.portable.outputs.artifact-id }}
+      extra: ${{ steps.extra.outputs.artifact-id }}
+      notes: ${{ steps.notes.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
           persist-credentials: false
-      - name: Check tag and release inputs
+      - name: 确定发布通道
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          tags = Path('tools/stable-versions.txt').read_text(encoding='utf-8').splitlines()[1:]
+          channel = 'stable' if os.environ['RELEASE_TAG'] in tags else 'beta'
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
+              print(f'RELEASE_CHANNEL={channel}', file=env)
+      - name: 核对版本，演练时切换到指定标签
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+(-beta\.\d+)?$') { throw 'Expected a version tag' }
-          if ($env:RELEASE_CHANNEL -eq 'beta' -and $env:GITHUB_REF_NAME -notmatch '-beta\.\d+$') { throw 'Use -beta.N or explicitly select the stable tag' }
-          if (-not (Select-String -LiteralPath src/config.py -SimpleMatch "VERSION = '$env:GITHUB_REF_NAME'")) { throw 'Version mismatch' }
-      - name: Preflight release source
+          if ($env:RELEASE_TAG -cnotmatch '^v\d+\.\d+\.\d+(-beta\.\d+)?$') { throw '版本标签格式不对' }
+          Copy-Item tools/release_cache.py $env:RUNNER_TEMP
+          "TOOLCHAIN=$env:ImageVersion-$((rustc --version).Split(' ')[1])-$(node --version)" >> $env:GITHUB_ENV
+          "BUILD_RULES=${{ hashFiles('.github/workflows/release.yml', 'tools/release_cache.py') }}" >> $env:GITHUB_ENV
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            git switch --detach "refs/tags/$env:RELEASE_TAG"
+            if ($LASTEXITCODE) { throw '无法检出指定标签' }
+          }
+          if ($env:RELEASE_CHANNEL -eq 'beta' -and $env:RELEASE_TAG -cnotmatch '-beta\.\d+$') { throw '标签不在正式版名单中，测试版请用 -beta.N' }
+          if (-not (Select-String -LiteralPath src/config.py -SimpleMatch "VERSION = '$env:RELEASE_TAG'")) { throw '源码版本和标签不一致' }
+      - name: 检查打包源码
         shell: pwsh
-        env:
-          PYTHONUTF8: '1'
-        run: python tools/verify_release.py --preflight --version "$env:GITHUB_REF_NAME"
-      - name: Use ok-sp artwork for the native launcher
+        run: python tools/verify_release.py --preflight --version "$env:RELEASE_TAG"
+      - name: 准备启动器图标
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path icons -Force | Out-Null
           Copy-Item -LiteralPath assets/ok-sp.ico -Destination icons/icon.ico
           Copy-Item -LiteralPath assets/ok-sp.png -Destination icons/icon.png
-      - name: Build PyAppify ZIP and update index
+      - name: 读取启动器、依赖下载和安装工具缓存
+        id: cache
+        continue-on-error: true
+        if: vars.RELEASE_NO_CACHE != 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/release-cache
+          key: windows-2022-${{ runner.os }}-${{ runner.arch }}-py3.12.10-pyappify-v2.0.1-${{ env.TOOLCHAIN }}-${{ env.RELEASE_CHANNEL }}-${{ env.BUILD_RULES }}-${{ hashFiles('requirements.txt', 'pyappify.yml', 'icons/**') }}
+      - name: 逐文件核对缓存，缺失或损坏时重新构建
+        if: steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit == 'true'
+        run: python "$env:RUNNER_TEMP/release_cache.py" restore
+      - name: 构建便携包、安装包和更新索引
         uses: ok-oldking/pyappify-action@b5cdc88a19d855e43e60810f1d93e1638f991323
         with:
           version: v2.0.1
+          app_version: ${{ env.RELEASE_TAG }}
           build_setup: ${{ env.RELEASE_CHANNEL == 'stable' }}
           add_version_name: true
           package_zip: false
           package_update: true
-      - name: Verify public archive
-        env:
-          PYTHONUTF8: '1'
-        run: python tools/verify_release.py pyappify_dist
-      - name: Test with the bundled interpreter
+      - name: 检查发布包并记录便携包摘要
+        id: verified
         shell: pwsh
         run: |
-          $target = Join-Path $env:RUNNER_TEMP 'ok-sp-check'
-          $archive = (Get-ChildItem pyappify_dist -Filter '*-full-*.zip').FullName
-          python -m zipfile -e $archive $target
-          if ($LASTEXITCODE) { throw 'Extraction failed' }
-          $app = Join-Path $target 'ok-sp/data/apps/ok-sp'
-          Set-Location "$app/working"
-          & "$app/python/python.exe" -B -X utf8 -c "import os,sys,unittest;sys.path.insert(0,os.getcwd());import pyappify;assert pyappify.is_package_install();r=unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('tests'));sys.exit(not r.wasSuccessful())"
-          if ($LASTEXITCODE) { throw 'Tests failed' }
-      - name: Re-verify assets before publishing
+          python tools/verify_release.py pyappify_dist --version "$env:RELEASE_TAG"
+          if ($LASTEXITCODE) { throw '发布包校验失败' }
+          $zip = "pyappify_dist/ok-sp-win32-Windows-full-$env:RELEASE_TAG.zip"
+          "sha256=$((Get-FileHash -Algorithm SHA256 $zip).Hash)" >> $env:GITHUB_OUTPUT
+          "channel=$env:RELEASE_CHANNEL" >> $env:GITHUB_OUTPUT
+      - name: 准备下次构建可用的缓存
+        if: steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
+        run: python "$env:RUNNER_TEMP/release_cache.py" save
+      - name: 传给各组的便携包
+        id: portable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: portable-${{ github.run_attempt }}
+          path: pyappify_dist/ok-sp-win32-Windows-full-${{ env.RELEASE_TAG }}.zip
+          compression-level: 0
+          if-no-files-found: error
+      # 附件和说明分开传：一起传时，下载后的位置会随两者的公共目录变。
+      - name: 保存其余发布附件
+        id: extra
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: extra-${{ github.run_attempt }}
+          path: |
+            pyappify_dist/ok-sp-win32-Windows-setup-*.exe
+            pyappify_dist/ok-sp-win32-Windows-update.json
+            pyappify_dist/SHA256SUMS.txt
+          compression-level: 0
+          if-no-files-found: error
+      - name: 保存更新说明
+        id: notes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: notes-${{ github.run_attempt }}
+          path: pyappify_release_notes.md
+          if-no-files-found: error
+
+  parts:
+    name: Windows 包内测试（第 ${{ matrix.part }} 组）
+    needs: package
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: 1
+            pattern: 'test*[!o-z][de].py'
+          - part: 2
+            pattern: 'test*[o-z][de].py'
+          - part: 3
+            pattern: 'test*t.py'
+          - part: 4
+            pattern: 'test*[!det].py'
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.portable }}
+          path: pyappify_dist
+      - name: 核对便携包并用包内 Python 运行测试
         shell: pwsh
         env:
-          PYTHONUTF8: '1'
-        run: python tools/verify_release.py --check-only pyappify_dist --version "$env:GITHUB_REF_NAME"
-      - name: Publish verified assets
+          EXPECTED: ${{ needs.package.outputs.sha256 }}
+          PATTERN: ${{ matrix.pattern }}
+        run: |
+          $archive = "pyappify_dist/ok-sp-win32-Windows-full-$env:RELEASE_TAG.zip"
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $env:EXPECTED) { throw '便携包摘要不符' }
+          $target = Join-Path $env:RUNNER_TEMP 'ok-sp-check'
+          python -m zipfile -e $archive $target
+          if ($LASTEXITCODE) { throw '解压失败' }
+          $app = Join-Path $target 'ok-sp/data/apps/ok-sp'
+          Set-Location "$app/working"
+          & "$app/python/python.exe" -B -X utf8 -c "import os,sys,unittest;sys.path.insert(0,os.getcwd());import pyappify;assert pyappify.is_package_install();r=unittest.TextTestRunner().run(unittest.defaultTestLoader.discover('tests', pattern=os.environ['PATTERN']));sys.exit(not r.wasSuccessful() or not r.testsRun)"
+          if ($LASTEXITCODE) { throw '包内测试失败' }
+
+  publish:
+    name: 复核附件，推送标签时才发布
+    needs: [package, parts]
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: write
+    env:
+      RELEASE_CHANNEL: ${{ needs.package.outputs.channel }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          # 演练时取指定标签的源码来核对；推送标签时留空，就是触发发布的那个提交。
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.portable }}
+          path: pyappify_dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.extra }}
+          path: pyappify_dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          artifact-ids: ${{ needs.package.outputs.notes }}
+          path: .
+      - name: 核对附件和说明的位置
+        shell: pwsh
+        run: |
+          $names = @("ok-sp-win32-Windows-full-$env:RELEASE_TAG.zip", 'ok-sp-win32-Windows-update.json', 'SHA256SUMS.txt')
+          if ($env:RELEASE_CHANNEL -eq 'stable') {
+            $number = $env:RELEASE_TAG.Substring(1)
+            $names += "ok-sp-win32-Windows-setup-$number.exe", "ok-sp-win32-Windows-setup-$number-http-update.exe"
+          }
+          $folder = (Resolve-Path pyappify_dist).Path
+          $found = @(Get-ChildItem $folder -Recurse -Force -File | ForEach-Object { [IO.Path]::GetRelativePath($folder, $_.FullName) })
+          if (Compare-Object $names $found) { throw "附件不全或位置不对：$($found -join '，')" }
+          if (-not (Get-Item pyappify_release_notes.md).Length) { throw '更新说明是空的' }
+      - name: 确认与测试包一致并复核全部附件
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.package.outputs.sha256 }}
+        run: |
+          $archive = "pyappify_dist/ok-sp-win32-Windows-full-$env:RELEASE_TAG.zip"
+          if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $env:EXPECTED) { throw '便携包摘要不符' }
+          python tools/verify_release.py --check-only pyappify_dist --version "$env:RELEASE_TAG"
+      - name: 发布已核对的附件
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $assets = @(Get-ChildItem pyappify_dist -File | Where-Object { $_.Name -match '^ok-sp-win32-Windows-(full-.*\.zip|update\.json|setup-\d+\.\d+\.\d+(-http-update)?\.exe)$|^SHA256SUMS\.txt$' } | Select-Object -ExpandProperty FullName)
           if ($env:RELEASE_CHANNEL -eq 'beta') {
-            if ($assets.Count -ne 3) { throw 'Unexpected beta assets' }
+            if ($assets.Count -ne 3) { throw '测试版附件数量不对' }
             gh release create $env:GITHUB_REF_NAME --verify-tag --prerelease --latest=false --title "ok-sp $env:GITHUB_REF_NAME 测试版" --notes-file pyappify_release_notes.md @assets
           } elseif ($env:RELEASE_CHANNEL -eq 'stable') {
-            if ($assets.Count -ne 5) { throw 'Unexpected stable assets' }
+            if ($assets.Count -ne 5) { throw '正式版附件数量不对' }
             gh release create $env:GITHUB_REF_NAME --verify-tag --latest --title "ok-sp $env:GITHUB_REF_NAME 正式版" --notes-file pyappify_release_notes.md @assets
-          } else { throw 'Unknown release channel' }
-      - name: Trigger MirrorChyanUploading
+          } else { throw '发布通道不对' }
+      - name: 同步到 Mirror酱
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

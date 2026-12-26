@@ -25,7 +25,7 @@ CONFIG_TYPE = {ENABLED: {'sub_configs': {True: [PEOPLE, EACH, BUY, ONLY, SKIP, A
                ONLY: {'options_available': list(NAMES)}, SKIP: {'options_available': list(NAMES)}}
 DESCRIPTIONS = {
     ENABLED: '送喜欢的礼物，不够就花古董币买；默认每天最多 30000，可关、可限额。',
-    PEOPLE: '按角色列表从前往后；没有喜欢的礼物可送的人跳过。',
+    PEOPLE: '按角色列表从前往后；被任务占用或没有喜欢的礼物可送的人跳过。',
     EACH: '每人每天最多收 3 件，手动送过的也算在内。',
     ONLY: '不选就按角色列表；选了只送他们，按排好的先后，不看人数。',
     SKIP: '这些人永远跳过。',

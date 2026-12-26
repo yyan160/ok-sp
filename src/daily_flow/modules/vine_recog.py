@@ -19,13 +19,17 @@ TWIN_LEVEL = 20     # 两处牌角墨色、纸色之差（0～255）
 TWIN_DIM = 30       # 墨色与纸色同向变化（整张牌变暗或变亮）时纸色之差的上限；重影透出底色时两者反向
 # 牌顶被上方亮底连成一片时，改由牌角、牌身和牌底判断（#198），见 _rest_state。只在牌顶已超出容差时使用。
 # 实机启用 #198 规则（_rest_state 和 CORNER_LIMIT）的手牌数。只收牌底位置有实机画面依据的张数：
-# 十一张来自上游 before/raised 两张实机图。八、九张只按合成画面核对，实机仍按原规则拒绝，
-# 只在 vine-table 离线试算。停机原图逐槽核对抬起和落下都一致后，才把对应张数加进来。
-LIVE_REST_COUNTS = frozenset({11})
+# 十一张来自上游 before/raised 两张实机图；八张来自 4K 实机录像和 #337 的停机图，抬起、落下和移动中的牌都核对过。
+# 九、十张只按合成画面核对，实机仍按原规则拒绝，只在 vine-table 离线试算。
+LIVE_REST_COUNTS = frozenset({8, 11})
 RAISED_TOP, LOWERED_TOP = 742, 809
 REST_SHIFT = 4      # 牌角离停稳位置的纵向偏移（像素），比牌顶的 10 像素容差更严；移动中的牌会超出
 CORNER_LIMIT = 10   # 牌顶正常时牌角的纵向偏移上限，与牌顶容差相同
 REST_PAPER, REST_INK = 225, 90      # 牌角纸色下限、墨色上限，排除半透明重影
+# 八张牌里相邻两张都抬起时，压在上面的那张会盖住另一张的牌角（#337），见 _shown_ranks：左邻盖住左上角、
+# 右邻盖住右下角，各盖住字形左侧 18 列（右下角倒过来看）。只比余下部分时改用灰度，下限比整块牌角的 .80 高。
+HIDDEN_COLUMNS = 18
+SHOWN_SCORE, SHOWN_LEAD = .90, .08
 
 
 def _slot_x(count, i):
@@ -64,12 +68,12 @@ def _layout(band, count):
 
 @lru_cache(maxsize=1)
 def _templates():
-    """仅缓存二值牌角。缺失任一点数时，不能用最相近的其他点数替代。"""
+    """仅缓存二值牌角，以及抬起牌角右侧的灰度（shown，只供 _shown_ranks）。缺失任一点数时，不能用最相近的其他点数替代。"""
     import cv2
     import numpy as np
 
     assets = Path(__file__).resolve().parents[3] / 'assets'
-    templates = {'r': {}, 's': {}}
+    templates = {'r': {}, 's': {}, 'shown': {}}
     try:
         for line in (assets / 'templates.sha256').read_text(encoding='utf8').splitlines():
             digest, name = line.split()
@@ -87,6 +91,9 @@ def _templates():
             if glyph.min() == glyph.max():
                 return None
             templates[key[0]][key[1]] = glyph
+            if key[0] == 's':       # 右边补四列纸色，留出左右滑动的余量
+                templates['shown'][key[1]] = cv2.copyMakeBorder(
+                    gray[:, HIDDEN_COLUMNS:], 0, 0, 0, 4, cv2.BORDER_CONSTANT, value=246)
     except (OSError, ValueError, cv2.error):
         return None
     if all(len(group) == len(RANKS) for group in templates.values()):
@@ -119,8 +126,8 @@ def _edges(image):
     return cv2.merge([cv2.Sobel(gray, cv2.CV_32F, 1, 0), cv2.Sobel(gray, cv2.CV_32F, 0, 1)])
 
 
-def _button_edges(key, at, shape):
-    """清单内按钮模板的边缘。文件缺失或校验不符时返回 None，局部复核随之不成立。"""
+def template_image(key, at, shape):
+    """清单内的模板图。文件缺失、尺寸或校验不符时返回 None，局部复核随之不成立。"""
     import cv2
     import numpy as np
 
@@ -132,9 +139,14 @@ def _button_edges(key, at, shape):
                 assets / 'templates.sha256').read_text(encoding='utf8').splitlines():
             return None
         image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
-        return _edges(image) if image is not None and image.shape == shape else None
+        return image if image is not None and image.shape == shape else None
     except (OSError, ValueError, cv2.error):
         return None
+
+
+def _button_edges(key, at, shape):
+    image = template_image(key, at, shape)
+    return None if image is None else _edges(image)
 
 
 @lru_cache(maxsize=1)
@@ -260,6 +272,22 @@ def _rank(frame, x, y, templates):
         return rank
 
 
+def _shown_ranks(frame, i, glyphs):
+    """抬起的牌左上、右下两处牌角露出的部分各读成什么点数，不够清楚的为 None（#337）。只用于八张牌。
+
+    取样处在两张邻牌都压上来时仍然露着，不必判断谁在上面。"""
+    import cv2
+
+    x = _slot_x(8, i) + round(.37*i)        # 实际牌距约 110.4
+    face = cv2.cvtColor(frame[746:929, x-6:x+81, :3], cv2.COLOR_BGR2GRAY)      # 四边与牌面中心等距
+    ranks = []
+    for corner in (face, cv2.rotate(face, cv2.ROTATE_180)):
+        best, second = sorted(((cv2.matchTemplate(glyph, corner[1:35, :19], cv2.TM_CCOEFF_NORMED).max(), rank)
+                               for rank, glyph in glyphs.items()), reverse=True)[:2]
+        ranks.append(best[1] if best[0] >= SHOWN_SCORE and best[0]-second[0] >= SHOWN_LEAD else None)
+    return ranks
+
+
 def _suit(frame, x, y):
     """保留本地颜色票数和领先幅度，并用上游 HSV 分区排除冲突。"""
     import cv2
@@ -298,15 +326,17 @@ def _gray_card(frame, x, y):
     return all(1.5 < np.abs(np.diff(gray, axis=axis)).mean() < 24 for axis in (0, 1))
 
 
-def _corner(frame, x, y, glyph):
-    """牌角字形的实际位置和明暗：(相对本槽的 x 偏移, y 偏移, 墨色, 纸色)。只用于比较同牌面的两张牌。"""
+def _corner(frame, x, y, glyph, hidden=0):
+    """牌角字形的实际位置和明暗：(相对本槽的 x 偏移, y 偏移, 墨色, 纸色)。只用于比较同牌面的两张牌。
+
+    hidden 是字形左侧被邻牌盖住的列数，这些列不参与明暗。"""
     import cv2
     import numpy as np
 
     gray = cv2.cvtColor(frame[y-28:y+29, x-33:x+32, :3], cv2.COLOR_BGR2GRAY)
     _, _, _, (left, top) = cv2.minMaxLoc(cv2.matchTemplate((gray < 110).astype(np.uint8), glyph, cv2.TM_CCOEFF_NORMED))
     h, w = glyph.shape
-    patch = gray[top:top+h, left:left+w]
+    patch, glyph = gray[top:top+h, left+hidden:left+w], glyph[:, hidden:]
     paper = cv2.dilate(glyph, np.ones((3, 3), np.uint8)) == 0      # 去掉笔画边缘的过渡像素
     return (left + w//2 - 33, top + h//2 - 28,
             int(np.median(patch[glyph == 1])), int(np.median(patch[paper])))
@@ -382,10 +412,19 @@ def _read_slot(frame, hit, count, i, top, templates):
                         or not _gray_card(frame, x, y)):
         return None, up, '没有牌顶，也不是灰纹牌'
     rank = _rank(frame, x, y, templates[prefix])
-    if hit is not None:
-        found = [r for r in RANKS if hit(prefix+r, x-33, y-28, x+32, y+29, threshold=.825)]
-        if found != ([rank] if rank else []):
-            return None, up, '牌角两种读法不一致'
+    read = {rank} - {None}
+
+    def seen(**kw):
+        return {r for r in RANKS if hit(prefix+r, x-33, y-28, x+32, y+29, threshold=.825, **kw)}
+    # 重新识别放宽的档位只在原阈值读不出时再试，不能把读得出的变成冲突：不是 1080p 的窗口里模板会缩放着比，
+    # 放宽以后 3 的牌角上 J 也够分，手里有 3 时每次重新识别都会读不全。
+    found = read if hit is None else getattr(hit, 'read_relax', False) and seen(strict=True) or seen()
+    one, two = _shown_ranks(frame, i, templates['shown']) if up and count == 8 else (None, None)
+    if one and one == two and read | found <= {one}:
+        rank = one      # 牌角被邻牌盖住时，两种整块读法可能只有一种够分，也可能都不够
+    elif found != read or read and {one, two} - {None, rank}:
+        # 邻牌还在移动时会多盖几列，整块读法可能把别的点数都读成 J；露出的部分对不上时不采用。
+        return None, up, '牌角两种读法不一致'
     # 复核另一高度，不能把重影、遮挡或双重牌角解释为成功点选。
     if _rank(frame, x, 827 if up else 764, templates['r' if up else 's']):
         return None, up, '上下两处都有牌角'
@@ -401,6 +440,10 @@ def _read_slot(frame, hit, count, i, top, templates):
 
 def _twin_conflicts(frame, count, slots, templates):
     """slots: {槽: (牌面, 是否抬起)}。逐对核对同牌面的牌位，返回 [(前一槽, 后一槽, 原因)]。没有重复牌面时不做任何事。"""
+    def corner(i, up, rank):
+        x, y, group = _slot_x(count, i), 764 if up else 827, templates['s' if up else 'r']
+        return i, _corner(frame, x, y, group[rank], 0 if _rank(frame, x, y, group) else HIDDEN_COLUMNS)
+
     groups = {}
     for i, (face, up) in slots.items():
         if face != MASKED:
@@ -409,8 +452,7 @@ def _twin_conflicts(frame, count, slots, templates):
     for face, members in groups.items():
         if len(members) < 2:
             continue
-        corners = [(i, _corner(frame, _slot_x(count, i), 764 if up else 827, templates['s' if up else 'r'][face[0]]))
-                   for i, up in members]
+        corners = [corner(i, up, face[0]) for i, up in members]
         found += [(a, b, why) for (a, one), (b, other) in combinations(corners, 2)
                   if (why := _twin_conflict(one, other))]
     return found

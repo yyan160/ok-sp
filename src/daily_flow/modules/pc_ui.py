@@ -1,7 +1,7 @@
 """国服 PC 本地模板。只向动作层交付已确认的页面、状态及按钮中心。"""
 from src.daily_flow.modules.reward_ui import CLOSE, ESC, EVENTS, HOME, MAIL, MENU, OVERLAY, ROAM, SIGN, Snapshot, Target
 from src.daily_flow.template_match import Feature, unique_hit
-from src.daily_flow.modules.training_reward_vision import hud_key
+from src.daily_flow.key_vision import hud_key
 from src.daily_flow.modules.signin import DONE, READY, WAIT
 from src.daily_flow.modules import detective
 
@@ -87,6 +87,12 @@ def _estate_home(frame, task, features):
     return view.page == ESTATE_HOME
 
 
+def activity_hud(frame, task, hit, threshold):
+    if hit('hud_h', 310, 25, 365, 88, threshold=threshold):
+        return True
+    return hud_key(frame, getattr(getattr(task, 'executor', None), 'feature_set', None))
+
+
 def read_pc(frame, task, features, mode):
     if frame.shape[:2] != (1080, 1920):
         raise ValueError('请使用 1920×1080 客户区')
@@ -110,6 +116,8 @@ def read_pc(frame, task, features, mode):
     # Alt 和 Tab 仅作视觉标记，两种主界面共用 Esc 导航。
     esc = hit('hud_esc', 1780, 77, 1895, 135, threshold=.81)
     alt = not esc and hit('hud_alt', 1780, 77, 1895, 135, threshold=.81)
+    if h and not (tab or j) and (esc or alt):
+        tab = hud_key(frame, features, 'hud_tab')
     home = h and (tab or j) and (esc or alt)
     if menu or label:
         if home or not (menu and label):

@@ -9,6 +9,8 @@ CUPS = ('small', 'medium', 'large')
 BASE_ADDINS = ('milk', 'ice', 'water')
 SYRUPS = ('vanilla', 'nut', 'sugar')
 EXTRAS = (*BASE_ADDINS, *SYRUPS, 'cream')
+NAMES = dict(zip(BEANS + CUPS + EXTRAS, ('果香型', '酒香型', '木香型', '小杯', '中杯', '大杯', '牛奶', '冰块', '热水',
+                                         '香草糖浆', '榛果糖浆', '焦糖糖浆', '雪顶')))
 
 
 def _bottle_color(image):
@@ -23,7 +25,7 @@ def _bottle_color(image):
 
 
 def recover_addin(frame, features, x):
-    """只复核一个未解释的非空格中的热水或糖浆。返回键名和诊断。? 表示已定位瓶子但口味不确定。"""
+    """复核一个未解释的非空格中的热水或糖浆。返回键名和诊断。? 表示已定位瓶子但口味不确定。"""
     if features is None:
         return None, '模板集不可用'
     scores, boxes, templates = {}, {}, {}
@@ -47,8 +49,11 @@ def recover_addin(frame, features, x):
 
     note = '香草/榛果/焦糖 ' + '/'.join(f'{scores[k]:.3f}' if k in boxes else '<0.50' for k in SYRUPS)
     best, second = sorted(scores, key=scores.get, reverse=True)[:2]
+    if best not in boxes:
+        return None, '和已知的图标都不像'
+    if best not in SYRUPS:
+        note = f'最像{NAMES[best]} {scores[best]:.3f}，其次{NAMES[second]} {scores[second]:.3f}'
     if best == 'water':
-        note = f"热水 {scores[best]:.3f}，次选 {scores[second]:.3f}"
         # 无杯型时热水壶会移到第二格。只在同格明显领先，且壶盖与壶身均吻合时补认。
         if scores[best] < .85 or scores[best] - scores[second] < .12:
             return None, note + '，热水证据不足'
@@ -68,7 +73,7 @@ def recover_addin(frame, features, x):
         return 'water', note + '，单格确认'
 
     if best not in SYRUPS or scores[best] < .85:
-        return None, note + '，糖浆证据不足'
+        return None, note + '，相似度不够'
     if scores[best] >= .90 and scores[best] - scores[second] >= .05:
         return best, note + '，单格确认'
 

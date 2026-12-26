@@ -8,6 +8,17 @@ from collections import Counter
 from functools import lru_cache
 PAIR={'成对','双发','三方','三二互证','四家族'}
 def names(st): return {k['name'] for k in st['knowers']}
+
+def order(card):
+    """补牌后按点数从高到低，同点按月牙、蔷薇、雪花、羽毛排列。"""
+    return -advise.RANKS.index(card[0]), 'MRSF'.index(card[1])
+
+def unseen(cards, st):
+    """估算用的剩余牌：标准 52 种牌面去掉已见的。重复牌的来源和张数未知，不推测多出的牌；结果不会为负。"""
+    known = set(cards) | set(st.get('seen', []))
+    return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
+            for s in 'MRSF' if r+s not in known]
+
 def two_play_finish(choices, st, need, preferred):
     """Find a finish with cards already in hand. Ignore all future draws."""
     boosters = [k for k in st['knowers'] if k['name'] in ('双射之冠','饱和集')]
@@ -58,12 +69,20 @@ def plan(cards,st,need,*,choices=None):
         drop=draw(cards,st,need if plays==1 else goal,score)
         if drop:return ('discard',drop,best)
     if plays>1:
-        # Same score and same scoring cards only. Never convert a strong pair into a weaker hand.
+        # 同分且计分牌相同时，尽量留下还能补成同族的三到五张牌。
+        pool = unseen(cards, st)
+        suits = ('MR', 'SF') if '同盟' in owned else 'MRSF'
+        outs = {s: sum(c[1] in s for c in pool) for s in suits}
         def potential(b):
             left=[c for i,c in enumerate(cards,1) if i not in b['位置']]
             pairs=sum(n*(n-1)//2 for n in Counter(c[0] for c in left).values())
             high=sum(c[0] in 'KQ' for c in left) if '加冕' in owned else 0
-            return 4*pairs+3*high+len(b['位置'])
+            suited = 0
+            for suit, available in outs.items():
+                count = sum(c[1] in suit for c in left)
+                if count + available >= 5:
+                    suited = max(suited, min(5, count) - 2)
+            return 4*pairs+3*high+3*suited+len(b['位置'])
         best=max((b for b in choices if b['分数']==score and b['牌型']==best['牌型'] and b['计分牌']==best['计分牌']),key=potential)
     if (st.get('enhanced') or st.get('offline_eval')) and plays==2 and disc==0:
         # Keep the normal tie-breaker if it already leaves a winning follow-up.
@@ -71,9 +90,7 @@ def plan(cards,st,need,*,choices=None):
     return 'play',best['位置'],best
 
 def draw(cards,st,goal,score):
-    remaining=[r+s for r in advise.RANKS for s in 'MRSF' if not (st.get('no_face') and r in 'JQK')]  # 03: deck has no J/Q/K
-    for c in cards+st.get('seen',[]):
-        if c in remaining:remaining.remove(c)
+    remaining=unseen(cards,st)
     if len(remaining)<5:return []
     owned=names(st);counts=Counter(c[0] for c in cards)
     candidates=set()
@@ -112,7 +129,7 @@ def draw(cards,st,goal,score):
     top=(-1,-1);result=[]
     for drop in sorted(candidates):
         left=[c for i,c in enumerate(cards) if i not in drop]
-        vals=[capped(left+s[:len(drop)]) for s in samples]
+        vals=[capped(sorted(left+s[:len(drop)],key=order)) for s in samples]
         metric=(sum(v>=goal for v in vals),sum(min(goal,v) for v in vals)/len(vals))
         if metric>top:
             top=metric;result=[i+1 for i in drop]

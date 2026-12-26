@@ -15,6 +15,14 @@ def check_view_turn(units, size):
         raise RuntimeError('视角转动量或尺寸不明')
 
 
+def training_units(direction):
+    """找宝箱时，普通和小步转 6.2 度，屏边和远处转 18.6 度。"""
+    from src.daily_flow.turn_rate import TURN
+    small, far = TURN.units(6.2), TURN.units(18.6)
+    return {'left': -small, 'right': small, 'left_small': -small, 'right_small': small,
+            'left_edge': -far, 'right_edge': far, 'left_far': -far, 'right_far': far}.get(direction)
+
+
 def turn(native, units, guard):
     """转 units 个鼠标单位，右正左负。转多少度只跟单位数有关，和窗口多大无关，所以不按窗口大小缩放。
 

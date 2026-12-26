@@ -7,12 +7,13 @@ walk_to 把决定交给现有的输入函数。方位和距离目前由 marker_v
     end = walk_to(native, Eyes(capture, task, BOUNTY), guard, arrived=lambda sight: 有宣战提示(sight.picture))
     if end.action != ARRIVED: 停下并告诉用户 end.reason
 
-跑动速度取自录像；转角、绕行长度和各项时限只在 tests/marker_walk_sim.py 的模拟里试过，待实机校准。
+跑动速度取自录像；绕行长度和各项时限只在 tests/marker_walk_sim.py 的模拟里试过，待实机校准。
 """
 import time
 from dataclasses import dataclass, field, replace
 from math import asin, degrees
 
+from src.daily_flow import turn_rate
 from src.daily_flow.modules.marker_vision import QUEST, Stillness, find_marker
 
 TURN = 'turn'            # 松键，按 step 横移鼠标转视角，右为正
@@ -24,7 +25,6 @@ ARRIVED = 'arrived'
 STOP = 'stop'            # 松键并放弃，reason 说明原因
 
 SPEED = 7.               # 录像里跑动最快约每秒 7 米：估算该按多久，也用来判断读数是否可能
-DEGREES = .0175          # 每单位鼠标横移约转多少度，只作起始值，之后按实际转角修正
 DETOUR = ((60, 1.2), (75, 2.4), (90, 4.5), (100, 7.), (120, 10.))  # 每次绕行偏离目标的角度和前进秒数
 ASIDE = 1, 2, -6         # 标记被远处的另一个标记盖住时每次挪几下。实机里单独一下约 1 米，13 米外的目标就错开了
 
@@ -74,6 +74,11 @@ def stop(reason):
     return Intent(STOP, reason)
 
 
+def start_gain():
+    """转向的一步约转多少度：一步是两个鼠标单位。只作起始值，之后按实际转角修正。"""
+    return 2*turn_rate.TURN.value
+
+
 def wrap(angle):
     return (angle+180) % 360-180
 
@@ -81,7 +86,7 @@ def wrap(angle):
 class Walker:
     def __init__(self, limits=None):
         self.limits = limits or Limits()
-        self.gain, self.learned = DEGREES, False
+        self.gain, self.learned = start_gain(), False
         self.last = self.start = self.blind = self.done = None
         self.sent, self.walking = Intent(LOOK, ''), False
         self.metres = self.read_at = None        # 最近一次可信的距离和时间
@@ -140,11 +145,11 @@ class Walker:
         return sight.metres
 
     def _after_turn(self, before, sight):
-        """按实际转角修正每单位横移的角度，并数连续没有改善的次数。"""
+        """按实际转角修正一步转多少度，并数连续没有改善的次数。"""
         turned = wrap(before.bearing-sight.bearing)
         if not before.rough and not sight.rough and turned*self.sent.step > 0 and abs(turned) >= 3:
-            measured = min(.09, max(.005, turned/self.sent.step))
-            self.gain += (measured-self.gain)*(.5 if self.learned else .7)
+            measured = min(.2, max(.002, turned/self.sent.step))
+            self.gain += (measured-self.gain)*(.5 if self.learned else 1)
             self.learned = True
         better = abs(wrap(sight.bearing-self.aim)) <= abs(self.error)-2
         self.misses = 0 if better else self.misses+1
@@ -194,13 +199,15 @@ class Walker:
 
     def _turn(self, error, why):
         self.turns += 1
-        if self.misses >= 5 or self.turns >= 30:
+        if self.misses >= 5 or self.turns >= 50:         # 灵敏度最低时一次只转 4 度，转半圈要四十多次
             left = '' if self.metres is None else f'，离目标 {self.metres} 米'
             return self._end(stop(f'反复转动视角仍对不准目标{left}，已停下'))
         # 目标几乎在正后方时左右读数会来回跳，沿用上次的方向。
         self.way = self.way if self.way and abs(error) > 150 else (1 if error > 0 else -1)
         self.error = error
-        size = max(30, min(1600 if self.learned else 600, round(abs(error)*.9/self.gain)))
+        # 第一次最多试转 20 度，放大九倍也不会越过半圈，能从标记看出转了多少。
+        limit = 1600 if self.learned else min(1600, int(20/self.gain))
+        size = max(30, min(limit, round(abs(error)*.9/self.gain)))
         return self._send(Intent(TURN, why, step=self.way*size))
 
     # ---- 主入口 ----

@@ -185,7 +185,7 @@ class DailyModuleStatusTests(TestCase):
                                      target=target, receipt=receipt, direct_only=direct_only)
 
         with acquire_window_lease() as lease, patch.object(tr, 'run_training', side_effect=train), \
-                patch.object(daily_training, 'read_pc', return_value=SimpleNamespace(page=daily_training.HOME)):
+                patch.object(self.task, 'in_world', return_value=True):
             return game, daily_training.DailyTraining(tr.EXERCISE).run(self.task, lease, self.gateway)
 
     def test_balance_limited_run_of_more_than_three_is_completed(self):

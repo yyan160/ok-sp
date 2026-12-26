@@ -1,22 +1,27 @@
-"""#145 四个入口（独立战斗、独立历练、一键日常历练、旅馆）跑同一组提示序列。合成测试，不连接客户端。
+"""#145、#298 七个战斗入口跑同一组画面。合成测试，不连接客户端，不跑进场导航。
 
-四套默认设置各用各的；调用参数只有三组，独立历练和一键日常历练经同一处调用。进入战斗前的导航不参与。
-真实代码：各任务的默认设置、各入口调用 run_combat 的参数、run_combat、Player.step、Decision、AttackHold、
-_controller、send_action 和 hold_keys。只替换取帧、模板命中、旅馆 OCR、时钟和最底层的系统接口。
-按键派发不代表实机格挡或闪避成功。
+用各任务的默认设置和实际调用参数跑 run_combat。模拟取帧、视觉证据、时钟和输入设备。
+换版本对照时，把本文件和 combat_baseline.json 放到对方的 tests 目录，在仓库根目录运行
+python -m unittest tests.test_combat_entries.BaselineTests
+只有确认要换基线时才运行 python -m tests.test_combat_entries --write-baseline
 """
 import ast
+from collections import Counter
+from contextlib import contextmanager
+from functools import cache
 import importlib.util
-from itertools import product
+from itertools import product, zip_longest
+import json
 from pathlib import Path
 from random import Random
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 try:
     import numpy as np
-    from src.daily_flow.modules import combat
+    from src.daily_flow.modules import combat, hotel_fight
     from src.daily_flow.window_retry import RetryExhausted, WindowTemporarilyBlocked
     from tests.test_combat_parry_timing import DT, Sim, frames
 except ModuleNotFoundError as error:
@@ -30,16 +35,26 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = {'独立战斗': ('CombatTask', 'src/tasks/CombatTask.py'),
            '独立历练': ('TrainingTask', 'src/daily_flow/modules/training_run.py'),
            '一键日常历练': ('DailyUnifiedTask', 'src/daily_flow/modules/training_run.py'),
-           '旅馆': ('HotelTask', 'src/daily_flow/modules/hotel.py')}
+           '旅馆': ('HotelTask', 'src/daily_flow/modules/hotel.py'),
+           '实时辅助': ('CombatAssist', 'src/tasks/AssistTask.py'),
+           '自动悬赏': ('BountyTask', 'src/daily_flow/modules/bounty.py'),
+           '自动刷狼人': ('StreetHuntTask', 'src/daily_flow/modules/street_hunt.py')}
+UNTIMED = ('实时辅助', '自动悬赏', '自动刷狼人')
 DEFENCE = {'right': 'P', 'shift': 'D'}
 
 
 # 各文件唯一一处 run_combat 调用的完整写法。参数有增减或改写都要先核对本文件的对照是否仍成立。
 COMMON = ['native', 'lease', 'journal']
+MEMBERS = ['task', 'self.native', 'self.lease', 'self.journal']
+STREET = {'untimed': 'True', 'lost_after': 'FIGHT_LOST'}
 CALLS = {'src/tasks/CombatTask.py': (['self', *COMMON], {}),
-         'src/daily_flow/modules/training_run.py': (['task', *COMMON], {'training': 'True'}),
+         'src/daily_flow/modules/training_run.py': (['task', *COMMON], {
+             'training': 'True', 'watch': 'training_combat_nav.recorder(task)'}),
          'src/daily_flow/modules/hotel.py': (['task', *COMMON], {
-             'extra_objective': 'boss', 'allow_manual_skills': 'False', 'hotel': 'True'})}
+             'allow_manual_skills': 'False', 'player': 'hotel_fight.RoomPlayer(boss, task)'}),
+         'src/tasks/AssistTask.py': (['self', *COMMON], {**STREET, 'person': 'player'}),
+         'src/daily_flow/modules/bounty.py': (MEMBERS, STREET),
+         'src/daily_flow/modules/street_hunt.py': (MEMBERS, {**STREET, 'person': 'self.person'})}
 
 
 def read_call(source):
@@ -50,19 +65,41 @@ def read_call(source):
     return [ast.unparse(a) for a in calls[0].args], {k.arg: ast.unparse(k.value) for k in calls[0].keywords}
 
 
-def call_options(path):
+@cache
+def checked_call(path):
     found = read_call((ROOT / path).read_text(encoding='utf-8'))
     assert found == CALLS[path], f'{path} 的 run_combat 调用已变化：{found}'
-    # boss 是旅馆识别首领标题的对象；对照序列都显示普通目标，用不到它。
-    return {k: ast.literal_eval(v) for k, v in found[1].items() if k != 'extra_objective'}
+    return found[1]
+
+
+def call_options(path, task, person):
+    options = checked_call(path)
+    names = {'player': person, 'self.person': person}
+    if 'FIGHT_LOST' in options.values():
+        names['FIGHT_LOST'] = importlib.import_module(path[:-3].replace('/', '.')).FIGHT_LOST
+    if 'player' in options:
+        from src.daily_flow.modules.hotel import BossObjective
+        names[options['player']] = hotel_fight.RoomPlayer(BossObjective(task), task)
+    if 'watch' in options:
+        from src.daily_flow.modules import training_combat_nav
+        names[options['watch']] = training_combat_nav.recorder(task)
+    return {k: names[v] if v in names else ast.literal_eval(v) for k, v in options.items()}
+
+
+@cache
+def defaults(name):
+    from tests.test_task_settings import make
+    if name == 'CombatAssist':
+        from src.tasks.AssistTask import CombatAssist
+        return CombatAssist(executor=SimpleNamespace(scene=None), app=None).default_config
+    return make(name).default_config
 
 
 def settings(entry, **switches):
     """该入口任务类的默认设置；只改用例明确给出的开关。"""
-    from tests.test_task_settings import make
-    config = dict(make(ENTRIES[entry][0]).default_config)
+    config = dict(defaults(ENTRIES[entry][0]))
     keys = {'attack': combat.ATTACK, 'parry': combat.OPTIONAL['parry'],
-            'dodge': combat.HOTEL_DODGE if entry == '旅馆' else combat.OPTIONAL['dodge']}
+            'dodge': hotel_fight.DODGE if entry == '旅馆' else combat.OPTIONAL['dodge']}
     assert all(config.get(key) is True for key in keys.values()), f'{entry} 的默认开关已变化'
     config.update({keys[name]: value for name, value in switches.items()})
     return config
@@ -93,7 +130,10 @@ SCENES = {
     'N': {**PARRY, **DODGE},                                        # 非战斗页面上的同款图标
     'U': {}, 'C': {},                                               # 画面不明；战后选卡
     'W': {'combat_objective_done': (100, 270)},                     # 目标完成
+    'X': {k: HUD[k] for k in ('combat_e_key', 'combat_shift_key')},  # 无倒计时，另贴交叉剑
 }
+SCENES['Y'] = {**SCENES['X'], **PARRY}
+SCENES['Z'] = {**SCENES['X'], **DODGE}
 # 倒计时已消失，其余战斗画面和目标行「击败所有敌人：…」还在。count 由 play 画出笔画并当作文字识别结果。
 SCENES.update({kind: {**{k: v for k, v in HUD.items() if k != 'combat_clock'}, 'count': count}
                for kind, count in (('T', '10/10'), ('H', '9/10'), ('V', '5/5'))})
@@ -110,14 +150,37 @@ def scene_score(found):
     return score
 
 
+@contextmanager
+def combat_clock(monotonic, sleep):
+    """只让 combat 内部的 from time import 取模拟时间，其他模块仍用系统时钟。"""
+    clock = SimpleNamespace(monotonic=monotonic, sleep=sleep)
+    original = __import__
+
+    def load(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == 'time' and globals is vars(combat):
+            return clock
+        return original(name, globals, locals, fromlist, level)
+    with (patch('builtins.__import__', new=load),
+          patch('src.daily_flow.key_runtime.monotonic', new=monotonic),
+          patch('src.daily_flow.key_runtime.sleep', new=sleep)):
+        yield
+
+
+@cache
+def picture_buffers():
+    """相邻帧不共用内存。交替使用两张底图，只擦掉上一轮画过的区域。"""
+    return np.zeros((2, 1080, 1920, 3), np.uint8)
+
+
 def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at=None, event=None,
-         covers=(), fail_release=0):
+         covers=(), fail_release=0, player=None):
     """返回 (sim, 结束信息或异常, 信息栏)。
 
-    event 自 at 秒起发生：focus/f10/takeover/identity/pause/window/error。covers：[(起, 止)] 光标处被其他窗口遮挡。
-    fail_release：前几次松键抛出异常。
+    event 自 at 秒起发生：focus/f10/takeover/manual/identity/pause/window/error。covers：[(起, 止)] 光标处被其他窗口遮挡。
+    fail_release：前几次松键抛出异常。player：替身玩法交来的 Player 子类实例。
     """
     sim = Sim()
+    sim.pictures = sim.readings = 0
     pending = iter(sequence)
     scene = ['A']
     shown = Info()
@@ -141,7 +204,7 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
     def clickable():
         check()
         assert not sim.down, f'{sim.down} 仍按住时又要按键'  # 与真实 clickable 相同：有键按下即拒绝
-        if happened('takeover'):
+        if happened('takeover') or happened('manual'):
             raise RuntimeError('检测到按键或鼠标按下')
 
     def sleep(seconds):
@@ -184,14 +247,25 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
             window.hwnd = 8
         executor.paused = happened('pause')
         executor._last_frame_time += 1
-        frame = np.zeros((1080, 1920, 3), np.uint8)
+        sim.pictures += 1
+        frame = picture_buffers()[sim.pictures % 2]
+        frame[258:308, 38:280] = frame[694:745, 940:980] = frame[29:87, 1345:1479] = 0
+        if scene[0] in ('X', 'Y', 'Z'):
+            import cv2
+            icon = combat.fight_icon._image('sp_auto_fight_icon_1920x1080_38_258.png', cv2.IMREAD_COLOR)
+            frame[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
+        if scene[0] == 'C':
+            frame[29:87, 1345:1479] = 255  # 标记「查看催化剂」标题区域
         if 'combat_dodge_text' in SCENES[scene[0]] or 'combat_parry_text' in SCENES[scene[0]]:
             frame[694:716, 940:980:3] = frame[727:745, 944:976:3] = 220  # 供 OCR 前的笔画预检
         if 'count' in SCENES[scene[0]]:
             frame[258:282, 78:280:6] = 220  # 供读目标行前的笔画预检
         return frame
 
-    def ocr(**_):
+    def ocr(frame, threshold, **_):
+        sim.readings += 1
+        if threshold == .75:  # 旅馆交接读区，沿用原序列的即时回执
+            return [SimpleNamespace(name='查看催化剂')] if scene[0] == 'C' and frame.all() else ()
         sim.advance(sim.now + ocr_cost)
         if 'count' in SCENES[scene[0]]:
             return [SimpleNamespace(name='击败所有敌人：'+SCENES[scene[0]]['count'], x=8)]
@@ -221,19 +295,24 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
               'pynput': SimpleNamespace(mouse=SimpleNamespace(Controller=lambda: device))}
     task = SimpleNamespace(executor=executor, config=config, sleep=sleep, next_frame=next_frame,
                            ocr=ocr, info_set=shown.show)
+    person = SimpleNamespace(acting=lambda: happened('manual'), take_click=lambda: False)
+    options = {'player': player} if player else call_options(ENTRIES[entry][1], task, person)
     hold = combat.AttackHold(timer_factory=sim.timer)
-    with patch.dict('sys.modules', system), patch('time.monotonic', side_effect=lambda: sim.now), \
-            patch('src.daily_flow.key_runtime.monotonic', side_effect=lambda: sim.now), \
-            patch('src.daily_flow.key_runtime.sleep', side_effect=lambda s: sim.advance(sim.now+s)), \
-            patch.object(combat, 'AttackHold', return_value=hold), \
-            patch.object(combat, 'frame_hit', new=frame_hit), \
-            patch.object(combat, '_hotel_handoff', new=lambda *_: '看到战后选卡标题' if scene[0] == 'C' else None):
+    # 画面没有圆盘、亮起的技能或简化模式标志，省去逐帧搜索。只在贴了交叉剑的画面上跑图标匹配。
+    visible = combat.fight_icon.visible
+    with (patch.dict('sys.modules', system), combat_clock(lambda: sim.now, lambda s: sim.advance(sim.now+s)),
+          patch.object(combat, 'AttackHold', new=lambda: hold),
+          patch.object(combat, 'frame_hit', new=frame_hit),
+          patch.object(combat.qte, 'find', new=lambda frame: None),
+          patch.object(combat, 'any_ultimate', new=lambda *_: (False, True)),
+          patch.object(combat, 'any_skill', new=lambda *_: (False, True)),
+          patch.object(combat.fight_icon, 'simple_mode', new=lambda frame: False),
+          patch.object(combat.fight_icon, 'visible', new=lambda frame: scene[0] in ('X', 'Y', 'Z') and visible(frame))):
         try:
             result = combat.run_combat(task, native, SimpleNamespace(assert_valid=lambda: None),
-                                       SimpleNamespace(assert_clear=lambda: None),
-                                       **call_options(ENTRIES[entry][1]))
+                                       SimpleNamespace(assert_clear=lambda: None), **options)
         except RuntimeError as error:
-            result = error
+            result = error.with_traceback(None)
     sim.advance(sim.now + 1)  # 剩余计时器到点也不得再按下
     return sim, result, shown
 
@@ -271,7 +350,7 @@ def spans(spec):
     return [tuple(s) for s in out]
 
 
-# 名称: (帧序列, OCR 单次耗时)。识别到的提示在四个入口完全相同。
+# 名称: (帧序列, OCR 单次耗时)。识别到的提示在七个入口完全相同。
 SEQUENCES = {
     '持续化解': ('6A 8P 10A', .02),
     '持续闪避': ('6A 8D 10A', .02),
@@ -294,6 +373,106 @@ def table():
             sim, _, _ = play(entry, frames(spec), ocr_cost=cost)
             rows.append(dict(sequence=name, entry=entry, **measure(sim, spans(spec))))
     return rows
+
+
+BASELINE = Path(__file__).with_name('combat_baseline.json')
+
+
+def sequences():
+    for name, (spec, cost) in SEQUENCES.items():
+        yield name, frames(spec), dict(ocr_cost=cost)
+    yield '化解间隔两百毫秒', frames('4A 3P 4A 3P 6A'), {}
+    yield '断帧后恢复', frames('6A') + frames('6A', start=2.2), {}
+    yield '目标完成', frames('6A W'), {}
+    # 最后一帧战斗在 0.20 秒。跳过空白区间，保留各入口等待上限和紧接的一帧。
+    lost = [(t, 'U') for t in (6.2, 6.24, 8.2, 8.24, 12.2, 12.24, 25.24)]
+    yield '倒计时消失且目标10/10', frames('6A 6T') + lost, {}
+    yield '战斗画面消失', frames('6A U') + lost, {}
+    yield '无倒计时战斗', frames('6X 4Y 8X 4Z 6X U') + [(9.08, 'U'), (9.12, 'U'), (12.04, 'U'), (45.04, 'U')], {}
+    yield '战后选卡', frames('6A 4C') + lost, {}
+    yield '始终未知', [(t, 'U') for t in (0, 8, 8.04, 12.04, 45, 45.04)], {}
+    yield '光标短暂遮挡', frames('65A'), dict(covers=[(.3, 1.3)])
+    yield '光标持续遮挡', frames('180A'), dict(covers=[(.3, 10)])
+    for name, event in (('失焦', 'focus'), ('F10', 'f10'), ('手动接管', 'manual'),
+                        ('窗口变化', 'window'), ('按住普攻时取帧异常', 'error')):
+        yield name, frames('6A 6P 6A'), dict(event=event, at=.22)
+    # 每 20 秒给两帧，避免旅馆先因 25 秒没有连续画面而交回。各入口沿用自己的总超时。
+    yield '总超时', frames('6A') + [(t-d, 'A') for t in range(20, 901, 20) for d in (.04, 0)], {}
+
+
+def record(entry, sequence, options):
+    sim, result, _ = play(entry, sequence, **options)
+    events = [f"{round(t*1000)}{'+' if kind == 'down' else '-'}{key}" for t, kind, key in sim.events]
+    counts = Counter(key for _, kind, key in sim.events if kind == 'down')
+    outcome = f'{type(result).__name__} {result}' if isinstance(result, Exception) else f'返回 {result}'
+    return {'按键毫秒': events, '按下次数': dict(counts), '结果': outcome,
+            '结束毫秒': round((sim.now-1)*1000), '取帧': sim.pictures, '读字': sim.readings}
+
+
+def write_baseline():
+    """每个入口一组，每条序列一行。毫秒后的 + 表示按下，- 表示松开。"""
+    groups = []
+    for entry in ENTRIES:
+        rows = []
+        for name, sequence, options in sequences():
+            row = record(entry, sequence, options)
+            rows.append(f'    "{name}": ' + json.dumps(row, ensure_ascii=False))
+        groups.append(f'  "{entry}": {{\n' + ',\n'.join(rows) + '\n  }')
+    BASELINE.write_text('{\n' + ',\n'.join(groups) + '\n}\n', encoding='utf-8', newline='\r\n')
+
+
+@unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
+class BaselineTests(unittest.TestCase):
+    def test_baseline(self):
+        baseline = json.loads(BASELINE.read_text(encoding='utf-8'))
+        self.assertEqual(baseline.keys(), ENTRIES.keys())
+        cases = list(sequences())
+        for entry in ENTRIES:
+            self.assertEqual(set(baseline[entry]), {name for name, *_ in cases}, entry)
+            for name, sequence, options in cases:
+                with self.subTest(entry=entry, sequence=name):
+                    expected = baseline[entry][name]
+                    found = record(entry, sequence, options)
+                    self.assertEqual(expected.keys(), found.keys())
+                    for i, (before, after) in enumerate(zip_longest(expected['按键毫秒'], found['按键毫秒']), 1):
+                        if before != after:
+                            self.fail(f'{entry} / {name} / 第 {i} 个动作 预期 {before}，实际 {after}')
+                    for key, value in found.items():
+                        if expected[key] != value:
+                            self.fail(f'{entry} / {name} / {key} 预期 {expected[key]}，实际 {value}')
+
+    def test_no_countdown_fights_only_with_street_entries(self):
+        for entry in ENTRIES:
+            with self.subTest(entry=entry):
+                sim, result, _ = play(entry, frames('6X 4Y 8X 4Z 6X U') + [(9.08, 'U'), (9.12, 'U')])
+                self.assertFalse(sim.down)
+                if entry in UNTIMED:
+                    self.assertEqual(answers(sim), [(.28, 'right'), (.76, 'shift')])
+                    self.assertTrue(result.startswith('战斗画面消失'))
+                    self.assertAlmostEqual(sim.now-1, 9.12)
+                else:
+                    self.assertEqual(sim.events, [])
+
+    def test_training_recorder_and_hotel_handoff(self):
+        from src.daily_flow.modules import training_combat_nav as nav
+        for entry in ENTRIES:
+            for enabled in (False, True):
+                config = settings(entry)
+                config[nav.OPTION] = enabled
+                checks = []
+                handoff = hotel_fight.RoomPlayer.handoff
+
+                def check(*args):
+                    checks.append(True)
+                    return handoff(*args)
+
+                with (self.subTest(entry=entry, enabled=enabled),
+                      patch.object(nav, 'ShadowRecorder', wraps=nav.ShadowRecorder) as recorder,
+                      patch.object(hotel_fight.RoomPlayer, 'handoff', new=check)):
+                    _, result, _ = play(entry, frames('6A C W'), config=config)
+                    self.assertNotIsInstance(result, Exception)
+                    self.assertEqual(recorder.call_count, int(enabled and entry in ('独立历练', '一键日常历练')))
+                    self.assertEqual(bool(checks), entry == '旅馆')
 
 
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
@@ -330,7 +509,7 @@ class FightEndTests(unittest.TestCase):
 @unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
 class SameSequenceTests(unittest.TestCase):
     def each(self, spec, **options):
-        """四个入口各跑一遍。返回 [(入口, sim, 信息栏)]，供用例逐个入口核对。"""
+        """七个入口各跑一遍。返回 [(入口, sim, 信息栏)]，供用例逐个入口核对。"""
         out = []
         for entry in ENTRIES:
             sim, result, shown = play(entry, frames(spec), **options)
@@ -351,7 +530,7 @@ class SameSequenceTests(unittest.TestCase):
                     second = 2*DT if name == '逐帧闪烁' else DT
                     self.assertTrue(all(t <= second+1e-6 for t in result['first']), result)
                     seen[entry] = sim.events
-            with self.subTest(sequence=name, check='四个入口按键序列相同'):
+            with self.subTest(sequence=name, check='七个入口按键序列相同'):
                 self.assertEqual(len({tuple(e) for e in seen.values()}), 1, seen)
 
     def test_switches_decide_which_keys_are_sent(self):
@@ -535,7 +714,7 @@ class SameSequenceTests(unittest.TestCase):
                     names.append(name)
                     point = scene.get(name)
                     return point if point and x <= point[0] < r and y <= point[1] < b else None
-                state = combat.Player(timed_only=True).step(np.zeros((1080, 1920, 3), np.uint8), SimpleNamespace(config={}), hit, 1.)
+                state = hotel_fight.RoomPlayer().step(np.zeros((1080, 1920, 3), np.uint8), SimpleNamespace(config={}), hit, 1.)
                 self.assertEqual(state['page'], page)
                 self.assertEqual(any('objective' in n for n in names), not swords)
 
@@ -548,7 +727,7 @@ class SameSequenceTests(unittest.TestCase):
                 ('交叉剑也没了', True, False, False, 'unknown'), ('数字到齐了', True, True, True, 'unknown')):
             with self.subTest(name), patch.object(fight_icon, 'visible', side_effect=lambda frame: icon[0]), \
                     patch.object(fight_icon, 'cleared', return_value=cleared):
-                scene, icon, player = dict(SCENES['P']), [True], combat.Player(timed_only=True)
+                scene, icon, player = dict(SCENES['P']), [True], hotel_fight.RoomPlayer()
 
                 def hit(name, x, y, r, b, threshold=.90, scale=1.0):
                     point = scene.get(name) if scale == 1.0 else None
@@ -781,7 +960,7 @@ class CoverTests(unittest.TestCase):
             return SimpleNamespace(press=sim.press, release=release), button
         controller.cursor_covered = lambda: covered[0]
         hold = combat.AttackHold(timer_factory=sim.timer)
-        with patch('time.monotonic', side_effect=lambda: sim.now), \
+        with combat_clock(lambda: sim.now, lambda s: sim.advance(sim.now+s)), \
                 patch.object(combat, '_controller', return_value=controller):
             self.assertTrue(hold.start(None, lambda: None))
             covered[0] = True
@@ -905,18 +1084,47 @@ class SlowCaptureTests(unittest.TestCase):
                 self.assertNotIn('取帧过慢', shown)
 
 
+@unittest.skipUnless(HAS_OK, '需要 NumPy 与 ok-script')
+class NewModeTests(unittest.TestCase):
+    def test_a_new_mode_only_brings_its_own_player(self):
+        """替身玩法：开关、识别补充、战后页面和说明都在自己的 Player 子类里，公共循环不用改。"""
+        class Arena(combat.Player):
+            place, gave_up = '竞技场', '竞技场画面没有恢复'
+
+            def options(self, task):
+                return {**super().options(task), combat.OPTIONAL['parry']: False}
+
+            def extra(self, name, frame, task, find):
+                return (1768, 897) if name == 'e_key' else None
+
+            def handoff(self, frame, task):
+                return '看到竞技场结算' if frame[29:87, 1345:1479].all() else None
+
+        with patch.dict(SCENES, A={k: v for k, v in HUD.items() if k != 'combat_e_key'}):
+            for after, expected, ends in (('4C', '看到竞技场结算', .56), ('330U', '竞技场画面没有恢复', 12.56)):
+                with self.subTest(expected):
+                    sim, result, shown = play('独立战斗', frames('6A 4P 4A '+after), player=Arena())
+                    self.assertEqual((result, sim.down), (expected, set()))
+                    self.assertAlmostEqual(sim.now-1, ends, delta=2*DT)
+                    self.assertEqual({key for _, _, key in sim.events}, {'left'})
+                    self.assertIn('竞技场战斗帧统计', shown)
+
+
 class CallReadingTests(unittest.TestCase):
     @unittest.skipIf(combat is None, '需要 NumPy')
     def test_every_entry_call_is_exactly_as_expected(self):
         for path in CALLS:
             with self.subTest(path=path):
-                call_options(path)
+                checked_call(path)
 
     @unittest.skipIf(combat is None, '需要 NumPy')
     def test_non_literal_and_expanded_arguments_are_not_dropped(self):
-        self.assertEqual(read_call('run_combat(task, hotel=flag, **extra)'),
-                         (['task'], {'hotel': 'flag', None: 'extra'}))
+        self.assertEqual(read_call('run_combat(task, training=flag, **extra)'),
+                         (['task'], {'training': 'flag', None: 'extra'}))
 
 
 if __name__ == '__main__':
-    unittest.main()
+    if sys.argv[1:] == ['--write-baseline']:
+        write_baseline()
+    else:
+        unittest.main()

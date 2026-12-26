@@ -47,6 +47,7 @@ def load_task():
     errors.FinishedException, errors.TaskDisabledException = Exiting, Stopped
     kit.icon = lambda name: name
     with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}):
+        sys.modules.pop('src.tasks.BaseSPTask', None)
         file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
         spec = importlib.util.spec_from_file_location('test_daily_unified_entry', file)
         module = importlib.util.module_from_spec(spec)
@@ -94,8 +95,9 @@ class FakeExecutor:
         self.exit_event = Event()
 
     def _frame(self):
+        import numpy as np  # 任务取画面时会看一眼有没有弹窗，要给真的画面
         self._last_frame_time += 0.01
-        return SimpleNamespace(shape=(1080, 1920, 3))
+        return np.zeros((1080, 1920, 3), np.uint8)
 
 
 class FakeEstateRun:
@@ -468,6 +470,35 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         finally:
             lease.release()
         self.assertEqual(driver.sent, [ESC])
+
+    def test_uncertain_claim_keeps_real_pending_and_hides_stale_entry_diagnosis(self):
+        """#400 保护：未到账/证据不足时保留真实待核验记录、不重试领取，且不把入页旧拒绝带入结果诊断。"""
+        before = View('城市地产', (192558, 8462), (144, 24), (720, 399950), True, None, (50000, 30000), 6, False, False)
+        only_cd = replace(before, amount=(192558, 8462), available=False, cooldown=299)
+        flow = EstateRun(0.0, stop_uncertain=True, income_status_only=True)
+        flow.last_reject = ('入页确认', '标题证据缺失', 3, 3, 18.7)
+        flow.expected = '城市地产'
+        flow.tick(before, 0.2)
+        self.assertEqual(flow.tick(before, 0.4), INCOME)
+        flow.dispatched(INCOME, 0.4)
+        flow.tick(only_cd, 1.4)
+        flow.tick(replace(only_cd, cooldown=298), 2.2)
+        flow.tick(replace(only_cd, cooldown=290), 11.0)
+        self.assertEqual(flow.pending, INCOME)
+        self.assertEqual(flow.diagnosis(current_only=True), '')
+        self.assertIn('入页确认最后拒绝', flow.diagnosis(current_only=False))
+
+        task = SimpleNamespace(info_set=Mock(), log_info=Mock())
+        EstateModule._record(task, flow)
+        task.log_info.assert_not_called()
+
+        res = EstateModule()._result(
+            EstateCycleResult(report=flow.report(), home=False, pending=INCOME, actions=1,
+                              mutating_actions=1, verified_actions=0, error='当前可领取结果不明，停止领取，不再提交。'),
+            flow,
+        )
+        self.assertEqual(res.status, ModuleStatus.UNCERTAIN)
+        self.assertNotIn('入页确认最后拒绝', res.note)
 
 
 if __name__ == '__main__':

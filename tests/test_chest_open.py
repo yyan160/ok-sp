@@ -3,6 +3,7 @@
 网关、待核验记录、租约、取帧检查和持键都是真实实现；只替换画面识别结果和键盘。
 画面内容全部是假设的输入，不代表游戏里的样子。
 """
+from dataclasses import replace
 import json
 from pathlib import Path
 import tempfile
@@ -38,14 +39,30 @@ PANS = (10, 60, 81, 100, 110, 115, 125, 140, 159, 165)  # 间距 120
 
 
 def after(*states, reward=co.NONE, owner=1, **kwargs):
-    """操作后的画面：没有提示。"""
+    """操作后的画面：没有提示，默认已确认镜头没有动。"""
+    still = kwargs.pop('still', True)
     seen = view(*(states or (U, O, U)), reward=reward, reward_owner=owner, **kwargs)
-    return View(seen.page, seen.chests, None, seen.reward, seen.reward_owner)
+    return View(seen.page, seen.chests, None, seen.reward, seen.reward_owner, still)
 
 
 def panned(pixels, *states, **kwargs):
     """镜头平移 pixels，同时一个箱子移出、另一个移入：画面里仍是三个，序号 1 已是旁边那个。"""
     return view(*states, xs=tuple(x - pixels + 120 for x in XS), **kwargs)
+
+
+SPOT = (420, 400, 100, 80)  # 目标原来的框
+
+
+def gone(states=(U, U), xs=(300, 540), reward=co.NONE, owner=SPOT, **fields):
+    """目标不见了，其余两个还在；默认给齐能给的旁证，用例逐项拿掉。"""
+    chests = tuple(Chest((x, 400, 100, 80), state) for x, state in zip(xs, states))
+    return View(**{'page': co.WORLD, 'chests': chests, 'reward': reward, 'reward_owner': owner,
+                   'still': True, 'empty': (SPOT,), 'no_prompt': True, **fields})
+
+
+def layer(reward=co.RECEIVED, owner=SPOT):
+    """奖励弹层盖住画面：看不到箱子，也看不到地标。"""
+    return View(page=co.REWARD, reward=reward, reward_owner=owner)
 
 
 class Keyboard:
@@ -83,22 +100,24 @@ class Scene(unittest.TestCase):
         self.addCleanup(INTERRUPTIONS.clear)
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.journal = ActionJournal(Path(folder.name) / 'daily-pending.json', Path(folder.name) / 'estate-pending.txt')
+        self.root = ActionJournal(Path(folder.name) / 'daily-pending.json', Path(folder.name) / 'estate-pending.txt')
+        self.journal = self.root.for_module('exploration')
         self.leases = WindowLeaseManager()
         self.lease = self.leases.acquire()
         self.addCleanup(self.lease.release)
         self.keyboard, self.sent, self.fault, self.record_at_send = Keyboard(), False, None, None
         self.reads = self.reads_after = 0
-        self.sleeps, self.shape = [], (1080, 1920, 3)
+        self.sleeps, self.shape, self.done = [], (1080, 1920, 3), set()
 
     def check(self):
         if self.fault:
             raise self.fault()
 
-    def play(self, before, afterwards=(), *, target_id='box-2', at=MIDDLE, key='f', on_read=None, repeat=False):
+    def play(self, before, afterwards=(), *, target_id='box-2', at=MIDDLE, key='f', on_read=None, repeat=False, done=()):
         """before 为操作前的画面，afterwards 为操作后的画面，各自放完后停在最后一张。"""
         queues = {False: list(before), True: list(afterwards)}
         executor = NS(_last_frame_time=100.0)
+        self.done = set() if done == () else done
         self.sent, cached = False, NS(shape=self.shape)
 
         def next_frame():
@@ -116,9 +135,9 @@ class Scene(unittest.TestCase):
         task = NS(next_frame=next_frame, executor=executor, sleep=self.sleeps.append,
                   check_runtime=lambda: None)
         self.driver = Driver(self)
-        self.gateway = ActionGateway(task, self.journal)
+        self.gateway = ActionGateway(task, self.root)
         return open_once(task, self.gateway, self.lease, self.driver, recognise,
-                         target_id=target_id, at=at, key=key, check=self.check)
+                         target_id=target_id, at=at, key=key, check=self.check, done=self.done)
 
     @property
     def presses(self):
@@ -172,7 +191,7 @@ class BeforePressTests(Scene):
     def test_defaults_are_unknown(self):
         self.assertEqual(Chest((0, 0, 1, 1)).state, State.UNKNOWN)
         self.assertEqual(Prompt(), Prompt(None, False, '', False))
-        self.assertEqual(View(), View('unknown', (), None, co.UNKNOWN, None))
+        self.assertEqual(View(), View('unknown', (), None, co.UNKNOWN, None, False, (), False))
 
     def test_opened_or_restricted_target_is_reported_without_press(self):
         self.assertIn('已开', self.play([view(U, O, U)]).reason)
@@ -187,6 +206,18 @@ class BeforePressTests(Scene):
         self.assert_untouched(self.play([READY], at=(10, 10)))
         for owner in (0, 1):
             self.assert_untouched(self.play([view(xs=(300, 380, 540), owner=owner)], at=(390, 440)))
+
+    def test_boxes_that_almost_coincide_are_never_pressed(self):
+        """指定位置只落在其中一个框里，但两个框差不到两倍抖动，之后分不清：不操作，也不留记录。"""
+        for shift, pressed in ((1, False), (4, False), (8, False), (9, True)):
+            with self.subTest(shift=shift):
+                xs = (420, 420 + shift)
+                result = self.play([view(U, U, xs=xs)],
+                                   [after(U, O, xs=xs)] * 2 + [after(U, U, xs=xs, reward=co.RECEIVED)] * 4,
+                                   at=(519 + shift, 440))
+                self.assertEqual((result.pressed, result.opened, self.done), (pressed, False, set()))
+                if pressed:  # 分得清时，读成已开后又读成未开仍是矛盾，保留记录
+                    self.assertTrue(result.pending)
 
     def test_target_lost_while_confirming_does_not_fall_back_to_a_neighbour(self):
         for pixels in PANS:
@@ -209,7 +240,9 @@ class BeforePressTests(Scene):
 
     def test_known_limit_exact_one_spacing_pan_needs_a_neighbour_difference(self):
         # 仅凭位置分不清：平移量与间距相差几个像素以内、间距和大小相同、状态也相同。接入前须有画面证据补上。
-        self.assertTrue(self.play([READY, panned(120)], [panned(120, U, O, U, reward=co.RECEIVED, reward_owner=1)]).pressed)
+        result = self.play([READY, panned(120)], [panned(120, U, O, U, reward=co.RECEIVED, reward_owner=1)])
+        self.assertEqual((result.pressed, result.opened, result.pending), (True, False, True))  # 会按错，但不会算成功
+        self.journal.path.unlink()
         self.keyboard.events.clear()
         self.assert_untouched(self.play([view(O, U, U), panned(120, U, U, U)]))
 
@@ -288,7 +321,8 @@ class ResultTests(Scene):
     def assert_kept(self, result, *, opened, reward):
         self.assertEqual((result.pressed, result.opened, result.reward, result.pending), (True, opened, reward, True))
         self.assert_released()
-        record, = list_pending_records(self.journal)
+        record, = list_pending_records(self.root)
+        self.assertEqual(record.kind, 'exploration')
         self.assertEqual(record.operation, 'exploration:open-box-2')
         self.assertTrue(record.archivable)
         self.assertIn('结果不明', record.status)
@@ -317,10 +351,18 @@ class ResultTests(Scene):
                 self.journal.path.unlink()
 
     def test_pan_onto_an_open_neighbour_after_the_press_is_not_success(self):
-        for pixels in PANS:
-            with self.subTest(pixels):
-                seen = panned(pixels, U, O, U, reward=co.RECEIVED, reward_owner=1)
-                self.assert_kept(self.play([view(U, U, O)], [seen]), opened=False, reward=co.UNKNOWN)
+        for pixels in (*PANS, 120):
+            for still in (False, True):  # 识别层误报镜头没有动时，位置和旁边的箱子仍须对得上
+                with self.subTest(pixels, still=still):
+                    seen = replace(panned(pixels, U, O, U, reward=co.RECEIVED, reward_owner=1), still=still)
+                    self.assert_kept(self.play([view(U, U, O)], [seen]), opened=False, reward=co.UNKNOWN)
+                    self.assert_kept_and_reset()
+
+    def test_staying_chest_needs_a_camera_confirmed_still(self):
+        for still in (False, 'unknown', 1):
+            with self.subTest(still):
+                self.assert_kept(self.play([READY], [after(reward=co.RECEIVED, still=still)]), opened=False,
+                                 reward=co.UNKNOWN)
                 self.assert_kept_and_reset()
 
     def test_neighbour_that_was_already_open_proves_nothing(self):
@@ -352,6 +394,15 @@ class ResultTests(Scene):
 
     def test_opened_then_unopened_is_a_contradiction(self):
         self.assert_kept(self.play([READY], [after(), after(), after(U, U, U)]), opened=False, reward=co.UNKNOWN)
+
+    def test_contradiction_does_not_need_a_confirmed_camera(self):
+        # 镜头未知时读成已开不算证据，但之后又读成未开仍是矛盾。只读到一次时算误读，不影响之后的核验。
+        unsure, good = after(still=False), after(reward=co.RECEIVED)
+        for between in ([], [View()], [layer(owner=None)] * 3):  # 中间隔着挡住的画面也不忘记
+            result = self.play([READY], [unsure, unsure, *between, after(U, U, U), good])
+            self.assert_kept(result, opened=False, reward=co.UNKNOWN)
+            self.assert_kept_and_reset()
+        self.assertFalse(self.play([READY], [unsure, after(U, U, U), good]).pending)
 
     def test_restricted_after_the_press_is_a_contradiction(self):
         # 操作前确认是可直接打开的箱子，操作后却读成受限：读数互相矛盾，不能清除记录。
@@ -398,6 +449,198 @@ class ResultTests(Scene):
         # 已处理的那个：提示还指着它也不再按。
         self.assertIn('已开', self.play([view(*states)]).reason)
         self.assertEqual(self.presses, ['f'] * 3)
+
+
+class VanishTests(Scene):
+    """目标在操作后消失。消失本身从不算成功。"""
+
+    def result(self, *frames, before=READY, **kwargs):
+        self.keyboard = Keyboard()
+        self.journal.path.unlink(missing_ok=True)
+        self.reads_after = 0
+        result = self.play([before], frames, **kwargs)
+        self.assert_released()
+        self.assertEqual(result.pending, self.journal.has_pending())
+        self.assertEqual(self.done, set() if result.pending else {'box-2'})
+        return result.opened, result.reward, result.pending
+
+    def test_complete_evidence_counts_as_opened(self):
+        got = gone(reward=co.RECEIVED)
+        self.assertEqual(self.result(got), (True, co.RECEIVED, False))
+        self.assertEqual(self.reads_after, co.GONE_FRAMES)
+        self.assertGreater(co.GONE_FRAMES, co.CONFIRM_FRAMES)
+        # 先出现已开外观再消失；中间有几帧特效挡住原位；提示换到旁边的箱子。
+        self.assertEqual(self.result(after(), after(), gone(empty=()), got), (True, co.RECEIVED, False))
+        self.assertEqual(self.result(View(), gone(empty=()), got), (True, co.RECEIVED, False))
+        self.assertEqual(self.result(gone(reward=co.RECEIVED, no_prompt=False, prompt=Prompt(owner=1))),
+                         (True, co.RECEIVED, False))
+
+    def test_single_chest_without_neighbours(self):
+        alone = view(U, xs=(420,), owner=0)
+        self.assertEqual(self.result(gone((), (), reward=co.RECEIVED), before=alone), (True, co.RECEIVED, False))
+        self.assertEqual(self.result(View(co.WORLD), before=alone), (False, co.UNKNOWN, True))
+
+    def test_opened_and_received_stay_separate(self):
+        self.assertEqual(self.result(gone(reward=co.SHOWN)), (True, co.SHOWN, True))
+        self.assertEqual(self.result(gone()), (False, co.UNKNOWN, True))
+        self.assertIn('没有奖励证据', self.journal.path.read_text(encoding='utf8'))
+
+    def test_look_alikes_are_not_an_opening(self):
+        got = dict(reward=co.RECEIVED)
+        for name, seen in {
+                '原位被挡或没认出，不能确认是空的': gone(empty=(), **got),
+                '确认为空的是旁边的位置': gone(empty=((300, 400, 100, 80),), **got),
+                '原位只对上一部分': gone(empty=((425, 400, 100, 80),), **got),
+                '镜头是否移动未知': gone(still=False, **got),
+                '镜头证据不是明确的真': gone(still='unknown', **got),
+                '走远，全都看不到': gone((), (), **got),
+                '旁边的箱子移到原位': gone(xs=(300, 420), **got),
+                '旁边的箱子也变了': gone((U, O), **got),
+                '旁边又少了一个': gone((U,), (300,), **got),
+                '旁边多出一个': gone((U, U, U), (300, 540, 660), **got),
+                '次序变了': gone(xs=(540, 300), **got),
+                '菜单盖住': gone(page='menu', **got),
+                '页面未知': gone(page='unknown', **got),
+                '有没有提示未知': gone(no_prompt=False, **got),
+                '提示还在，归属未知': gone(prompt=Prompt(), **got),
+                '提示归属越界': gone(prompt=Prompt(owner=2), **got),
+                '没有奖励': gone(),
+                '奖励归属未知': gone(owner=None, **got),
+                '奖励属于旁边的箱子': gone(owner=1, **got),
+                '奖励属于旁边位置上的采集物': gone(owner=(540, 400, 100, 80), **got)}.items():
+            with self.subTest(name):
+                opened, _, pending = self.result(seen)
+                self.assertEqual((opened, pending), (False, True))
+                self.assertEqual(self.reads_after, co.VERIFY_BUDGET)
+
+    def test_evidence_must_last_several_frames_in_a_row(self):
+        got = gone(reward=co.RECEIVED)
+        short = [got] * (co.GONE_FRAMES - 1) + [gone(empty=(), reward=co.RECEIVED)]
+        self.assertEqual(self.result(*short * co.VERIFY_BUDGET)[::2], (False, True))
+
+    def test_chest_that_comes_back_was_not_opened(self):
+        # 识别漏了几帧：箱子又出现在原位，哪怕这时读不出状态，也推翻之前的「消失」。
+        missed = [gone(reward=co.SHOWN)] * co.GONE_FRAMES
+        for name, back in {'未开': after(U, U, U), '读不出': after(U, X, U)}.items():
+            for frames in (missed, [gone()] * co.GONE_FRAMES):
+                with self.subTest(name):
+                    later = [back] + [gone(reward=co.RECEIVED)] * co.GONE_FRAMES
+                    self.assertEqual(self.result(*frames, *later)[::2], (False, True))
+
+    def test_target_back_in_place_counts_whatever_the_others_look_like(self):
+        def scene(state, box=SPOT, others=((300, U), (540, U)), **fields):
+            left, right = (tuple(Chest((x, 400, 100, 80), kind) for x, kind in others if (x < 420) == side)
+                           for side in (True, False))
+            return View(**{'page': co.WORLD, 'chests': (*left, Chest(box, state), *right), 'still': True, **fields})
+        places = {'旁边也对得上': {}, '旁边误读': {'others': ((300, X), (540, U))}, '旁边变成已开': {'others': ((300, O), (540, U))},
+                  '旁边少一个': {'others': ((300, U),)}, '旁边全没了': {'others': ()},
+                  '偏 5 像素': {'box': (425, 400, 100, 80)}, '偏半个箱子': {'box': (460, 430, 100, 80)},
+                  '框变大': {'box': (410, 380, 120, 110)}, '镜头未知': {'still': False}, '页面未知': {'page': 'unknown'}}
+        end = [layer()] * 2 + [gone(reward=co.RECEIVED)] * co.GONE_FRAMES
+        starts = {'消失后': ([gone()] * co.GONE_FRAMES, (U, X, O, R)), '已开后': ([after()] * 2, (U, R)), '一开始': ([], (R,))}
+        for start, (frames, states) in starts.items():
+            for name, place in places.items():
+                for state in states:
+                    with self.subTest(start, place=name, state=state):
+                        self.assertEqual(self.result(*frames, scene(state, **place), *end)[::2], (False, True))
+            # 对照：没有又出现时会成功
+            self.assertEqual(self.result(*frames, *end), (True, co.RECEIVED, False))
+
+    def test_neighbour_overlapping_the_place_is_not_the_target(self):
+        xs = (340, 420, 540)  # 左边那个的框与目标重叠，但一直在自己的位置
+        got = dict(reward=co.RECEIVED)
+        self.assertEqual(self.result(after(), after(**got), before=view())[2], False)
+        self.assertEqual(self.result(after(xs=xs), after(xs=xs), after(xs=xs, **got), before=view(xs=xs)),
+                         (True, co.RECEIVED, False))
+        self.assertEqual(self.result(*[gone(xs=(340, 540))] * 5, gone(xs=(340, 540), **got), before=view(xs=xs)),
+                         (True, co.RECEIVED, False))
+        # 只是贴着边、没有重叠的，也不算目标又出现。
+        for box in ((520, 400, 20, 80), (420, 480, 100, 80), (400, 400, 20, 80), (420, 320, 100, 80)):
+            touching = replace(gone(), chests=(*gone().chests, Chest(box, U)))
+            self.assertEqual(self.result(*[gone()] * 4, touching, gone(**got)), (True, co.RECEIVED, False))
+
+    def test_vanished_stays_true_when_the_place_is_covered_later(self):
+        covered = gone(empty=(), reward=co.RECEIVED)
+        self.assertEqual(self.result(*[gone()] * co.GONE_FRAMES, covered), (True, co.RECEIVED, False))
+        self.assertEqual(self.reads_after, co.GONE_FRAMES + co.CONFIRM_FRAMES)
+
+    def test_success_needs_a_last_look_at_the_same_scene(self):
+        for start in ([gone()] * co.GONE_FRAMES, [after()] * 2):
+            for name, last in {'停在弹层': layer(), '什么都没认出': View(), '菜单': gone(page='menu'), '镜头未知': gone(still=False),
+                               '旁边变了': gone((U, O)), '旁边少了一个': gone((U,), (300,))}.items():
+                with self.subTest(name):
+                    self.assertEqual(self.result(*start, *[layer()] * 2, last), (True, co.RECEIVED, True))
+                    self.assertIn('没有回到', self.journal.path.read_text(encoding='utf8'))
+            self.assertEqual(self.result(*start, *[layer()] * 2, gone(empty=())), (True, co.RECEIVED, False))
+
+    def test_vanished_before_the_press_is_never_pressed(self):
+        self.assert_untouched(self.play([READY, gone(prompt=READY.prompt)], [gone(reward=co.RECEIVED)]))
+        with self.assertRaisesRegex(RuntimeError, '本次未发送'):
+            self.play([READY, READY, gone(prompt=READY.prompt)], [gone(reward=co.RECEIVED)])
+        self.assertEqual((self.keyboard.events, self.journal.has_pending(), self.done), ([], False, set()))
+
+    def test_reward_layer_does_not_end_the_check(self):
+        cover = [layer()] * 8
+        self.assertEqual(self.result(*cover, gone()), (True, co.RECEIVED, False))
+        self.assertEqual(self.result(*cover, after(still=True)), (True, co.RECEIVED, False))
+
+    def test_after_a_layer_the_camera_must_be_confirmed_still(self):
+        # 弹层期间镜头可能动过：只看位置相同不够。
+        for name, seen in {'原位已开，镜头未知': after(still=False), '不见了，镜头未知': gone(still=False),
+                           '原位已开，镜头证据不是明确的真': after(still='unknown'),
+                           '不见了，镜头证据不是明确的真': gone(still='unknown'),
+                           '不见了，但在菜单里': gone(page='menu'),
+                           '不见了，原位写得不完整': gone(empty=(SPOT[:2],)),
+                           '弹层一直不关': layer(), '回来后什么都没认出': View()}.items():
+            with self.subTest(name):
+                self.assertEqual(self.result(*[layer()] * 3, seen), (False, co.RECEIVED, True))
+                self.assertEqual(self.reads_after, co.VERIFY_BUDGET)
+
+    def test_reward_seen_with_an_unknown_camera_is_not_ours(self):
+        by_index = after(U, X, U, reward=co.RECEIVED, still=False)
+        self.assertEqual(self.result(View(), by_index), (False, co.UNKNOWN, True))
+        self.assertEqual(self.result(*[gone(still=False, reward=co.RECEIVED)] * 3, gone()), (False, co.UNKNOWN, True))
+
+    def test_target_is_done_only_after_the_record_is_cleared(self):
+        with patch.object(ActionJournal, 'confirm', side_effect=OSError), self.assertRaises(OSError):
+            self.play([READY], [gone(reward=co.RECEIVED)])
+        self.assertEqual((self.done, self.journal.has_pending()), (set(), True))
+
+    def test_layer_of_something_else_is_not_our_reward(self):
+        for owner in (None, 1, (540, 400, 100, 80)):
+            with self.subTest(owner):
+                self.assertEqual(self.result(*[layer(owner=owner)] * 3, gone()), (False, co.UNKNOWN, True))
+        other = View(page='menu', reward=co.RECEIVED, reward_owner=SPOT)
+        self.assertEqual(self.result(*[other] * 3, gone()), (False, co.UNKNOWN, True))
+
+    def test_done_target_is_refused_and_the_neighbour_keeps_its_own_id(self):
+        self.play([READY], [gone(reward=co.RECEIVED)])
+        self.assertEqual(self.done, {'box-2'})
+        reads = self.reads
+        # 同一编号不再处理，哪怕给的是旁边箱子的位置；没有取画面，也没有按键。
+        rest = View(co.WORLD, gone().chests, Prompt(1, True, 'f', True), co.NONE)
+        self.assertIn('已处理', self.play([rest], [rest], at=(590, 440), done=self.done).reason)
+        self.assertEqual((self.presses, self.reads), (['f'], reads))
+        # 旁边的箱子用自己的编号照常处理，序号已经变了也不混淆。
+        last = View(co.WORLD, gone().chests[:1], None, co.RECEIVED, (540, 400, 100, 80), True,
+                    (SPOT, (540, 400, 100, 80)), True)
+        self.assertTrue(self.play([rest], [last], target_id='box-3', at=(590, 440), done=self.done).opened)
+        self.assertEqual((self.presses, self.done), (['f', 'f'], {'box-2', 'box-3'}))
+
+    def test_target_id_and_done_must_have_the_right_type(self):
+        for target_id, done in ((5, set()), (None, set()), (b'box', set()), ('box-2', ['box-2']), ('box-2', 'box-2'),
+                                ('box-2', frozenset()), ('box-2', {}), ('box-2', None)):
+            with self.subTest(target_id, done=done), self.assertRaises(ValueError):
+                self.play([READY], [gone(reward=co.RECEIVED)], target_id=target_id, done=done)
+        self.assertEqual((self.keyboard.events, self.reads), ([], 0))
+        self.assertTrue(self.play([READY], [gone(reward=co.RECEIVED)], done={'BOX-2'}).pressed)  # 按原样比较
+
+    def test_unconfirmed_target_is_not_marked_done(self):
+        for seen in (gone(), gone(reward=co.SHOWN), after()):
+            self.result(seen)  # result 核对 done 仍为空
+        self.journal.path.unlink()
+        self.play([view(U, O, U)])
+        self.assertEqual(self.done, set())
 
 
 class InterruptionTests(Scene):

@@ -353,6 +353,7 @@ class FlowTests(unittest.TestCase):
               patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
               patch.object(roster, 'monotonic', side_effect=lambda: now[0]),
               patch.object(hotel, 'check_key_runtime'),
+              patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})),
               patch.object(hotel, 'CharacterRecognizer', return_value=recognizer),
               patch.object(roster, '_read', side_effect=lambda *a: page.text(*a) if where[0] != 'room' else ()),
               patch.object(roster, 'is_roster_page', side_effect=lambda *a: where[0] == 'roster'),
@@ -407,9 +408,9 @@ class FlowTests(unittest.TestCase):
             said, clicks = self.run_flow(Page(lost=range(step, 999)), self.AUTO)
             self.assertRegex(said, f'^选人页 20 秒没有进展，停在「上阵{step}号位（第.排第.个）」。$')
             self.assertEqual(clicks, self.STEPS[:step] + [self.STEPS[step]] * 4)
-        # 登记入住只点一次：点了没反应也不重复提交
+        # 登记入住：页面没变、按钮还亮着才再点，最多两次
         said, clicks = self.run_flow(Page(lost=range(5, 999)), self.AUTO)
-        self.assertEqual((said, clicks), ('已点击登记入住，未核实房间进度，未重复提交。', self.STEPS))
+        self.assertEqual((said, clicks), ('已点击并重试登记入住，仍未核实房间进度，已停止输入。', self.STEPS + self.STEPS[-1:] * 2))
         said, clicks = self.run_flow(Page(lost=range(999)), self.AUTO)
         self.assertEqual((said, clicks), ('未确认旅馆下一步，已停止输入。请检查当前界面。', self.STEPS[:1] * 4))
 

@@ -88,6 +88,23 @@ class FreeSouvenirTests(TestCase):
         self.frame[976:1000, 1679:1699] = 28
         self.labels[(1660,955,1790,1019)] = ('F','确认')
 
+    def test_blank_hints(self):
+        self.labels.clear()
+        bottom = (560, 840, 1360, 1060)
+        for action, box, expected in (
+                (special.blank_overlay_action, bottom, special.BLANK_CONTINUE),
+                (special.event_continue, bottom, special.EVENT_CONTINUE),
+                (special.bonus_continue, (800, 850, 1120, 930), special.BONUS_CONTINUE)):
+            if action == special.bonus_continue:
+                self.labels[820, 255, 1100, 335] = ('Bonus',)
+            for hint in ('点击空白处关闭', '点击空自处关闭', '点击空白区域关闭', '点击空自区域关闭',
+                         '点击空白处继续', '点击空自处继续', '点击任意处关闭', '暴击率提升点击空自处关闭'):
+                self.labels[box] = (hint,)
+                self.assertEqual(action(self.frame, self.task), expected, (action, hint))
+            for hint in ('点击空自处查看', '点击空自处关闲', '点去空自处关闭', '点击空自外关闭', '点击空处关闭'):
+                self.labels[box] = (hint,)
+                self.assertIsNone(action(self.frame, self.task), (action, hint))
+
     def test_event_overlay_needs_dismiss_prompt_or_obtained_title(self):
         self.labels.clear()
         self.assertIsNone(special.event_continue(self.frame,self.task))
@@ -108,6 +125,11 @@ class FreeSouvenirTests(TestCase):
         self.labels[72,287,365,328] = ('交互后结算本局',)
         walk = ('走向退房离店','checkout_walk')
         self.assertEqual(read(),walk)
+        self.labels[72,287,365,328] = ('交互后结算本局','F')     # 「F 钩索」浮在右边
+        self.assertIsNone(read())
+        self.labels[72,287,231,328] = ('交互后结算本局',)
+        self.assertEqual(read(),walk)
+        self.labels[72,287,365,328] = ('交互后结算本局',)
         self.labels[920,540,970,585] = ('F',)
         self.labels[1050,537,1300,590] = ('领取',)              # 手边是别的东西：接着走，不按 F
         self.assertEqual(read(),walk)
@@ -126,16 +148,6 @@ class FreeSouvenirTests(TestCase):
                          ((730,952,861,1026),'领取'),((1050,952,1220,1026),'退出')):
             with patch.dict(self.labels,{key:(word,)}):
                 self.assertIsNone(read())
-
-    def test_phone_alignment_switches_to_strafe_and_rejects_multiple_icons(self):
-        self.labels[72,287,365,328] = ('与目标交互后进行随机事件',)
-        for x,w,expected in ((1022,31,'phone_right'),(810,31,'event_step'),(950,45,'phone_d'),
-                             (540,45,'phone_a'),(450,31,'phone_left')):
-            self.frame[:] = 0
-            self.frame[330:330+round(w*.8),x:x+w] = (230,198,175)
-            self.assertEqual(special.event_target(self.frame,self.task)[1],expected)
-        self.frame[330:355,995:1026] = (230,198,175)
-        self.assertIsNone(special.event_target(self.frame,self.task))
 
     def test_chef_choice_checks_both_rows_and_same_room(self):
         self.labels.update({(36,88,213,185):('7/8','进度'),(565,816,840,868):('地狱厨神',),
@@ -272,6 +284,18 @@ class FreeSouvenirTests(TestCase):
         self.assertEqual(special.pause_quit_action(self.frame, self.task), ('退出战斗', (210, 987)))
         with patch.dict(self.labels, {(100, 945, 360, 1020): ('返回',)}):
             self.assertIsNone(special.pause_quit_action(self.frame, self.task))
+
+    def test_pause_page_outside_the_hotel_has_no_keep_progress(self):
+        title, rows = (40, 40, 380, 160), (100, 600, 360, 1030)
+        for words, elsewhere in ((('继续', '重新挑战', '退出战斗'), True), (('继续', '保留进度', '退出战斗'), False),
+                                 (('继续', '保留进庋', '退出战斗'), False), ((), False)):    # 字还没出来、读错一个字都不算
+            with self.subTest(words):
+                self.labels.clear()
+                self.labels.update({title: ('暂停中',), rows: words})
+                self.assertIs(special.pause_elsewhere(self.frame, self.task), elsewhere)
+        self.labels[rows] = '继续',
+        self.labels[title] = '设置',
+        self.assertFalse(special.pause_elsewhere(self.frame, self.task))
 
     def test_abort_summary_exit_matches_only_left_exit(self):
         self.labels.clear()

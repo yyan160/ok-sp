@@ -5,6 +5,7 @@ ok-sp 在原 v0.0.1 工程上继续开发。自有代码版权归各权利人所
 ## 框架与参考
 
 - [silverpalace-auto](https://github.com/Gloaming02/silverpalace-auto/tree/cb9afc49b2a3a82a46810cbf821d21b014a68244)，Copyright (c) 2026 Gloaming02，[MIT 许可证原文](licenses/silverpalace-auto-MIT.txt)。复用红藤策略、识别与咖啡流程中的代码，详见[固定版本与移植说明](docs/silverpalace-auto.md)。不分发该项目的游戏素材。
+- [SilverPalaceGachaStats](https://github.com/Wrhyija1379/SilverPalaceGachaStats/tree/049cc7cf4e96c6500815b2819d40cd09cb2255a2)，Copyright (c) 2026 SilverPalaceGachaStats contributors，[MIT 许可证原文](licenses/SilverPalaceGachaStats-MIT.txt)。「抽卡总结」的合并和统计规则取自该项目的小程序版。
 - [ok-script](https://github.com/ok-oldking/ok-script) 3.0.26，Copyright (c) 2026 ok-oldking。适用 [ok-script 许可证原文](licenses/ok-script.txt)，包含 [Apache 2.0](licenses/Apache-2.0.txt)、Commons Clause 及附加条款。保留可见署名和上游链接，遵守有关出售框架、竞争性产品、合法授权及 Qt 组件的限制。本应用只在自身运行时适配窗口信息查询，不修改上游安装文件。
 - [ok-script-app](https://github.com/ok-oldking/ok-script-app) 用于核对入口、依赖和打包配置。ok-ap、ok-ww、March7thAssistant 和 ok-genshin-impact 仅作工程参考，详见[项目来源和许可说明](docs/daily.md)。未复制这些项目的源码、图标或识别素材。公开录像仅作人工观察，未获得再分发许可的画面不随包提供。
 - [PyAppify Python 包](https://github.com/ok-oldking/pyappify-python) 1.0.29 的构建元数据标为 MIT，随附 [MIT 条文](licenses/PyAppify-MIT.txt) 与出处。

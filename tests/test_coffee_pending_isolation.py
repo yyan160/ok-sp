@@ -59,19 +59,19 @@ class CoffeePendingIsolationTests(unittest.TestCase):
         # 3) 待核消息写清操作、状态、预期与文件路径（明确区别于日志）
         msg = coffee_scope.pending_message()
         self.assertIn('coffee:coffee_reward', msg)
-        self.assertIn('20 行程', msg)
+        self.assertIn('咖啡工坊领奖', msg)
         self.assertIn('免费刷关', msg)
         self.assertIn('清空日志无效', msg)
         self.assertIn(str(coffee_scope.path), msg)
 
-    def test_corrupt_or_non_coffee_record_never_migrates_and_still_blocks_global(self):
+    def test_corruption_blocks_all_but_vine_reward_only_blocks_paid_claims(self):
         self.root_path.write_text('{broken json', encoding='utf8')
         journal = ActionJournal(self.root_path, self.legacy_estate)
         self.assertTrue(journal.has_pending())
         with self.assertRaises(PendingOperationError):
             journal.assert_clear()
 
-        # 红藤 5 行程领奖记录不归咖啡作用域，仍受主记录保护
+        # 红藤和咖啡共用空闲行程。两者的记录分开，不能互相核销。
         vine_record = {
             'token': 'vine:vine_reward:1766000000001',
             'module_id': 'vine',
@@ -83,8 +83,10 @@ class CoffeePendingIsolationTests(unittest.TestCase):
             'uncertain': '红藤领奖未核验',
         }
         self.root_path.write_text(json.dumps(vine_record, ensure_ascii=False), encoding='utf8')
-        self.assertTrue(journal.has_pending())
-        self.assertFalse(journal.coffee_reward().has_pending())
+        self.assertFalse(journal.has_pending())
+        self.assertTrue(journal.coffee_reward().has_pending())
+        self.assertIn('daily-pending-vine.json', journal.coffee_reward().pending_message())
+        self.assertFalse(journal.coffee_reward().path.exists())
 
     def test_holding_old_coffee_pending_allows_free_campaign_but_still_locks_paid_claim(self):
         """持有旧 20 行程待核记录时：免费刷关与自动连关可继续；付费领奖即使见到入口/列表/新局也依然锁定。"""
@@ -190,7 +192,7 @@ class CoffeePendingIsolationTests(unittest.TestCase):
         with acquire_window_lease() as lease:
             with self.assertRaises(PendingOperationError) as err:
                 run_activity(paid_task, paid_native, lease, journal, 'coffee', coffee.Player, ())
-        self.assertIn('20 行程', str(err.exception))
+        self.assertIn('咖啡工坊领奖', str(err.exception))
         paid_native.click_client.assert_not_called()
         # 直接调用 claim_once 同样被锁定，绝不点击
         ready = coffee_reward.Reward('ready', 260, 20, (1298, 988), 0)
@@ -318,7 +320,7 @@ class VineSwitchesAndRoleFirstStageTests(unittest.TestCase):
                 self.config_type = {}
                 self.config_description = {}
 
-        with patch('src.tasks.ActivityTask.BaseTask.__init__', DummyBase.__init__), \
+        with patch('src.tasks.ActivityTask.BaseSPTask.__init__', DummyBase.__init__), \
                 patch('src.tasks.ActivityTask.icon', return_value=None):
             vt = VineTask()
             ct = CoffeeTask()

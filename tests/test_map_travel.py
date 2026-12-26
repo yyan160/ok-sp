@@ -124,6 +124,11 @@ class TravelAssistTests(unittest.TestCase):
             self.skipTest(f'需要 Windows 和 OK 运行库：{error}')
         self.module = AssistTask
 
+    def test_travel_keeps_assist_trigger_and_shared_page_checks(self):
+        from src.tasks.BaseSPTask import BaseSPTask
+        self.assertTrue(issubclass(self.module.TravelAssist, BaseSPTask))
+        self.assertIs(self.module.TravelAssist.run, self.module.Assist.run)
+
     def task(self, click):
         module, info = self.module, {}
         native = SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]), click_client=click, check=lambda: None)

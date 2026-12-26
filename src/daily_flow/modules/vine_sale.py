@@ -83,7 +83,7 @@ def execute_sale(task,native,lease,journal,read,guard,*,offer,index,held,all_off
         return read()
     def source():
         frame,hit=sample()
-        if not shop(hit) or stock(frame,task,'white') != stock_before or clues(frame,task)!=before:
+        if not shop(frame,hit) or stock(frame,task,'white') != stock_before or clues(frame,task)!=before:
             return None
         if not any(offer.matches(a) for a in all_offers(frame,task,hit,include_full=True)):
             return None
@@ -134,7 +134,7 @@ def execute_sale(task,native,lease,journal,read,guard,*,offer,index,held,all_off
         for _ in range(15):
             task.sleep(.20)
             frame,hit=sample()
-            paid=shop(hit) and stock(frame,task,'white')==(capacity-1,capacity) and clues(frame,task)==before+refund
+            paid=shop(frame,hit) and stock(frame,task,'white')==(capacity-1,capacity) and clues(frame,task)==before+refund
             hits=hits+1 if paid else 0
             if hits==2:
                 journal.confirm(token,plan.expected_effect)

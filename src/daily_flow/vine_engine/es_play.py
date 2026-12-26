@@ -13,8 +13,11 @@ N, K, FLOOR, MARGIN, Z = 256, 10, .5, .02, 2.0
 
 
 def choose(cards, st, need):
-    ref = planner.choose(cards, st, need)
     s = dict(st, enhanced=True)
+    saved = mc.last_stand(cards, s, need)
+    if saved:
+        return saved
+    ref = planner.choose(cards, st, need)
     plays, disc = s['plays'], s['disc']
     base = strat.plan(cards, s, need)
     if base[0] == 'play' and base[2]['分数'] >= need:

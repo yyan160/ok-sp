@@ -27,16 +27,16 @@ def step(frame, task, hit):
     from src.daily_flow.modules.vine import tutorial_title
     if tutorial_title(frame, task):
         return 'ready', None
-    hud = hit('hud_h', 310, 25, 365, 88, threshold=.80)
+    from src.daily_flow.modules.pc_ui import activity_hud
+    hud = activity_hud(frame, task, hit, .80)
     map_title = hit('vine_nav_map', 1320, 17, 1630, 110, threshold=.84)
     pin = hit('vine_nav_pin', 44, 215, 262, 305, threshold=.76)
     challenge = hit('vine_title', 56, 24, 318, 111, threshold=.82)
     if map_title or pin:
-        loc_ok = bool(hit('vine_nav_location', 1340, 107, 1664, 165))
-        if not loc_ok and callable(getattr(task, 'ocr', None)):
-            from src.daily_flow.ocr import read_region_words
-            loc_ok = read_region_words(frame, task, 1340, 107, 1664, 165) == ('爵区莫戈街临河区',)
-        if hud or challenge or not map_title or not pin or not loc_ok:
+        from src.daily_flow.ocr import PLACE_LINE, region_is
+        if hud or challenge or not map_title or not pin or not (
+                hit('vine_nav_location', 1340, 107, 1664, 165)
+                or region_is(frame, task, PLACE_LINE, '爵区莫戈街临河区')):
             return None
         point = hit('vine_nav_travel', *AREAS['travel'], threshold=.82)
         if (point and 1580 <= point[0] <= 1650 and 973 <= point[1] <= 1003

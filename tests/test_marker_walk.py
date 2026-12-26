@@ -3,11 +3,12 @@ from itertools import product
 from math import atan2, cos, degrees, radians, sin
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from src.daily_flow.key_runtime import hold_keys
 from src.daily_flow.modules import marker_walk as mw
 from src.daily_flow.modules.marker_walk import ARRIVED, LOOK, SIDE, STEP, STOP, TURN, WALK, Sight, Walker, walk_to
-from tests.marker_walk_sim import Case, cases, mirror, run
+from tests.marker_walk_sim import TURNED, Case, cases, mirror, rate_cases, run
 
 
 def sight(n, bearing=0., metres=60, every=.3, **more):
@@ -28,6 +29,30 @@ class Recorder(Walker):
 
 
 class SimulatedWalkTest(unittest.TestCase):
+    def test_first_overshoot_teaches_the_actual_step_even_across_north(self):
+        for gain in (4.2, 8.4, 9):
+            with self.subTest(gain=gain):
+                walker = Walker()
+                step = walker.decide(sight(1, 40)).step
+                after = mw.wrap(40-step*TURNED*gain)
+                walker.decide(sight(2, after))
+                self.assertTrue(walker.learned)
+                self.assertAlmostEqual(walker.gain, TURNED*gain)
+
+    def test_large_first_error_with_and_without_a_measurement(self):
+        for case in rate_cases():
+            for known in (False, True):
+                with self.subTest(case.name, known=known), patch.object(mw.turn_rate, 'TURN', mw.turn_rate.TurnRate()) as rate:
+                    if known:
+                        rate.learn(1000, 6.2*case.gain)
+                    walker = Walker()
+                    self.assertAlmostEqual(walker.gain, TURNED*(case.gain if known else 1))
+                    first = walker.decide(sight(1, 170))
+                    self.assertLessEqual(first.step*walker.gain, 20)
+                    result = run(case)
+                    self.assertTrue(result['arrived'], result['reason'])
+                    self.assertLess(result['left'], 4)
+
     def test_every_situation_ends_in_front_of_the_target_or_with_a_reason(self):
         for base in cases():
             for case in (base, mirror(base)):

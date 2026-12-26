@@ -1,10 +1,13 @@
 """红藤领取次数为零时，只识别左侧无消耗的跳过或退出，不发送输入。"""
+from dataclasses import dataclass, field, replace
 import re
 from unicodedata import normalize
 
 from src.daily_flow.ocr import read_region_words as _read
 
 QUANTITY, DESCRIPTION = (899, 574, 1026, 628), (748, 623, 1176, 669)
+FEE = (1140, 907, 1295, 957)
+SHARE_COST = 5      # 每份奖励消耗的空闲行程
 # 退出前整块复读的范围：标题下方到底部按钮。避开右上角行程余额、回合数和左下角 UID。
 PAGE = (300, 225, 1620, 1030)
 HEADING, HEADING_BOX = '获得道具', (883, 371, 1040, 456)
@@ -23,6 +26,38 @@ AMOUNT_TEXT = re.compile(r'[×xX+]?[1-9][0-9]{0,5}|[1-9][0-9]{0,2}(,[0-9]{3})+|[
 # 份数的分隔符，或数字与其他字符混在一起（2/15、2|15、3O、消耗缺字后的 :5）。
 SHARE_TEXT = re.compile(r'[/\\|:丨×+]|[0-9][^0-9]|[^0-9][0-9]')
 ROUND_TEXT = re.compile(r'回合[0-9]{1,2}/[0-9]{1,2}')
+
+
+@dataclass(frozen=True)
+class Preview:
+    """奖励预览读数：选中份数、可领总份数、标价。读不出的为 None。只供核对和说明，不授权点击。"""
+    selected: int | None
+    total: int | None
+    cost: int | None
+    unclear: bool = field(default=False, compare=False)     # 读数位置有文字，但不成为份数或标价
+
+    @property
+    def agrees(self):
+        """三项都读到，选中不超过总数，且标价等于选中份数的价格。"""
+        return (None not in (self.selected, self.total, self.cost)
+                and self.selected <= self.total and self.cost == self.selected*SHARE_COST)
+
+    def __str__(self):
+        shares = '份数未读出' if self.selected is None else f'已选 {self.selected}/{self.total} 份'
+        price = '标价未读出' if self.cost is None else f'标价 {self.cost} 点空闲行程'
+        text = f'{shares}、{price}'
+        if self.selected is not None and self.selected > self.total:
+            return text + '，选中份数超过总份数，读数有误'
+        if None not in (self.selected, self.cost) and not self.agrees:
+            return text + f'，与份数不一致，应为 {self.selected*SHARE_COST} 点'
+        return text
+
+
+def parse_preview(quantity, fee):
+    """quantity 为「选中/总数」，fee 为「消耗:点数」的 OCR 原文。整串不符即视为未读出。"""
+    shares = re.fullmatch(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})', quantity)
+    price = re.fullmatch(r'消耗[:：]([1-9][0-9]{0,3})', fee)
+    return Preview(*(map(int, shares.groups()) if shares else (None, None)), int(price[1]) if price else None)
 
 
 def _button_style(frame, x):
@@ -47,6 +82,31 @@ def _page_words(frame, task):
     words = task.ocr(frame=frame[:, :, :3], x=x/1920, y=y/1080, to_x=r/1920, to_y=b/1080, threshold=.75)
     return tuple((''.join(normalize('NFKC', w.name).split()),
                   (int(w.x), int(w.y), int(w.x+w.width)+1, int(w.y+w.height)+1)) for w in words or ())
+
+
+# 整页复读时，份数和标价旁边的按钮、图标可能被读成单个字符（－、＋、金币图标）。
+# 像数字或分隔符的字符（O、l、|、S 等）不在此列：它们可能是读错的数字，仍算读数的一部分。
+STRAY = re.compile(r'[^0-9/\\|:丨!OoQDIlSsBZzgqb消耗]')
+STRAY_GAP = 12      # 与最近的读数文字至少相隔这么多像素。同一个数字里的字距只有几像素
+
+
+def _reading(words, box):
+    """box 内的文字按从左到右拼接，去掉与读数明显分开的单个图标字符。"""
+    inside = [(text, rect) for text, rect in words if _inside(rect, box)]
+    kept = [rect for text, rect in inside if not STRAY.fullmatch(text)]
+    def apart(rect):
+        return all(max(rect[0]-k[2], k[0]-rect[2]) >= STRAY_GAP for k in kept)
+    return ''.join(text for text, rect in inside if not (STRAY.fullmatch(text) and apart(rect)))
+
+
+def page_preview(frame, task):
+    """整页不裁切地再读一次份数和标价，与局部放大的读数互相印证（#230）。局部裁切漏掉一位数字时这里读得出。"""
+    words = sorted(_page_words(frame, task), key=lambda w: w[1][0])
+    around = (QUANTITY[0]-30, QUANTITY[1]-10, QUANTITY[2]+30, QUANTITY[3]+10)
+    quantity, fee = (_reading(words, box) for box in (around, COST_STRIP))
+    page = parse_preview(quantity, fee)
+    # 「/15」「515」这样的残缺读数不能当作没读到：它可能正是与局部读数不同的证据。
+    return replace(page, unclear=bool(quantity and page.selected is None or fee and page.cost is None))
 
 
 def _inside(rect, box):
@@ -113,10 +173,11 @@ def _exit_block(frame, task):
     return None
 
 
-def result_action(frame, task, why=None):
+def result_action(frame, task, why=None, seen=None):
     """只返回 skip/exit。调用方须确认领取为零并用新帧复核后点击左按钮。
 
-    why 为列表时，按钮已是「退出」「重新挑战」却不能退出的原因会追加进去，只供提示。"""
+    why 为列表时，按钮已是「退出」「重新挑战」却不能退出的原因会追加进去；
+    seen 为列表时，按钮是「跳过」「领取奖励」的奖励预览读数会追加进去。都只供提示。"""
     if frame is None or frame.shape[:2] != (1080, 1920):
         return None
     # 避开标题上沿的金色装饰，防止 OCR 在「竞秘成功」前额外读出 D。
@@ -128,14 +189,15 @@ def result_action(frame, task, why=None):
     right = ''.join(_read(frame, task, 1123, 958, 1310, 1020))
     quantity = ''.join(_read(frame, task, *QUANTITY))
     description = ''.join(_read(frame, task, *DESCRIPTION))
-    cost = ''.join(_read(frame, task, 1140, 907, 1295, 957))
+    cost = ''.join(_read(frame, task, *FEE))
     right_style = _button_style(frame, 1055)
-    preview = re.fullmatch(r'([1-9][0-9]{0,2})/([1-9][0-9]{0,2})', quantity)
-    if (left == '跳过' and right == '领取奖励' and right_style == 'light'
-            and preview and int(preview[1]) <= int(preview[2])
-            and cost == f'消耗:{int(preview[1])*5}'
-            and '需要耗费空闲行程领取' in description):
-        return 'skip'
+    if left == '跳过' and right == '领取奖励':
+        # 跳过本身不消耗，但份数、标价和说明须互相印证，才能确认这就是奖励预览页。选中几份都一样。
+        preview = parse_preview(quantity, cost)
+        if seen is not None:
+            seen.append(preview)
+        if right_style == 'light' and preview.agrees and '需要耗费空闲行程领取' in description:
+            return 'skip'
     if left == '退出' and right == '重新挑战' and right_style == 'dark':
         block = '仍显示付费消耗' if cost else _exit_block(frame, task)
         if block is None:

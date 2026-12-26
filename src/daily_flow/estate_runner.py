@@ -47,6 +47,8 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
         return (observe(view, logs) if callable(observe) else view), boxes, logs
 
     action_count = verified_actions = mutating_dispatched = action_seq = 0
+    if live:
+        driver.journal = gateway.journal
     locked_actions: list[str] = []
     error = ''
     try:

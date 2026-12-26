@@ -376,6 +376,15 @@ class DefaultOffTests(RoamListCase):
                 self.assertEqual(result.status, status)
                 self.assertCoverage(result, paging.FINISHED)
 
+    def test_one_click_also_takes_finished_rows_below_the_list(self):
+        # 五行可领，只看得到三行；点一次全部领走，足迹比可见行合计多 40。
+        world = self.world([ready(f'可领{i}') for i in range(5)] + todos(3), total=0, sweep=9)
+        result = self.play(world)
+        self.assertEqual((world.clicks, world.total), (['可领0'], 100))
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 6))
+        self.assertIn('列表下方的任务也一起领了（足迹多 40）', result.note)
+        self.assertFalse(self.journal.has_pending())
+
     def test_claims_then_gap_is_unconfirmed(self):
         world = self.world([ready('可领', 20), *todos(3)], total=0)
         result = self.play(world)
@@ -455,6 +464,7 @@ class DefaultOffTests(RoamListCase):
 
     def test_default_path_matches_the_recorded_baseline(self):
         # 基线由 #171 合入前的 main（b6270ac）生成；只比较输入和结果，不比较说明文字。
+        # 只有序号 24 后来更新过：可见的最后一行可领，点一次连同看不到的下一行一起领走，原来停下，现在确认到账。
         # 有意改变漫游默认行为时，核对差异后在旧、新源码上各跑一次 random_run 再更新。
         golden = json.loads(Path(__file__).with_name('roam_list_golden.json').read_text(encoding='utf8'))
         self.assertEqual(len(golden), 80)
@@ -678,10 +688,16 @@ class PagingFlowTests(RoamListCase):
                 self.assertIn('footprint_claim', world.sent)         # 新亮起的 60 档随后领取
                 self.assertFalse(self.journal.has_pending())
 
-    def test_claim_that_also_finishes_unseen_rows_stays_pending(self):
-        # 乙还在画面外：足迹增加超过可见消失行的合计，沿用 #89 的严格核对，保留记录并停手。
+    def test_claim_that_also_finishes_unseen_rows(self):
+        # 甲是可见的最后一行，乙还在画面外：足迹比可见行合计多 10，停稳后确认。
         world = self.world([*todos(3), ready('可领甲', 10), ready('可领乙', 10), *todos(3, 4)], total=40,
                            done=(40, 20), sweep=2)
+        result = self.play(world)
+        self.assertEqual((world.clicks, world.total, result.verified_actions), (['可领甲'], 60, 2))
+        self.assertFalse(self.journal.has_pending())
+        # 甲下面还看得到不可领的行，就说不清多出来的从哪来：沿用 #89 的严格核对，保留记录并停手。
+        self.fresh()
+        world = self.world([ready('可领甲', 10), *todos(3), ready('可领乙', 10)], total=40, done=(40, 20), sweep=2)
         result = self.play(world)
         self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
         self.assertEqual(world.sent[-1], 'roam_claim')

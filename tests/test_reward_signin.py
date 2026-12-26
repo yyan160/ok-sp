@@ -322,6 +322,7 @@ class SigninRewardTests(unittest.TestCase):
         kit.icon = lambda name: name
         with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit,
                                       'ok.task.exceptions': errors}):
+            sys.modules.pop('src.tasks.BaseSPTask', None)
             file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
             spec = importlib.util.spec_from_file_location('test_daily_unified_signin', file)
             module = importlib.util.module_from_spec(spec)
@@ -331,7 +332,7 @@ class SigninRewardTests(unittest.TestCase):
         for config in (task.default_config, {**task.default_config, '活动签到': True}):
             task.config = config
             self.assertEqual([m.module_id for m in task.build_modules()],
-                             ['estate', 'mail', 'gift', 'roam', 'detective'])
+                             ['estate', 'estate_assist', 'mail', 'gift', 'roam', 'detective'])
 
     def test_missing_mail_anchor_still_classifies_signin(self):
         profile = Profile(

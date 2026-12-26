@@ -222,6 +222,7 @@ class ReadReasonTest(unittest.TestCase):
         self.frame = np.zeros((1080, 1920, 3), np.uint8)
         self.frame[977:1005, 1194:1242] = 220
         self.task = SimpleNamespace()
+        self.task.ocr = lambda **kwargs: ()      # 整页复读由各用例替换
         self.anchors = {'vine_items', 'vine_failed', 'vine_reward_claim', 'vine_reward_preview',
                         'vine_cost', 'vine_exit', 'vine_again'}
 
@@ -239,7 +240,7 @@ class ReadReasonTest(unittest.TestCase):
             value = read_reward(self.frame, self.task, self.hit, why=why)
         return value, why
 
-    TITLE = (880, 164, 1048, 234)
+    TITLE = (880, 175, 1048, 225)
     FEE = (1235, 906, 1380, 953)
     CLAIM = (1210, 957, 1402, 1020)
     AMOUNT = (908, 716, 1012, 770)
@@ -304,9 +305,10 @@ class ReadReasonTest(unittest.TestCase):
         fee = (1140, 907, 1295, 957)
         from src.daily_flow.modules import vine_skip
         for quantity, action, price, code in (
-                ('2/3', None, '消耗:10', 'price'),
-                # 多份预览本身即不符，标价暂缺也不当作可复读后按默认数量领取。
-                ('2/3', None, '', 'price'),
+                # 多份预览（#230）：份数与标价相符但页面其他证据不成立、标价不符、标价暂缺，都不领取。
+                ('2/3', None, '消耗:10', 'unstable'),
+                ('2/3', None, '消耗:15', 'price'),
+                ('2/3', None, '', 'price_missing'),
                 ('1/3', None, '消耗:15', 'price'),
                 ('1/3', None, '', 'price_missing'),
                 ('', None, '', 'price_missing'),
@@ -317,11 +319,13 @@ class ReadReasonTest(unittest.TestCase):
                                         fee: (price,) if price else ()})
                 self.assertIsNone(value)
                 self.assertEqual(why[-1:], [code])
-        with patch.object(vine_skip, 'result_action', return_value='skip'):
+        with patch.object(vine_skip, 'result_action', return_value='skip'), \
+                patch.object(vine_skip, 'page_preview', return_value=vine_skip.parse_preview('1/3', '消耗:5')):
             value, why = self.view({self.TITLE: ('竞秘成功',), slot: ('1/3',)})
-        self.assertEqual(value, Reward('ready', '竞秘成功', 240, (1330, 989)))
+        self.assertEqual(value, Reward('ready', '竞秘成功', 240, (1330, 989), total=3))
         self.assertEqual(why, [])
-        with patch.object(vine_skip, 'result_action', return_value='skip'):
+        with patch.object(vine_skip, 'result_action', return_value='skip'), \
+                patch.object(vine_skip, 'page_preview', return_value=vine_skip.parse_preview('1/3', '消耗:5')):
             value, why = self.view({self.TITLE: ('竞秘成功',), slot: ('1/3',)}, energy=3)
         self.assertIsNone(value)
         self.assertEqual(why[-1:], ['energy'])

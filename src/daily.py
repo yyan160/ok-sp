@@ -129,7 +129,7 @@ def _list_tasks(words, marks):
         band = [w for w in area if -.022 < row.y-w.y < .094]
         icons = [m for m in marks if -.022 < row.y-m.y < .094]
         bonus = [m[1] for w in band if .635 < w.x < .746 and
-                 (m := re.fullmatch(r'(?:足迹)?\+?(\d{1,3})', w.text))]
+                 (m := re.fullmatch(r'(?:足迹)?(?:-?\+)?(\d{1,3})', w.text))]  # 加号左边的花纹会读成横线
         badge = any(m.text == 'sp_points' and .63 < m.x < .75 for m in icons)
         if not names or (len(bonus) != 1 and not badge):
             continue

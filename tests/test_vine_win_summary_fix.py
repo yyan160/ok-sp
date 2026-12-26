@@ -9,6 +9,17 @@ from src.daily_flow.modules import vine
 
 
 class VineWinSummaryTitleRegressionTests(unittest.TestCase):
+    def test_summary_hint_without_template(self):
+        frame = SimpleNamespace(shape=(1080, 1920, 3))
+        seen = {'vine_summary_score': (734, 526), 'vine_summary_type': (1192, 525)}
+        words = {(880, 175, 1048, 225): '竞秘成功'}
+        with patch.object(vine, '_text', lambda f, t, box: words.get(box, '')):
+            for hint, click in (('点击空白处继续', (960, 1004)), ('点击空自处继续', (960, 1004)),
+                                ('点击空白处查看', None), ('点击空白处关闭', None)):
+                words[779, 975, 1139, 1045] = hint
+                state = vine.Player().step(frame, object(), lambda key, *a, **k: seen.get(key))
+                self.assertEqual(state.get('click'), click, hint)
+
     def test_win_summary_uses_tight_title_box_avoiding_gold_ornament_prefix_d(self):
         player = vine.Player()
         frame = SimpleNamespace(shape=(1080, 1920, 3))

@@ -187,7 +187,6 @@ class CallerNewFrameTests(unittest.TestCase):
 
     def test_back_in_world_needs_two_independent_frames(self):
         from src.daily_flow.modules import daily_training
-        from src.daily_flow.modules.reward_ui import HOME
         cached = game_frame()
         window = SimpleNamespace(hwnd=7)
         ex = Executor(lambda: cached)
@@ -197,14 +196,14 @@ class CallerNewFrameTests(unittest.TestCase):
         native = SimpleNamespace(hwnd_window=window, target=7, size=(1920, 1080), check=Mock())
         gateway = SimpleNamespace(journal=SimpleNamespace(assert_clear=Mock()), expired=lambda: False)
         with patch.object(daily_training, 'check_task_runtime'), \
-                patch.object(daily_training, 'read_pc', return_value=SimpleNamespace(page=HOME)) as read:
+                patch.object(task, 'in_world', return_value=True, create=True) as read:
             with self.assertRaisesRegex(RuntimeError, '重复画面对象'):
                 daily_training._back_in_world(task, native, SimpleNamespace(assert_valid=Mock()), gateway)
         self.assertEqual(read.call_count, 1)
         # 对照：每次独立采集（像素相同）时两帧确认照常完成。
         ex._capture = game_frame
         with patch.object(daily_training, 'check_task_runtime'), \
-                patch.object(daily_training, 'read_pc', return_value=SimpleNamespace(page=HOME)):
+                patch.object(task, 'in_world', return_value=True, create=True):
             self.assertTrue(daily_training._back_in_world(
                 task, native, SimpleNamespace(assert_valid=Mock()), gateway))
 

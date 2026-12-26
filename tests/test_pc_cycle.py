@@ -197,7 +197,7 @@ class PcCycleTests(unittest.TestCase):
             targets = (Target(other+'_tab',(797,64)),)
             if ready:
                 targets += (Target(kind+'_claim',(1404,989)),)
-            return page(kind,targets,('ready' if ready else 'done',17,200,12000,False,False,
+            return page(kind,targets,('ready' if ready else 'done',17,200,11200,False,False,
                                       'active_bulk' if ready else 'inactive_bulk'))
         track = screen(TRACK,True)
         result = self.run_screens(DetectiveModule,menu,track,screen(TASKS,True),screen(TASKS,False),
@@ -275,6 +275,27 @@ class PcCycleTests(unittest.TestCase):
         self.assertEqual(self.sent, ['roam_entry', ESC])
         self.assertIn('距 100 档还差 60', result.note)
 
+    def test_partial_roam_stays_on_confirmed_menu_for_next_module(self):
+        # 一键日常：足迹 40 已是正常的“部分完成”，但页面明确是主菜单。
+        # 保留主菜单交接，不再为了下一项先 Esc 回大世界重开菜单。
+        menu = page(MENU, (Target('roam_entry', (559, 481)),))
+        partial = page(ROAM, payload=(40, (), (), (40, 20)))
+        screens = iter((menu, partial, menu, self.home))
+        self.current = next(screens)
+        def send(key, _):
+            self.sent.append(key)
+            self.current = next(screens, self.current)
+        with WindowLeaseManager().acquire() as lease:
+            result = RoamModule(Profile(execution_scope=PC)).execute(
+                self.task, lease, self.gateway, SimpleNamespace(send=send), lambda: self.current,
+                keep_menu=True)
+        self.assertEqual(self.sent, ['roam_entry', ESC])
+        self.assertEqual(result.status, ModuleStatus.PARTIAL)
+        self.assertFalse(result.returned_home)
+        self.assertTrue(result.returned_menu)
+        self.assertIn('已回到主菜单，继续下一项', result.note)
+        self.assertFalse(self.journal.has_pending())
+
     def test_combined_claim_never_repeats_an_already_removed_row(self):
         menu = page(MENU, (Target('roam_entry', (559, 481)),))
         tier = (100, 80, 60, 40, 20)
@@ -320,14 +341,19 @@ class PcCycleTests(unittest.TestCase):
             with patch('src.daily_flow.modules.reward_cycle.RewardModule.run', simulate):
                 report = DailyOrchestrator(self.task, [roam, detective], self.gateway, config=config).run()
             self.assertEqual(report.overall_status, 'completed')
-            self.assertTrue(report.returned_home)
+            self.assertFalse(report.returned_home)
+            self.assertTrue(report.returned_menu)
+            self.assertIn('返回主界面 否（停在主菜单）', report.summary())
             self.assertFalse(report.pending)
-            self.assertEqual(report.modules[0].returned_menu, enabled)
-            self.assertEqual(report.modules[0].returned_home, not enabled)
+            self.assertTrue(report.modules[0].returned_menu)
+            self.assertFalse(report.modules[0].returned_home)
             self.assertEqual(report.verified_count, 3 if enabled else 1)
             steps = ['pass_entry', 'pass_tasks_tab', 'pass_tasks_claim', 'pass_track_tab',
                      'pass_track_claim', CLOSE, ESC] if enabled else []
-            self.assertEqual(self.sent, ['roam_entry', 'roam_tab', 'roam_claim', ESC, *steps, ESC])
+            self.assertEqual(self.sent, ['roam_entry', 'roam_tab', 'roam_claim', ESC, *steps])
+            if enabled:
+                self.assertTrue(report.modules[1].returned_menu)
+                self.assertFalse(report.modules[1].returned_home)
 
     def test_training_landing_switches_once_and_requires_roam(self):
         menu = page(MENU, (Target('roam_entry', (559, 481)),))

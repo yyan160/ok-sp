@@ -32,7 +32,7 @@ class _ReturnResume:
 
 
 def _read_estate(task, frame, threshold):
-    from src.tasks.EstateTask import read_estate
+    from src.estate_reader import read_estate  # OK 模板依赖仅在实读画面时加载
     return read_estate(task, frame, threshold)
 
 
@@ -130,7 +130,14 @@ class EstateModule:
     @staticmethod
     def _record(task, flow):
         # 脱敏诊断：阶段、拒绝分类和帧数，不含整帧、OCR 原文或个人信息。
-        text = getattr(flow, 'diagnosis', lambda: '')()
+        # 仅在进入后续核验失败时屏蔽入页阶段遗留拒绝，避免误导排查（#400）。
+        diag = getattr(flow, 'diagnosis', None)
+        if diag is None:
+            return
+        try:
+            text = diag(current_only=bool(getattr(flow, 'pending', None)))
+        except TypeError:
+            text = diag()
         if text:
             task.info_set('地产识别诊断', text)
             task.log_info('城市地产识别诊断：' + text)
@@ -141,7 +148,14 @@ class EstateModule:
             note = cycle.error or '存在未核验提交，停止领取，不重试。'
         elif cycle.error:
             status = ModuleStatus.PARTIAL if cycle.verified_actions else ModuleStatus.FAILED
-            diagnosis = getattr(flow, 'diagnosis', lambda: '')()
+            diag = getattr(flow, 'diagnosis', None)
+            if diag is None:
+                diagnosis = ''
+            else:
+                try:
+                    diagnosis = diag(current_only=True)
+                except TypeError:
+                    diagnosis = diag()
             note = cycle.error + ('；' + diagnosis if diagnosis else '')
         elif not flow.home:
             status = ModuleStatus.NOT_RETURNED

@@ -104,14 +104,15 @@ def read_roam(frame, task, hit):
         targets = (Target('footprint_claim', (328, ready[0][1])),)
     payload = (total, tuple((n, v) for n, v, _ in claims), tuple(v for v, _ in ready), tuple(done))
     marks = [Word('sp_claim', x/1920, y/1080) for _, _, (x, y) in claims]
+    listing = tuple(_list_tasks(rows, marks))
     if len(done) == len(TIERS):
         # 五档均已勾选时仍可能有任务可领。保留同帧可见行，核对领取后列表的变化。
-        payload += (tuple(_list_tasks(rows, marks)),)
-    if roam_paging.SCROLL_ENABLED:  # 可见行只供翻页核对，不进入 payload（#169）
-        view = page(ROAM, targets + roam_paging.scroll_targets(), payload)
-        return roam_paging.RoamView(view.page, view.targets, payload, tuple(_list_tasks(rows, marks)),
-                                    _rows_all_read(rows, marks))
-    return page(ROAM, targets, payload)
+        payload += (listing,)
+    if roam_paging.SCROLL_ENABLED:
+        targets += roam_paging.scroll_targets()
+    view = page(ROAM, targets, payload)
+    # 可见行另外带上，不算进读数：供翻页核对（#169），也用来判断列表下方是否可能还有可领的行。
+    return roam_paging.RoamView(view.page, view.targets, payload, listing, _rows_all_read(rows, marks))
 
 
 def _full_receipt(before, after):
@@ -136,6 +137,7 @@ def _full_receipt(before, after):
 
 # 领取后核验的证据分类（#89）。只记数量、差额和原因，不记任务名、画面或识别文字。
 ARRIVED = 'arrived'
+SWEPT = 'swept'
 REASONS = {
     'unknown': '未识别页面',
     'overlay': '奖励弹层',
@@ -148,6 +150,7 @@ REASONS = {
     'not_increased': '目标行已消失但足迹未增加',
     'counting': '足迹增加未达已消失行合计，可能仍在计数动画',
     'excess': '足迹增加超过已消失行合计',
+    SWEPT: '足迹多于已消失行合计，等数字停稳',
     'full': '足迹已满，列表变化未确认',
     'list': '领取礼盒后足迹或任务列表变化',
     'gift': '目标礼盒仍可领或未勾选',
@@ -161,8 +164,14 @@ def _tiers_legal(total, gifts, done):
     return not gifts & done and gifts | done == {t for t in TIERS if t <= total}
 
 
+def _more_below(view):
+    """最下面一行完整的任务也可领：可领的行排在最前，列表下方可能还有看不到的可领行。"""
+    listing = getattr(view, 'listing', ())
+    return bool(listing) and view.all_read and listing[-1].state == READY
+
+
 def receipt_evidence(before, after):
-    """领取后单帧证据：返回 (原因代码, 差额说明)。只有 ARRIVED 可作为到账依据。"""
+    """领取后单帧证据：返回 (原因代码, 差额说明)。只有 ARRIVED 可直接作为到账依据；SWEPT 还要等足迹停稳，见 Arrival。"""
     if after.page != ROAM:
         return ('unknown' if after.page == UNKNOWN else 'overlay' if after.page == OVERLAY
                 else 'other'), ''
@@ -194,11 +203,12 @@ def receipt_evidence(before, after):
             return 'not_increased', detail
         if new_total < total + expected:
             return ('counting' if new_total > total else 'not_increased'), detail
+        legal = set(done) == set(new_done) and set(gifts) <= set(new_gifts)
         if new_total > total + expected:
-            return 'excess', detail
-        if set(done) != set(new_done) or not set(gifts) <= set(new_gifts):
-            return 'tier', detail
-        return ARRIVED, detail
+            # 点一次会领走全部已完成的任务，看不到的行也在内；每行奖励都是 10 的倍数。
+            swept = legal and not new_rows and _more_below(before) and (new_total-total-expected) % 10 == 0
+            return (SWEPT if swept else 'excess'), detail
+        return (ARRIVED if legal else 'tier'), detail
     if not gifts:
         return 'unchanged', detail
     if new_rows or total != new_total:
@@ -209,6 +219,28 @@ def receipt_evidence(before, after):
             and set(new_gifts) | set(new_done) == set(gifts) | set(done)):
         return ARRIVED, detail
     return 'tier', detail
+
+
+# 足迹数字每秒加 50，中途不停顿（录像里 4K 三次、1080p 一次，+50 到 +190）。同一读数保持这么久才算数完。
+SETTLED_SECONDS = 1.5
+
+
+class Arrival:
+    """一笔领取是否到账。连同看不到的行一起领取时，合计无从核对，
+    足迹还须保持 SETTLED_SECONDS 不变，数到一半的读数不能当作结果。"""
+
+    def __init__(self, before, clock):
+        self.before, self.clock = before, clock
+        self.total = self.since = None
+
+    def __call__(self, view):
+        code, _ = receipt_evidence(self.before, view)
+        if code != SWEPT:
+            self.total = None
+            return code == ARRIVED
+        if view.payload[0] != self.total:
+            self.total, self.since = view.payload[0], self.clock()
+        return self.clock() - self.since >= SETTLED_SECONDS
 
 
 # 回执两帧比较时，下一目标允许的最大位移（像素，1920x1080 归一化坐标，横纵分别计）。
@@ -241,12 +273,13 @@ def recheck_reason(before, views):
     codes = [receipt_evidence(before, v)[0] for v in views]
     if 'unchanged' in codes:
         return '画面回到领取前读数'
-    pairs = [(a, b) for a, b, x, y in zip(views, views[1:], codes, codes[1:]) if x == y == ARRIVED and a != b]
+    received = ARRIVED, SWEPT
+    pairs = [(a, b) for a, b, x, y in zip(views, views[1:], codes, codes[1:]) if x == y and x in received and a != b]
     if any(a.payload != b.payload for a, b in pairs):
         return '读数变化，未连续两帧一致'
     if pairs:
         return '下一目标位置未连续两帧一致'
-    other = [c for v, c in zip(views, codes) if v.page == ROAM and c != ARRIVED]
+    other = [c for v, c in zip(views, codes) if v.page == ROAM and c not in received]
     if other:
         return f'读数不再符合到账条件（{REASONS[other[-1]]}）'
     return '未取得两帧完全一致且符合到账条件的新画面'
@@ -325,4 +358,5 @@ class RoamModule(RewardModule):
     @staticmethod
     def verified(before, after):
         # 足迹增量等于已消失行合计、目标行已消失、礼盒档位合法；足迹已满时走列表变化分支。
+        # 连同看不到的行一起领取的，还要看足迹是否停稳，见 Arrival。
         return receipt_evidence(before, after)[0] == ARRIVED

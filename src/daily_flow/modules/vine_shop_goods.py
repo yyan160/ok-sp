@@ -50,7 +50,7 @@ def _category(frame, x, y):
 
 def read_offers(frame, task, hit, clues, *, include_full=False):
     from src.daily_flow.modules.vine_shop import Offer, _shop
-    if (frame is None or frame.shape[:2] != (1080, 1920) or not _shop(hit)
+    if (frame is None or frame.shape[:2] != (1080, 1920) or not _shop(frame, hit)
             or type(clues) is not int or clues < 1):
         return ()
     offers = []

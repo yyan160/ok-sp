@@ -308,6 +308,8 @@ class HotelSmartSouvenirAndFlowIntegrationTests(unittest.TestCase):
             patch.object(hotel, 'FrameGate', return_value=SimpleNamespace(accept=lambda f, *a, **kw: f)),
             patch.object(hotel, 'monotonic', side_effect=lambda: now[0]),
             patch.object(hotel, 'check_key_runtime'),
+            patch.object(hotel.hotel_fight, 'RoomPlayer', return_value=SimpleNamespace(step=lambda *a: {'page': 'unknown'})),
+            patch.object(hotel.fight_icon, 'visible', return_value=False),
             patch.object(hotel.hotel_roster, 'roster_action', side_effect=lambda f, *a, **kw: decisions.get(f[0])),
             patch.object(hotel.hotel_entry, 'entry_action', return_value=None),
             patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda f, *a: f[1:]),

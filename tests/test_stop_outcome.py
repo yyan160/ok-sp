@@ -35,7 +35,8 @@ FORBIDDEN = ('清空日志', '清日志', '删除', '重装', '重新运行', '�
 SECRETS = ('C:\\Users\\Some One\\x', 'UID：12345 6789', '昵称：夜航星', '识别到：亲爱的玩家您好')
 LEAKS = ('Some One', '12345', '6789', '夜航星', '亲爱的')
 CHECK_FIRST = '先在游戏内核对'
-STUBS = ('src.tasks.CombatTask', 'src.tasks.HotelTask', 'src.tasks.TrainingTask', 'src.tasks.ActivityTask')
+STUBS = ('src.tasks.BaseSPTask', 'src.tasks.CombatTask', 'src.tasks.HotelTask', 'src.tasks.TrainingTask', 'src.tasks.ActivityTask',
+         'src.tasks.StreetHuntTask')
 
 
 class TaskDisabledException(Exception):
@@ -77,6 +78,8 @@ class RunCase(unittest.TestCase):
         kit.icon = lambda name: name
         errors.TaskDisabledException = TaskDisabledException
         modules = {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task': ModuleType('ok.task'), 'ok.task.exceptions': errors}
+        # 任务文件还会挂在 src.tasks 上。只还原 sys.modules，别的测试用 from src.tasks import 仍会拿到替身。
+        self.enterContext(patch.dict(vars(importlib.import_module('src.tasks'))))
         self.enterContext(patch.dict(sys.modules, modules))
         for name in STUBS:
             sys.modules.pop(name, None)
@@ -123,6 +126,51 @@ class RunCase(unittest.TestCase):
         routes = repr(self.shown) + repr(task.logs) + str(task.info.get('结果'))
         for leak in LEAKS:
             self.assertNotIn(leak, routes)
+
+
+class PendingStartTests(RunCase):
+    def test_paid_task_and_stop_notice_name_the_same_file_before_input(self):
+        for name, mode, option, target in (
+                ('HotelTask', 'hotel', '自动领取宝箱奖励', '双倍领取'),
+                ('StreetHuntTask', 'street', '领取次数', 'street_claim'),
+                ('ActivityTask', 'vine', '领取次数', 'vine_claim')):
+            with self.subTest(name):
+                journal = self.journal.for_module(mode)
+                journal.begin(ActionPlan(mode, mode + '_reward', 'result', target, '核对奖励'))
+                self.journal.path.write_text('{', encoding='utf8')
+                task = self.make(name, 'VineTask' if mode == 'vine' else name)
+                self.bind(task, NS(hwnd_window=self.window), NS())
+                task.executor.interaction.foreground_input = lambda: self.fail('受阻时不应取得输入驱动')
+                for enabled, expected in ((True, journal.path), (False, self.journal.path)):
+                    task.config[option] = enabled if mode == 'hotel' else int(enabled)
+                    line = self.finish(task, PendingOperationError)
+                    self.assertIn('未提交', line)
+                    self.assertIn(expected.name, str(self.error))
+                    self.assertTrue(self.shown[-1].prompted)
+                    self.assertEqual(self.shown[-1].record, expected.name)
+                    self.assertIn(expected.name, self.shown[-1].detail)
+                self.journal.path.unlink()
+                journal.path.unlink()
+
+    def test_two_other_records_do_not_pick_one_for_the_player(self):
+        run = stop_outcome.Run.begin(self.journal)
+        self.journal.for_module('mail').begin(ActionPlan('mail', 'mail-1', 'reward_mail', 'mail_all', '领邮件'))
+        self.journal.for_module('gift').begin(ActionPlan('gift', 'gift_give', 'gift', 'gift_submit', '送礼'))
+        result = stop_outcome.combat_result('战斗', '已识别目标完成，已停止单场任务', {}, run)
+        self.assertIn('邮件', result.also)
+        self.assertIn('每日送礼', result.also)
+        self.assertIsNone(result.record)
+
+    def test_new_damaged_file_does_not_replace_the_tasks_own_record(self):
+        run = stop_outcome.Run.begin(self.journal)
+        hotel = self.journal.for_module('hotel')
+        hotel.begin(ActionPlan('hotel', 'hotel_reward', 'result', '双倍领取', '核对精力'))
+        self.journal.path.write_text('{', encoding='utf8')
+        self.journal.coffee_reward().path.write_text('{', encoding='utf8')
+        result = stop_outcome.hotel_result('旅馆', PendingOperationError(hotel.pending_message()), {}, run)
+        self.assertEqual(result.record, hotel.path.name)
+        self.assertIn('日常操作记录', result.also)
+        self.assertIn('咖啡工坊', result.also)
 
 
 class CombatTests(RunCase):
@@ -377,10 +425,10 @@ class CombatTests(RunCase):
 
 
 class HotelTests(RunCase):
-    def stay(self, scenes, error=None, info=None, **options):
+    def stay(self, scenes, error=None, info=None, settings=None, **options):
         """用 tests/test_hotel_flow.py 的画面替身，但从 HotelTask.run 进入真实 run_hotel。"""
         real = hotel.run_hotel
-        task = self.task = self.make('HotelTask')
+        task = self.task = self.make('HotelTask', **(settings or {}))
         case = hotels.HotelFlowTests()
 
         def run(double, native, lease, journal):
@@ -423,6 +471,15 @@ class HotelTests(RunCase):
         with patch.object(importlib.import_module('src.tasks.HotelTask'), 'run_hotel', run):
             return self.finish(task, type(value) if isinstance(value, BaseException) else None)
 
+    def test_chest_search_result_keeps_the_actual_ending(self):
+        for note, ending, kind in (
+                ('未找到宝箱，继续走门', '保留进度重进超时，已停止输入。', '等待超时'),
+                ('未找到宝箱，继续退房', '已点击退房结算页退出，未操作奖励或重新挑战。', '已结束')):
+            with self.subTest(note):
+                line = self.outcome(ending, {'旅馆奖励': note})
+                self.assertIn(f'{kind}：{note}。{ending.rstrip("。")}', line)
+                self.assertNotIn('已领取', line)
+
     def test_each_known_ending(self):
         cases = [
             ('已点击退房结算页退出，未操作奖励或重新挑战。', '已结束'), ('旅馆战斗失败，未终止结算或重新挑战', '已结束'),
@@ -432,7 +489,10 @@ class HotelTests(RunCase):
             ('已点击登记入住，未核实房间进度，未重复提交。', '等待超时'),
             ('已尝试进入希尔伯特旅馆（重试 3/3），未核实加载完成或旅馆大厅，已停止按键。', '等待超时'),
             ('当前显示难度 II，与目标难度 III 不符，已停止。', '识别冲突'), ('房号或总数与已确认进度不符，未继续输入。', '识别冲突'),
-            ('未确认辉煌岁月难度 III。请从旅馆大厅或显示房间进度和难度的页面启动。', '页面未识别'),
+            ('续订后应在 2/12 或 3/12，实际房号为 4/12，已停止输入。', '识别冲突'),
+            ('未确认旅馆难度 III。请从旅馆大厅或显示房间进度和难度的页面启动。', '页面未识别'),
+            ('点了几次「摩登时代层级」都没有打开。请先在游戏里点一下，看看是不是还没解锁。', '运行停止'),
+            ('保留的是「窃语与秘辛」的进度，打开的却是「摩登时代」，没有续订。', '识别冲突'),
             ('难度 III 还没有配队，「旅馆自动选人」又是关着的。', '未提交'),
             ('未找到旅馆的新提示。', '原因未确定'), (RuntimeError('旅馆任务达到总超时'), '等待超时'),
             ('已点击退房结算页退出，住宿激励已领取 2 次，未重新挑战。', '已结束'),
@@ -440,12 +500,14 @@ class HotelTests(RunCase):
             ('住宿激励的倍率、费用或精力没有核对上，未领取，请手动处理', '未提交'),
             ('点领取前弹窗、费用或精力一直在变，没有点击，未领取，请手动处理', '未提交'),
             ('精力 19 不够单倍领取的 60，未领取住宿激励', '未提交'),
-            ('没有走到开启战斗的沙漏旁，已停在本局。', '运行停止'),
+            ('没有走到开启战斗的沙漏旁，已停在本局。', '运行停止'), ('没有走到随机事件旁，已停在本局。', '运行停止'),
             ('没有走到住宿激励宝箱旁，未领奖，已停在本局。', '运行停止'), ('没有走到退房离店旁，已停在末房。', '运行停止'),
             ('换了几个地方环视，都没看到门标，已停下', '页面未识别'), ('走向门超过 60 秒，已停下', '等待超时'),
             ('几次走过门口仍在原来的房间，已停下。', '运行停止'), ('在门口试了几次都没走进去，已停下', '运行停止'),
             ('绕了 15 次仍被挡住，离门还有 6 米，已停下', '运行停止'),
-            ('已点击退出结算，未确认回到旅馆或大世界，本局不计入完成。', '等待超时')]
+            ('已点击退出结算，未确认回到旅馆或大世界，本局不计入完成。', '等待超时'),
+            ('选牌页没有进展，已停止输入。', '等待超时'),
+            (hotel.TAKEN_OVER, '手动接管')]
         for value, kind in cases:
             with self.subTest(str(value)[:24]):
                 self.assertIn(f'｜{kind}：', self.outcome(value))
@@ -471,7 +533,63 @@ class HotelTests(RunCase):
                 with patch.object(module, 'run_hotel', run):
                     line = self.finish(task)
                 self.assertEqual(len(played), 3 if done else 1)
+                self.assertEqual([r.collect_free for r in played], [False, False, True] if done else [False])
                 self.assertIn('已完成 3/3 轮旅馆' if done else '没有走到住宿激励宝箱旁', line)
+                self.assertEqual('停在第 1/3 轮' in line, not done)
+                self.assertEqual('无需操作' in line, done)
+
+    def test_a_stay_joined_after_its_last_fight_is_followed_by_the_next(self):
+        """末房早就打完才接手：没有要领的宝箱，退房后第 2 轮照样登记入住。末房是自己打的、没领到宝箱，仍停在第 1 轮。"""
+        scene, special, last = hotels.scene, hotel.hotel_special, (12, 12)
+        after = [scene('unknown'), scene('register'), scene('unknown'), scene('start', (1, 10), 'I'), scene('paid')]
+        for name, pages, lap in (('从末房接手', [scene('check', last, 'I'), scene('end')], '2/2'),
+                                 ('从退房结算页接手', [scene('end')], '2/2'),
+                                 ('末房是自己打的', [scene('start', last, 'I'), scene('battle'), scene('end')], '1/2')):
+            with self.subTest(name), \
+                 patch.object(special, 'checkout_prompt', side_effect=lambda f, *a: f[0] == 'check'), \
+                 patch.object(special, 'checkout_action', side_effect=lambda f, *a, **k: f[0] == 'check' and ('退房离店', 'f')), \
+                 patch.object(special, 'summary_exit', side_effect=lambda f, *a: f[0] == 'end' and special.SUMMARY_EXIT):
+                self.stay(pages + after, settings={'刷取次数': 2, special.CFG_CLAIM_REWARD: True, '领取旅馆免费奖励': False})
+                self.assertEqual(self.task.info['旅馆轮次'], lap)
+
+    def test_rounds_left_are_named_with_what_to_do(self):
+        for value, advice in (('旅馆战斗失败，未终止结算或重新挑战', '重新启动'), ('住宿中止，不视为通关，未退出或重新挑战', '重新启动'),
+                              ('已点击退房结算页退出，未操作奖励或重新挑战。', '重新启动'),
+                              ('四层速刷完成：精力 11 不够单倍领取的 60，未领取住宿激励，已退出结算页。', '补充精力'),
+                              (RuntimeError('旅馆任务达到总超时'), '总超时（秒）')):
+            with self.subTest(str(value)[:12]):
+                task = self.task = self.make('HotelTask', 刷取次数=3)
+                self.bind(task, NS(hwnd_window=self.window), NS())
+
+                def run(*args):
+                    if isinstance(value, BaseException):
+                        raise value
+                    return value
+                with patch.object(importlib.import_module('src.tasks.HotelTask'), 'run_hotel', run):
+                    line = self.finish(task, RuntimeError if isinstance(value, BaseException) else None)
+                self.assertIn('（停在第 1/3 轮）', line)
+                self.assertIn(advice, line.partition('｜建议：')[2])
+
+    def test_a_single_round_names_the_setting_for_more(self):
+        for value in ('已点击退房结算页退出，未操作奖励或重新挑战。', '已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。',
+                      '四层速刷完成：已按设置处理奖励，已退出。', '旅馆已完成，免费奖励已领取。已点击退房结算页退出，未操作奖励或重新挑战。'):
+            with self.subTest(value[:12]):
+                self.assertIn('（刷取次数 1，已打完 1 轮）｜建议：想连着刷几局，在高级设置调大「刷取次数」',
+                              self.outcome(value))
+        self.assertIn('1 只刷一轮', self.task.config_description['刷取次数'])
+
+    def test_hotel_free_rewards_off(self):
+        task = self.task = self.make('HotelTask', **{'领取旅馆免费奖励': False})
+        self.bind(task, NS(hwnd_window=self.window), NS())
+
+        def run(task, native, lease, journal, receipt):
+            self.assertFalse(receipt.collect_free)
+            receipt.left = True
+            receipt.won.add((12, 12))
+            receipt.skipped.add((12, 12))
+            return '已点击退房结算页退出，未操作奖励或重新挑战。'
+        with patch.object(importlib.import_module('src.tasks.HotelTask'), 'run_hotel', run):
+            self.assertIn('已结束', self.finish(task))
 
     def test_unclear_reward_names_the_record_and_never_starts_another_round(self):
         from src.daily_flow.modules import hotel_reward
@@ -482,6 +600,7 @@ class HotelTests(RunCase):
         task.sleep = lambda n: None
 
         def run(task, native, lease, journal, receipt):
+            task.info['旅馆奖励'] = '未找到宝箱，继续走门'
             return hotel_reward.claim_once(task, native, journal, lambda: None, lambda: None)
         with patch.object(module, 'run_hotel', run), \
              patch.object(hotel_reward, 'read_offer', return_value=hotel_reward.Offer(79, 60, (1007, 760))), \
@@ -490,7 +609,8 @@ class HotelTests(RunCase):
         self.assertEqual(len(clicks), 1)
         self.assertIn('住宿激励', line)
         self.assertIn('领奖已点击，未核验结果', line)
-        self.assertEqual(self.shown[-1].record, 'daily-pending.json')
+        self.assertNotIn('继续走门', line)
+        self.assertEqual(self.shown[-1].record, 'daily-pending-hotel.json')
 
     def test_claim_that_was_not_clicked_is_not_reported_later(self):
         """按下前弹窗变了，记录已撤回；接着因别的原因停下，不能说还有一笔领奖没核对。"""
@@ -563,13 +683,52 @@ class TrainingSingleTests(Training):
         self.assertIn('｜已结束：', line)
         self.assertIn('低于预留 45', line)
 
+    def test_fewer_rounds_than_wanted_names_the_setting_to_change(self):
+        cases = (('预算用完', dict(), {tr.RUNS: 3, tr.BUDGET: 60}, '2/3', tr.BUDGET),
+                 ('精力不够', dict(energy=60), {tr.RUNS: 3, tr.BUDGET: 90}, '2/3', '精力不够就等恢复'),
+                 ('留够预留', dict(energy=100), {tr.RUNS: 3, tr.BUDGET: 90, tr.RESERVE: 45}, '1/3', tr.RESERVE),
+                 ('一场都没打', dict(energy=60), {tr.RUNS: 3, tr.BUDGET: 90, tr.RESERVE: 45}, '0/3', tr.RESERVE),
+                 ('只填了预算', dict(), {tr.BUDGET: 240}, '1/1', tr.RUNS))
+        for name, options, config, done, setting in cases:
+            with self.subTest(name):
+                line = self.enter(self.play(**options), **config)
+                self.assertIn(f'已核验 {done} 场', line)
+                self.assertIn(setting, line)
+                self.assertNotIn('无需操作', line)
+                self.assertTrue(setting in self.task.config or '精力' in setting)
+        self.assertEqual(self.shown, [])
+
+    def test_all_wanted_rounds_need_nothing_more(self):
+        self.assertIn('｜建议：无需操作', self.enter(self.play(), **{tr.RUNS: 2, tr.BUDGET: 60}))
+
+    def test_a_single_round_names_both_settings_for_more(self):
+        for config in ({}, {tr.BUDGET: 30}):
+            with self.subTest(config):
+                line = self.enter(self.play(), **config)
+                self.assertIn(f'｜建议：想多打几场，在高级设置调大「{tr.RUNS}」，并填写「{tr.BUDGET}」', line)
+
+    def test_a_fight_taken_over_says_how_to_get_the_reward(self):
+        for allow in (True, False):
+            with self.subTest(允许消耗精力=allow):
+                game = self.play()
+                game.state = Scene('battle')
+                line = self.enter(game, **{tr.ALLOW: allow, tr.RUNS: 3, tr.BUDGET: 90})
+                self.assertIn(f'打开「{tr.ALLOW}」，从大世界启动', line)
+                self.assertEqual(game.claims, {})
+
+    def test_time_limit_covers_the_whole_run_and_says_so(self):
+        self.enter(self.play())
+        about = self.task.config_description['总超时（秒）']
+        self.assertIn('整轮合计', about)
+        self.assertLessEqual(len(about), 36)
+
     def test_unconfirmed_claim_is_submitted_only_after_the_click_returned(self):
         line = self.enter(self.play(unclear=(A, 1)), RuntimeError)
         self.assertEqual(self.game.claims, {A: 1})
         self.assertIn('自动历练 · 第 1 场领奖｜已提交待核验：', line)
         self.assertIn(CHECK_FIRST, line)
-        self.assertEqual(self.shown[0].record, 'daily-pending.json')
-        self.assertTrue(self.journal.has_pending())
+        self.assertEqual(self.shown[0].record, 'daily-pending-training.json')
+        self.assertTrue(self.journal.for_module('training').has_pending())
 
     def test_claim_interrupted_during_the_click_is_unclear(self):
         def hook(game, name):
@@ -583,7 +742,7 @@ class TrainingSingleTests(Training):
     def test_claim_stays_doubtful_when_its_record_vanishes(self):
         def hook(game, name):
             if name == 'training_confirm':
-                self.journal.path.unlink()
+                self.journal.for_module('training').path.unlink()
                 raise blocked('点击位置被遮挡，未点击。')
         line = self.enter(self.play(hook=hook), PendingOperationError)
         self.assertIn('｜提交结果不明：', line)
@@ -606,7 +765,7 @@ class TrainingSingleTests(Training):
         self.assertIn('续战｜', line)
         self.assertNotIn('｜未提交', line)
         self.assertIn('已核验 1/2 场', line)
-        self.assertEqual(self.shown[0].record, 'daily-pending.json')
+        self.assertEqual(self.shown[0].record, 'daily-pending-training.json')
 
     def test_refusals_before_any_input_are_not_submitted(self):
         line = self.enter(self.play(), **{tr.BUDGET: 20, tr.RUNS: 3})
@@ -731,12 +890,25 @@ class TrainingQueueTests(Training):
             rows = [row for row in detail.split('\n') if row.startswith(f'{index}. ')]
             self.assertEqual(len(rows), 1, detail)
             self.assertIn(f'·{target}：{kind}', rows[0])
-        self.assertEqual(self.shown[0].record, 'daily-pending.json')
+        self.assertEqual(self.shown[0].record, 'daily-pending-training.json')
 
     def test_user_budget_is_a_normal_end(self):
         line = self.queue([(A, 2), (B, 2)], budget=60)
         self.assertIn('｜已核验：', line)
         self.assertIn('第 2 项起未开始', line)
+        self.assertEqual(self.shown, [])
+
+    def test_a_queue_cut_short_names_the_setting_to_change(self):
+        cases = (('下一项的预算不够', [(A, 2), (B, 2)], 60, {}, {}, '2/4', tr.BUDGET),
+                 ('打到一半预算不够', [(A, 2), (B, 2)], 90, {}, {}, '3/4', tr.BUDGET),
+                 ('下一项的精力不够', [(A, 1), (B, 1)], 60, dict(energy=50), {}, '1/2', '等精力恢复或补充精力'),
+                 ('留够预留', [(A, 3)], 90, dict(energy=100), {tr.RESERVE: 45}, '1/3', tr.RESERVE))
+        for name, items, budget, options, config, done, setting in cases:
+            with self.subTest(name):
+                line = self.queue(items, self.play(**options), budget=budget, **config)
+                self.assertIn(f'已核验 {done} 场', line)
+                self.assertIn(setting, line)
+                self.assertNotIn('无需操作', line)
         self.assertEqual(self.shown, [])
 
     def test_halting_item_is_named_after_a_skip(self):
@@ -869,10 +1041,10 @@ class VineTests(RunCase):
 
         def player():
             made = campaigns.vine.Player()
-            made.step = lambda *a: next(stream, self.done)
+            made.step = campaigns.CampaignTests.follow(self, stream)
             return made
 
-        def read(frame, task, hit, *, why=None):
+        def read(frame, task, hit, *, why=None, **_):
             value = next(values, None)
             if isinstance(value, str):
                 if why is not None:
@@ -901,7 +1073,7 @@ class VineTests(RunCase):
         self.assertIn('红藤秘弈 · 本轮结束｜已核验：', line)
         self.assertEqual(self.shown, [])
         line = self.claim(['price'])
-        self.assertIn('｜未提交：标价或份数与单笔 5 点不符', line)
+        self.assertIn('｜未提交：标价与份数不符，每份 5 点', line)
         self.assertIn('已核验领取 0/1', line)
         line = self.claim([before]*4 + [None]*30, vine_reward.RewardUncertain)
         self.assertIn('红藤秘弈 · 结算领奖｜已提交待核验：', line)
@@ -921,11 +1093,11 @@ class VineTests(RunCase):
         line = self.claim([before]*4, vine_reward.RewardUncertain)
         self.assertIn('｜提交结果不明：', line)
         self.assertIn('首次原因：窗口失焦：点击位置被遮挡', self.shown[-1].detail)
-        self.journal.path.unlink()
+        self.journal.for_module('vine').path.unlink()
 
         def vanish(key, point, guard):
             if key == 'vine_claim':
-                self.journal.path.unlink()
+                self.journal.for_module('vine').path.unlink()
             campaigns.CampaignTests.click(self, key, point, guard)
         self.native.click_client = vanish
         line = self.claim([before]*4 + [None]*30, PendingOperationError)
@@ -991,7 +1163,7 @@ class VineTests(RunCase):
         self.assertIn('旧局商店有 1 笔买卖结果不明，记录已留档', line)
         self.assertIn('留档：旧局商店有 1 笔买卖结果不明', self.shown[-1].detail)
         self.shown.clear()
-        self.assertIn('无需操作', self.outcome('已到最后一个挑战角色，不重复循环'))  # 以前留档的不再提
+        self.assertNotIn('留档', self.outcome('已到最后一个挑战角色，不重复循环'))  # 以前留档的不再提
         self.assertEqual(self.shown, [])
 
     def test_vine_wording_does_not_mention_coffee(self):
@@ -1028,7 +1200,7 @@ class VineTests(RunCase):
             with patch.object(vine_sale, 'stock', lambda *a: (2, 2)), \
                     patch.object(vine_sale, 'read_sale', lambda *a: vine_sale.Sale((900, 480), 2)):
                 vine_sale.execute_sale(task, native, lease, journal, read, guard, offer=offer, index=0, held=held,
-                                       all_offers=lambda *a, **k: [offer], shop=lambda hit: True,
+                                       all_offers=lambda *a, **k: [offer], shop=lambda *a: True,
                                        clues=lambda *a: 9, refund=2)
         line = self.shop(sell, error=RuntimeError)
         self.assertIn('红藤秘弈 · 局内商店｜提交结果不明：', line)
@@ -1132,9 +1304,11 @@ class KnownTextTests(unittest.TestCase):
     # (文件, 哪些函数的返回文字会成为任务结果)。raise、stop()、skip() 和 reason= 一律核对。
     REACHABLE = {
         'daily_flow/activities.py': ('_play',), 'daily_flow/battle_mode.py': (), 'daily_flow/frame_gate.py': (),
+        'daily_flow/mode_prompt.py': (), 'daily_flow/click_policy.py': (),
         'daily_flow/key_runtime.py': (), 'daily_flow/actions.py': (), 'resolution.py': (), 'config.py': (), 'estate_live.py': (),
         'daily_flow/modules/activity_nav.py': ('navigate',), 'daily_flow/modules/coffee_nav.py': ('check',),
-        'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel.py': ('stop_reason',),
+        'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel_fight.py': ('handoff',),
+        'daily_flow/modules/hotel.py': ('stop_reason',),
         'daily_flow/modules/hotel_special.py': ('stop_reason',), 'daily_flow/modules/hotel_entry.py': (),
         'daily_flow/modules/hotel_difficulty.py': (), 'daily_flow/modules/hotel_door.py': (), 'daily_flow/modules/hotel_walk.py': (),
         'daily_flow/modules/training_run.py': ('execute', 'run_rounds', 'run_training'),
@@ -1143,19 +1317,46 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/vine.py': (), 'daily_flow/modules/vine_nav.py': (), 'daily_flow/modules/vine_roles.py': (),
         'daily_flow/modules/vine_reward.py': (), 'daily_flow/modules/vine_shop.py': (), 'daily_flow/modules/vine_sale.py': (),
         'daily_flow/modules/coffee_reward.py': (), 'daily_flow/modules/marker_walk.py': (),
-        'daily_flow/modules/bounty.py': ('finish',)}
+        'daily_flow/modules/bounty.py': ('finish',), 'daily_flow/modules/estate_assist.py': (),
+        'daily_flow/modules/street_hunt.py': ('finish',),
+        'daily_flow/window_lease.py': (),
+        'tasks/StreetHuntTask.py': (),
+        'gacha/importer.py': ('run',), 'tasks/GachaTask.py': ()}
     # 已逐条看过、不归类的文字。值为样例时表示原文由变量拼成，样例必须能归类；值为说明时按「原因未确定：原句」显示。
-    GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '七个手动任务走不到', '由类型或记录判断', '由历练回执判断'
+    GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '八个手动任务走不到', '由类型或记录判断', '由历练回执判断'
     REVIEWED = {
+        # 退出结果是动态文字，分别核对零消费、已到账及各个停手位置。
+        '已核验领取 …/…，消耗 … 点空闲行程；剩余 …/300，…': [
+            '已核验领取 0/15，消耗 0 点空闲行程；剩余 19/300，已点击「退出」',
+            '已核验领取 2/2，消耗 40 点空闲行程；剩余 151/300，已点击「退出」',
+            '已核验领取 0/15，消耗 0 点空闲行程；剩余 19/300，未确认跳过并退出',
+            '已核验领取 1/15，消耗 20 点空闲行程；剩余 8/300，未确认营业列表',
+            '已核验领取 1/15，消耗 20 点空闲行程；剩余 8/300，未确认退出提示'],
         '换了几个地方环视，都没看到要找的标记，已停下': '旅馆流程换成「没有走到…旁」再显示',
         '画面换了，没有走到要去的东西旁边，已停下': '同上',
         '走了 … 秒还没有出现 F 提示，已停下': '同上',
         '…：「…」后未确认活动画面，已停止…': ['新回合未就绪：「回合开始」后未确认活动画面，已停止',
                                 '当前选牌失败：「选择第1张」后未确认活动画面，已停止（缺少：弃牌按钮字样）'],
+        '「…」后未确认活动画面…，已停止': [
+            '「下一步」后未确认活动画面，已停止',
+            '「跳过」后未确认活动画面（结算页未退出：仍显示付费消耗），已停止',
+            '「下一步」后未确认活动画面（「大胆的新尝试」的订单没认全：第3格 · 最像热水 0.846，其次牛奶 0.606，热水证据不足），已停止'],
         '…，未点击，停止操作': ['新手牌已确认，但抬起的牌不是本程序所选，未点击，停止操作',
                        '剩余次数与已确认新手牌不一致（出牌 3、弃牌 2，确认时 4、2），未点击，停止操作'],
-        '红藤领奖…。已核验领取 …/…，已核验消耗 … 点空闲行程': [
-            '红藤领奖未提交：标价或份数与单笔 5 点不符。已核验领取 0/1，已核验消耗 0 点空闲行程'],
+        '红藤领奖…。已核验领取 …，已核验消耗 … 点空闲行程': [
+            '红藤领奖未提交：标价与份数不符，每份 5 点。已核验领取 0/1，已核验消耗 0 点空闲行程',
+            '红藤领奖未提交：标价与份数不符，每份 5 点。已核验领取 8/10，其中 1 笔道具数量未读清，已核验消耗 40 点空闲行程'],
+        '奖励或行程未确认（…），已核验领取 …，消耗 … 点空闲行程': [
+            '奖励或行程未确认（没有读到「领取奖励」按钮），已核验领取 1/2，消耗 5 点空闲行程',
+            '奖励或行程未确认（没有读到「领取奖励」按钮），已核验领取 8/10，其中 1 笔道具数量未读清，消耗 40 点空闲行程'],
+        '奖励或行程未确认，已核验领取 …，消耗 … 点空闲行程': [
+            '奖励或行程未确认，已核验领取 0/1，消耗 0 点空闲行程',
+            '奖励或行程未确认，已核验领取 8/10，其中 1 笔道具数量未读清，消耗 40 点空闲行程'],
+        '已核验领取 …，未确认重新挑战，停止': [
+            '已核验领取 1/2，未确认重新挑战，停止', '已核验领取 8/10，其中 1 笔道具数量未读清，未确认重新挑战，停止'],
+        '红藤…（已等 … 秒），未点击，停止操作': [
+            '红藤回合胜利页已出现，继续提示未确认（已等 30 秒），未点击，停止操作',
+            '红藤回合开始页已出现，标题未确认（已等 18 秒），未点击，停止操作'],
         '本次任务总时限已到：从启动算起已 … 秒，上限 … 秒…': [
             '本次任务总时限已到：从启动算起已 900 秒，上限 900 秒；当前步骤：等待计分与新手牌',
             '本次任务总时限已到：从启动算起已 7203 秒，上限 7200 秒（已是最大值）；当前步骤：局内商店'],
@@ -1163,17 +1364,17 @@ class KnownTextTests(unittest.TestCase):
         '…，停止输入。': ['客户区 800×600 过小，至少需要 1280×720，停止输入。', '有效区域无效，停止输入。'],
         '…。未发送输入，也未改变分辨率。': ['客户区 800×600 不是 16:9，请调整为无黑边的 16:9 窗口。未发送输入，也未改变分辨率。'],
         '…，已停止单场任务': ['已识别目标完成，已停止单场任务', '单目标已完成，停止战斗，已停止单场任务'],
-        '…，已松键，交回旅馆复核': ['看到战斗失败提示，已松键，交回旅馆复核'],
+        '看到…，已松键，交回旅馆复核': ['看到战斗失败提示，已松键，交回旅馆复核'],
         '…超过 … 秒，已松键停下': ['看不到目标标记超过 4 秒，已松键停下', '读不到目标距离超过 4 秒，已松键停下'],
         '… …，扣除本场 … 后低于预留 …，…': ['读到余额 60，扣除本场 30 后低于预留 45，未进入',
                                  '预计余额（未核实） 60，扣除本场 30 后低于预留 45，未领奖'],
         '上次领取结果未核实，已阻止重复操作。请先人工核账，见 README。': DOUBT,
         '已有任务正在操作游戏窗口，本次未执行。': DOUBT, '红藤升级结果不明，已停止并保留记录，不重试': DOUBT,
         '出售派发边界未记录': DOUBT, '咖啡工坊领奖结果不明，保留待核验记录，不重试': DOUBT,
+        '自动刷狼人领奖结果不明，保留待核验记录，不重试': DOUBT,
         '咖啡领取次数或剩余行程无效': DOUBT, '本轮已有历练领奖提交，不再重复': DOUBT,
         '已核验…奖励，通过「再来一次」进入下一场': RECEIPT, '历练成功，已显示双倍奖励并退出。未核对库存或剩余精力': RECEIPT,
         '已按单倍提交，确认历练成功、获得和退出。未核实实际倍率、数量或剩余精力': RECEIPT,
-        '自动领奖需要关闭「仅测试首圈」': OTHER, '未确认本轮骑术完赛可领奖，已停止': OTHER,
         '一键日常需从历练列表核对直达传送，未接管现场': OTHER, '子会话当前仅开放已核对的 1920×1080 分辨率': OTHER,
         '请填写任务管理器中的实际进程文件名（含 .exe），不要填写路径。': OTHER, '窗口标题必须是字符串或正则表达式。': OTHER,
         **dict.fromkeys((

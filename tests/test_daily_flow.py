@@ -47,8 +47,9 @@ class FakeModule:
         self.error = error
         self.calls = 0
 
-    def run(self, task, lease, gateway):
+    def run(self, task, lease, gateway, **options):
         self.calls += 1
+        self.last_options = options
         lease.assert_valid()
         if self.error:
             raise self.error

@@ -285,41 +285,12 @@ class HandoverTest(LauncherCase):
                     click.assert_not_called()
                 self.assertIn(play.state, ('disabled', 'no_button'))
 
-    def test_global_cli_uses_uia_rectangle_and_rechecks_after_move(self):
-        from src import launcher, child_session_agent as agent
-        for changed in (False, True):
-            with self.subTest(changed=changed):
-                label = Element(PLAY, 50020, 'qctrl_components::QctrlLabel')
-                self.show(Element('', 50025, 'GameStatusButton', label), GLOBAL_EXE, title='白银之城Global')
-                sys.modules['win32gui'].GetCursorPos = lambda: (200, 125)
-                mouse = Mock(GetAsyncKeyState=Mock(return_value=0))
-                if changed:
-                    mouse.SetCursorPos.side_effect = lambda point: setattr(label, 'name', '更新中')
-                user32 = Mock()
-                modules = {
-                    'win32api': mouse, 'win32con': Mock(GA_ROOT=2),
-                    'src.windows': SimpleNamespace(_f10_pressed=lambda: False, focus_game=Mock()),
-                    'src.offline': None, 'ok.device.capture_methods.windows_graphics': None,
-                }
-                with (patch.dict(sys.modules, modules),
-                      patch.object(agent, 'ctypes', Mock(windll=Mock(user32=user32))),
-                      patch.object(launcher, 'game_running', side_effect=[False, True]),
-                      patch.object(launcher, 'launcher_path') as locate,
-                      patch.object(launcher.time, 'sleep')):
-                    launcher.start_game()
-                locate.assert_not_called()
-                mouse.SetCursorPos.assert_called_once_with((200, 125))
-                self.assertEqual([c.args[0] for c in user32.mouse_event.call_args_list], [] if changed else [2, 4])
-
-    def test_cli_refuses_simultaneous_cn_and_global_launchers(self):
-        from src import launcher
-
+    def test_refuses_simultaneous_cn_and_global_launchers(self):
         self.show(own_label(), GLOBAL_EXE, title='白银之城Global')
         self.world.add(501, NATIVE_EXE)
-        with patch.object(launcher, '_cn_launcher_control') as cn:
-            with self.assertRaisesRegex(RuntimeError, '唯一'):
-                launcher._launcher_control()
-            cn.assert_not_called()
+        play = game_start.LauncherPlay()
+        self.assertIsNone(play.find())
+        self.assertEqual(play.state, 'several')
 
     def test_saved_taptap_client_rejects_global_launcher(self):
         self.manager.config['pc_full_path'] = self.game_path

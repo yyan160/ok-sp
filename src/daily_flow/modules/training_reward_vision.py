@@ -1,7 +1,6 @@
 """历练战后奖励标记判断：仅消费帧和匹配回调，不发输入。"""
-from functools import lru_cache
-from pathlib import Path
-
+# 保留原有导入接口，历练和离线回放仍使用同一份实现。
+from src.daily_flow.key_vision import KEY_INSIDE, button_key, f_prompt, hud_key, key_inside, prompt_key
 from src.daily_flow.modules.training_vision import Scene
 
 
@@ -65,49 +64,40 @@ def glow_marker(frame, templates):
     return one if max(abs(p-q) for p, q in zip(one, two)) <= 6 else None
 
 
-def key_inside(frame, template, area=(310, 25, 365, 88), rows=slice(3, -3), cols=slice(3, -3)):
-    """键帽模板外圈带着原来的背景色，换了背景就对不上。只比不透明的键帽内部，门槛反而提高。默认找左上角 H 键。"""
-    import cv2
-    # 键帽只有二十多像素，差半个像素就掉分：两边都放大 4 倍再对齐。实机 18 帧在强光内外都是 0.97。
-    x, y, r, b = area
-    crop = cv2.resize(frame[y:b, x:r, :3], None, fx=4, fy=4, interpolation=cv2.INTER_CUBIC)
-    inner = template[rows, cols, :3]
-    return any(cv2.matchTemplate(crop, cv2.resize(inner, None, fx=4*s, fy=4*s, interpolation=cv2.INTER_CUBIC),
-                                 cv2.TM_CCOEFF_NORMED).max() >= KEY_INSIDE for s in (1., 1.02, .98))
+def mark_shape(frame, template, box):
+    """宝箱图标只比自身，不比背后的画面：路人的白衣服正好在后面时，整块模板只有 0.5～0.8。
 
-
-KEY_INSIDE = .93
-
-
-def hud_key(frame, features):
-    """整块 H 模板没过线时的补充判断：键帽底板半透明，多云天空或强光会拉低整块得分。"""
-    feature = getattr(features, 'feature_dict', {}).get('sp_auto_hud_h') if features is not None else None
-    return feature is not None and key_inside(frame, feature.mat)
-
-
-def prompt_key(frame, template):
-    """画面中间的交互 F 键：退出历练后白色沙漏底座正好在键帽后面，整块模板只有 0.74。
-    录像 46 帧有提示的都在 0.94 以上，没有提示的最高 0.54；缩到 2K、1K 相同。"""
-    return key_inside(frame, template, (896, 504, 986, 628), slice(3, 29), slice(4, 30))
-
-
-@lru_cache(maxsize=1)
-def _f_key():
+    实机录像 15 帧图标处都在 0.94 以上（4K，另缩到 2K、1K）；没有图标的街景和战斗 519 帧最高 0.40。"""
     import cv2
     import numpy as np
-    path = Path(__file__).resolve().parents[3]/'assets/templates/sp_auto_training_reward_f_1920x1080_928_548.png'
-    image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
-    if image is None:
-        raise RuntimeError('缺少按键模板 training_reward_f')
-    return image
+    gray = cv2.cvtColor(template[:, :, :3], cv2.COLOR_BGR2GRAY)
+    outline, _ = cv2.findContours(cv2.dilate((gray > 165).astype('uint8'), np.ones((3, 3), 'uint8')),
+                                  cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    inside = cv2.drawContours(np.zeros_like(gray), outline, -1, 1, -1)
+
+    def best(image, icon, mask):
+        score = cv2.matchTemplate(image, icon, cv2.TM_CCOEFF_NORMED, mask=mask)
+        score[~(np.abs(score) <= 1.001)] = -1  # 纯色处算出来的不是有效分数
+        _, top, _, at = cv2.minMaxLoc(score)
+        return top, at
+
+    def enlarged(image, how=cv2.INTER_CUBIC):
+        return cv2.resize(image, None, fx=4, fy=4, interpolation=how)
+
+    x, y, r, b = box
+    area = cv2.cvtColor(frame[y-4:b+4, x-4:r+4, :3], cv2.COLOR_BGR2GRAY)
+    _, (u, v) = best(area[4:-4, 4:-4], gray, inside)
+    h, w = gray.shape
+    # 图标只有四十来像素，差半个像素就掉分：找到最像的一处后，两边都放大 4 倍再比。
+    top, _ = best(enlarged(area[v:v+h+8, u:u+w+8]), enlarged(gray), enlarged(inside, cv2.INTER_NEAREST))
+    return (x+u+w//2, y+v+h//2) if top >= MARK_SHAPE else None
 
 
-def f_prompt(frame):
-    """交互提示的按键是不是 F，给靠文字认提示的地方用：孤立的一个 F，文字识别常常漏掉（旅馆红毯上只有 0.68 分）。"""
-    return getattr(frame, 'shape', ())[:2] == (1080, 1920) and prompt_key(frame, _f_key())
+MARK_SHAPE = .90
 
 
-def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None):
+def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None,
+                          shape=None):
     def observed(source, point):
         if evidence is not None and point:
             evidence[source] = tuple(map(int, point))
@@ -159,10 +149,16 @@ def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint
         left = left or observed('edge_left_weak', weak_edge(left_box))
         right = right or observed('edge_right_weak', weak_edge(right_box))
     side = observed('side_candidate', hit('training_reward_side', 1510,305,1700,495,.82))
+    if shape is not None and not (left or right):
+        # 图标后面是白衣服、亮墙时，上面几种整块比对时有时无。
+        left = observed('edge_left_shape', shape(left_box))
+        right = None if left else observed('edge_right_shape', shape(right_box))
 
     def inner():
-        point = observed('in_frame_mark', hit('training_mark', 360,140,1560,435,.88))
-        return point or observed('in_frame_close', hit('training_mark_close', 360,140,1560,435,.90))
+        point = (observed('in_frame_mark', hit('training_mark', 360,140,1560,435,.88))
+                 or observed('in_frame_close', hit('training_mark_close', 360,140,1560,435,.90)))
+        # 左右各放宽一点，和两侧屏边的范围接上。
+        return point or shape is not None and observed('in_frame_shape', shape((328,140,1592,435)))
 
     # Evidence only: a screen-edge vote can otherwise hide an in-frame match.
     # Do not use this extra observation to alter control decisions.

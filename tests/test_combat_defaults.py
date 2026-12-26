@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 
 try:
-    from src.daily_flow.modules import combat
+    from src.daily_flow.modules import combat, hotel_fight
     from tests import test_hotel_combat_regression as hotel_tests
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -52,7 +52,7 @@ class DefaultDecisionTests(unittest.TestCase):
 
     def configs(self):
         hotel = defaults('HotelTask')
-        hotel[combat.OPTIONAL['dodge']] = hotel[combat.HOTEL_DODGE]  # run_combat 旅馆分支的同一换算
+        hotel[combat.OPTIONAL['dodge']] = hotel[hotel_fight.DODGE]  # RoomPlayer.options 的同一换算
         return {'一键日常历练': defaults('DailyUnifiedTask'), '自动战斗': defaults('CombatTask'),
                 '自动历练': defaults('TrainingTask'), '旅馆': hotel}
 

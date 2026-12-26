@@ -2,6 +2,7 @@
 
 小窗鼠标可穿透、不抢焦点，WindowFromPoint 会跳过它，不影响输入前的遮挡检查；助手截的是游戏窗口本身，也不会截到它。
 开关在「高级」设置的「日志小窗」，也可按 F8；标题行右侧按当前状态提示快捷键（overlay_keys）。任何出错都只关掉小窗，不影响任务。
+玩家必须知道的事（分辨率不对）用 alert() 在画面上方显示大字，开关关着也显示。
 """
 import logging
 import re
@@ -33,6 +34,8 @@ _LINE = re.compile(r'(?P<source>[^:\s]+):(?P<text>.*)', re.S)
 _lock = threading.Lock()
 _lines = deque(maxlen=60)   # (时间, 等级, 文字)
 _state = {'module': '', 'since': None, 'ended': None, 'version': 0}
+_alert = ((), 0.)           # 醒目提醒的各行和到期时刻，见 alert()
+_alert_seen = False         # 提醒现在是否真的在屏幕上
 
 
 def translate(source, text, level=logging.INFO):
@@ -58,7 +61,7 @@ def translate(source, text, level=logging.INFO):
                 _fight.clear()  # 次数变小：已经是另一场
             _fight[name] = count
             return INFO, FIGHT + '，'.join(f'{n} {_fight[n]} 次' for n in _PRESSED.values() if n in _fight)
-        if key == '取帧过慢' or key == '操作模式' and '不会自动格挡' in value:
+        if key == '取帧过慢' or key == '操作模式' and ('不会自动' in value or '要自己来' in value):
             return WARN, f'{key}：{value}'
         if key.endswith('导航'):
             return INFO, f'{key[:-2]}：{value}'
@@ -89,7 +92,8 @@ def _split_info(text):
 def _grade(text):
     if text.startswith('先让开') or ASK in text:  # 玩家自己在操作，或等玩家动一下鼠标，不是出错
         return WARN
-    if re.match(r'已完成|已跳过|全部完成|看到战斗，接手|战斗结束|剧情结束|已识别目标完成|简化模式已开启|已是简化模式|已切换并复核', text):
+    if re.match(r'已完成|已跳过|全部完成|看到战斗，接手|战斗结束|剧情结束|已识别目标完成|简化模式已开启|已是简化模式|已切换并复核'
+                r'|[^｜]+ · 本轮结束｜(?:已核验|已结束)：', text):
         return GOOD
     if re.search(r'失败|待核验|不明|出错', text):
         return BAD
@@ -108,6 +112,27 @@ def push(text, grade=INFO):
         elif text.startswith('任务结果：') and _state['module']:
             _state.update(module='本轮结束', ended=time.time())
         _state['version'] += 1
+
+
+def alert(lines, seconds=2.):
+    """在游戏画面上方用大字显示几行 (等级, 文字)，暂时代替小窗平时的内容；「日志小窗」关着也显示。
+
+    任意线程可调用。到时间自己收起，要一直显示就反复调用。返回提醒现在是否真的在屏幕上（游戏可能被别的窗口盖住）。"""
+    global _alert
+    _alert = tuple(lines), time.monotonic()+seconds
+    return _alert_seen
+
+
+def alerting():
+    lines, until = _alert
+    return lines if time.monotonic() < until else ()
+
+
+def alert_box(w, h, rows, em):
+    """提醒在 w×h 客户区里的 (左, 上, 宽, 高)，任何比例都能用。em 是最长一行占几个字宽；字不小于 18 像素，放不下才缩。"""
+    font = min(max(18, 30*min(w/1920, h/1080)), w*.94/(em+2), h*.3/(rows*1.6+.8))
+    width, height = round(font*(em+2)), round(font*(rows*1.6+.8))
+    return (w-width)//2, round(h*.1), width, height
 
 
 def reset():
@@ -141,10 +166,12 @@ class _Feed(logging.Handler):
 
 
 def _build_widget(hwnd_of_game, enabled, keys):
+    import os
     import win32con
     import win32gui
+    import win32process
     from PySide6.QtCore import QRectF, Qt, QTimer
-    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
+    from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
     from PySide6.QtWidgets import QWidget
 
     colors = {INFO: '#F2F5FA', GOOD: '#3BE27F', WARN: '#FFC53D', BAD: '#FF4D4F'}
@@ -157,6 +184,7 @@ def _build_widget(hwnd_of_game, enabled, keys):
             self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
             self.setWindowTitle('ok-sp 日志小窗')
+            self.notice = ()  # 正在显示的醒目提醒
             self.rect_now = None
             self.painted = None
             self.timer = QTimer(self)
@@ -164,8 +192,11 @@ def _build_widget(hwnd_of_game, enabled, keys):
             self.timer.start(250)
 
         def follow(self):
+            global _alert_seen
             try:
+                self.notice = alerting()
                 place = self._place()
+                _alert_seen = bool(self.notice and place)
                 if place is None:
                     if self.isVisible():
                         self.hide()
@@ -187,7 +218,8 @@ def _build_widget(hwnd_of_game, enabled, keys):
                     win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, x, y, r-x, b-y,
                                           win32con.SWP_NOACTIVATE | win32con.SWP_NOOWNERZORDER)
                     self.rect_now = place
-                mark = (_state['version'], int(time.time()), self._hint(), self._quiet(), keys.opening())  # 每秒刷新一次计时
+                mark = self.notice or (_state['version'], int(time.time()), self._hint(), self._quiet(),
+                                       keys.opening())  # 每秒刷新一次计时
                 if mark != self.painted:
                     self.painted = mark
                     self.update()
@@ -208,27 +240,60 @@ def _build_widget(hwnd_of_game, enabled, keys):
                     and running_task() is None and assisting())
 
         def _place(self):
-            """小窗的屏幕物理像素位置；游戏没开、最小化、被别的窗口盖住或开关关掉时不显示。"""
-            if not enabled():
+            """小窗的屏幕物理像素位置；游戏没开、最小化、被别的窗口盖住或开关关掉时不显示。
+
+            醒目提醒不看开关，也不看比例；刚点完开始时助手自己的窗口盖着游戏，照样显示在上面。"""
+            if not self.notice and not enabled():
                 return None
             game = hwnd_of_game()
             if not game or not win32gui.IsWindow(game) or win32gui.IsIconic(game) or not win32gui.IsWindowVisible(game):
                 return None
             _, _, w, h = win32gui.GetClientRect(game)
-            if w < 640 or h < 360:
-                return None
             x, y = win32gui.ClientToScreen(game, (0, 0))
-            # 占画面三成宽；1080p 及更小的窗口按比例缩字会看不清，适当加宽。
-            width = round(max(w*.30, min(w*.36, 660)))
-            # 放在左侧任务文字和队伍头像之间：行数最多时下沿也不压到头像。
-            left, top = x + round(w*.012), y + round(min(h*.47, h*.705-width*ROW*(MAX_LINES+1.7)))
-            rows = 0 if self._quiet() else min(len(_lines), MAX_LINES)  # 有几行占几行，没有内容时只留标题行
-            place = (left, top, left + width, top + round(width*ROW*(rows+1.7 if rows else 1.4)))
+            if self.notice:
+                font = QFont('Microsoft YaHei UI')
+                font.setPixelSize(100)
+                font.setWeight(QFont.Weight.DemiBold)
+                wide = max(QFontMetricsF(font).horizontalAdvance(text) for _, text in self.notice)
+                left, top, width, height = alert_box(w, h, len(self.notice), wide/100)
+                place = (x+left, y+top, x+left+width, y+top+height)
+            elif w < 640 or h < 360:
+                return None
+            else:
+                # 占画面三成宽；1080p 及更小的窗口按比例缩字会看不清，适当加宽。
+                width = round(max(w*.30, min(w*.36, 660)))
+                # 放在左侧任务文字和队伍头像之间：行数最多时下沿也不压到头像。
+                left, top = x + round(w*.012), y + round(min(h*.47, h*.705-width*ROW*(MAX_LINES+1.7)))
+                rows = 0 if self._quiet() else min(len(_lines), MAX_LINES)  # 有几行占几行，没有内容时只留标题行
+                place = (left, top, left + width, top + round(width*ROW*(rows+1.7 if rows else 1.4)))
             center = ((place[0]+place[2])//2, (place[1]+place[3])//2)
             top = win32gui.GetAncestor(win32gui.WindowFromPoint(center), win32con.GA_ROOT)
-            return place if top == game else None
+            ours = self.notice and win32process.GetWindowThreadProcessId(top)[1] == os.getpid()
+            return place if top == game or ours else None
+
+        def _paint_alert(self):
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            w, h = self.width(), self.height()
+            unit = h / (len(self.notice)*1.6+.8)  # 字高，与 alert_box 对应
+            edge = max(1., unit*.07)
+            painter.setPen(QPen(QColor(colors[self.notice[0][0]]), edge))
+            painter.setBrush(QColor(12, 16, 26, 235))
+            painter.drawRoundedRect(QRectF(0, 0, w, h).adjusted(edge, edge, -edge, -edge), unit*.4, unit*.4)
+            font = QFont('Microsoft YaHei UI')
+            font.setPixelSize(max(9, round(unit)))
+            for i, (grade, text) in enumerate(self.notice):
+                font.setWeight(QFont.Weight.DemiBold if i == 0 else QFont.Weight.Normal)
+                painter.setFont(font)
+                painter.setPen(QColor(colors[grade]))
+                painter.drawText(QRectF(unit, unit*(.4+1.6*i), w-unit, unit*1.6),
+                                 int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), text)
+            painter.end()
 
         def paintEvent(self, _event):
+            if self.notice:
+                self._paint_alert()
+                return
             quiet = self._quiet()
             with _lock:
                 lines = [] if quiet else list(_lines)[-MAX_LINES:]

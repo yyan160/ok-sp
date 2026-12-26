@@ -1,8 +1,10 @@
 """旅馆特殊页与免费纪念品选择，识别补给商店、宝箱和退房提示。"""
 import re
 
-from src.daily_flow.modules.training_reward_vision import f_prompt
+from src.daily_flow.modules.hotel_door import objective, whole
+from src.daily_flow.key_vision import button_key, f_prompt
 from src.daily_flow.ocr import read_region_words as _read
+from src.daily_flow.ocr import blank_hint
 
 MODAL_TITLE = (466, 262, 626, 326)
 _MODAL_WORDS = re.compile('[\u4e00-\u9fff]{2}')  # 选牌时这里是第一张牌的图案，「火欧珀」的三角形会被认成 A
@@ -22,6 +24,8 @@ MODALS = {
     '住宿激励': '住宿激励可能消耗 60/120 精力，未领取或放弃，请手动处理',
     '客房寻珍': '这是终止结算确认，未提交，请手动处理',
 }
+ABORTED = '住宿中止，不视为通关，未退出或重新挑战'
+HOTEL_PAGES = frozenset({SHOP_PAGE, ABORTED, *MODALS.values()})  # 只有旅馆里才有的页面，不知道房号也认得准
 
 
 def stop_reason(frame, task) -> str | None:
@@ -39,7 +43,7 @@ def stop_reason(frame, task) -> str | None:
     if ''.join(_read(frame, task, *BATTLE_TITLE)) == '战斗失败':
         return '旅馆战斗失败，未终止结算或重新挑战'
     if ''.join(_read(frame, task, *SUMMARY_TITLE)) == '住宿中止':
-        return '住宿中止，不视为通关，未退出或重新挑战'
+        return ABORTED
     title = _read(frame, task, *ROOM_TITLE)
     if ''.join(title) in ('商店', '补给商店') and ''.join(_read(frame, task, *SHOP_BUY)) in ('购买','F购买'):
         if modal:
@@ -83,9 +87,13 @@ def summary_exit(frame, task, room=None):
     return None
 
 
-def checkout_prompt(frame, task):
+def _objective(frame, task, text):
     return (getattr(frame, 'shape', ())[:2] == (1080,1920)
-            and ''.join(_read(frame,task,72,287,365,328)) == '交互后结算本局')
+            and bool(objective(lambda *box: ''.join(_read(frame, task, *box)), text)))
+
+
+def checkout_prompt(frame, task):
+    return _objective(frame, task, '交互后结算本局')
 
 
 def checkout_action(frame, task):
@@ -112,29 +120,25 @@ def healed(frame, task):
     return '已恢复100%' in ''.join(_read(frame, task, 700, 130, 1220, 185))
 
 
+def event_waiting(frame, task):
+    """这间是随机事件，还没开始。"""
+    return _objective(frame, task, '与目标交互后进行随机事件')
+
+
+EVENT_START = '电话开启随机事件', 'f'
+
+
 def event_target(frame, task):
-    """只按当前任务提示接近蓝色目标，不把事件门或商人当交互点。"""
-    if getattr(frame, 'shape', ())[:2] != (1080,1920):
-        return None
-    if ''.join(_read(frame,task,72,287,365,328)) != '与目标交互后进行随机事件':
+    """随机事件还没开始：提示在手边就按 F，否则走过去。"""
+    if not event_waiting(frame, task):
         return None
     option = ''.join(_read(frame,task,1050,537,1300,590))
     if option == '开启事件' and f_prompt(frame):
-        return '电话开启随机事件','f'
+        return EVENT_START
     key = ''.join(_read(frame,task,920,540,970,585))
-    if key or option:
-        if key == 'F' and option == '开启事件' and ''.join(_read(frame,task,870,505,1310,610)) == 'F开启事件':
-            return '电话开启随机事件','f'
-        return None
-    marker = phone_marker(frame)
-    if marker is None:
-        return None
-    offset,width = marker
-    if width>=40 and 90<abs(offset)<=360:
-        return '横移靠近电话', 'phone_a' if offset<0 else 'phone_d'
-    if abs(offset) > 90:
-        return '对准事件电话', 'phone_left' if offset < 0 else 'phone_right'
-    return '靠近随机事件','event_step'
+    if key == 'F' and option == '开启事件' and ''.join(_read(frame,task,870,505,1310,610)) == 'F开启事件':
+        return EVENT_START
+    return '走向随机事件','event'
 
 
 EVENT_CONTINUE = ('关闭事件增益展示', (960, 950))
@@ -159,21 +163,14 @@ def catalyst_reforge_action(frame, task):
         return None
     if _read(frame, task, *CHOICE_COST):
         return None
-    if ''.join(_read(frame, task, *CHOICE_LABEL)) != 'F确认':
-        return None
-    for x, r in ((1580, 1670), (1764, 1848)):
-        part = frame[972:1005, x:r, :3]
-        b, g, r_ = part.mean(axis=(0, 1))
-        if g <= 170 or r_ <= b + 8 or (part.max(axis=2) < 150).sum() >= 20:
-            return None
-    cx, cy = CHOICE_CONFIRM
-    if frame[cy-5:cy+6, cx-6:cx+7, :3].min() < 150:
-        return None
-    key = frame[976:1000, 1677:1703, :3].min(axis=2)
-    x, y, r, b = CHOICE_COST
-    if .50 < (key < 98).mean() < .90 and frame[y:b, x:r, :3].max() < 120:
-        return CATALYST_REFORGE
-    return None
+    return CATALYST_REFORGE if gold_confirm(frame, task) else None
+
+
+def _dismiss_hint(bottom):
+    """底部有没有写着点空白处关闭或继续。这一块里可能还有别的说明，所以在整段文字里找。"""
+    return (any(word in bottom for word in ('点击空白', '点击任意', '点击屏幕', '点击继续', '轻触空白'))
+            or any(blank_hint(bottom[i:i + len(hint)], hint) for i in range(len(bottom))
+                   for hint in ('点击空白处关闭', '点击空白区域关闭', '点击空白处继续')))
 
 
 def blank_overlay_action(frame, task):
@@ -187,7 +184,7 @@ def blank_overlay_action(frame, task):
     bottom = ''.join(_read(frame, task, 560, 840, 1360, 1060))
     if any(word in bottom for word in ('购买', '确认', '消耗', '领取', '放弃', '退出', '挑战', '兑换')):
         return None
-    if not any(word in bottom for word in ('点击空白', '点击任意', '点击屏幕', '点击继续', '轻触空白')):
+    if not _dismiss_hint(bottom):
         return None
     banner = ''.join(_read(frame, task, 820, 255, 1100, 335)).lower()
     if 'bonus' in banner:
@@ -218,7 +215,7 @@ def bonus_continue(frame, task):
     bottom = ''.join(_read(frame, task, 800, 850, 1120, 930))
     if any(word in bottom for word in ('购买', '确认', '消耗', '领取', '放弃', '退出', '挑战', '兑换')):
         return None
-    if any(word in bottom for word in ('点击空白', '点击任意', '点击屏幕', '点击继续', '轻触空白')):
+    if _dismiss_hint(bottom):
         return BONUS_CONTINUE
     return None
 
@@ -261,7 +258,7 @@ def event_continue(frame, task, *, hud_visible=False):
     bottom = ''.join(_read(frame,task,560,840,1360,1060))
     if any(word in bottom for word in ('购买','确认','消耗','领取','放弃','退出','挑战','兑换')):
         return None
-    if any(word in bottom for word in ('点击空白','点击任意','点击屏幕','点击继续','轻触空白')):
+    if _dismiss_hint(bottom):
         return EVENT_CONTINUE
     # 部分展示不写继续提示。只在 HUD 隐去、中央有内容且落点为空时补点。
     if hud_visible or _read(frame,task,72,287,365,328):
@@ -398,11 +395,13 @@ def phone_dialogue(frame, task, room, *, begun=False):
     - 严格拦截商店/消费/精力/确认弹窗等危险页面。
 
     begun：这间的事件对白已经开始过。玩家自己说话时写的是玩家的名字，事先认不出，也照常推进。
+    room 为 None：对白进行到一半时启动，还不知道房号，左上角是「进度」和一个房号就行。
     """
-    if not room or getattr(frame, 'shape', ())[:2] != (1080, 1920):
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920):
         return None
-    counter = _read(frame, task, 36, 88, 213, 185)
-    if sorted(counter) != sorted(('进度', f'{room[0]}/{room[1]}')):
+    counter = whole(_read(frame, task, 36, 88, 213, 185))
+    number = f'{room[0]}/{room[1]}' if room else next((w for w in counter if re.fullmatch('[1-9][0-9]?/[1-9][0-9]?', w)), '')
+    if sorted(counter) != sorted(('进度', number)):
         return None
     # 若当前是商店/终止确认等已知界面，绝不当作随机事件对白点击。
     # 仅在模态框或明确商店/其他选卡页标题出现时拦截；注意 FreeSouvenirTests 夹具默认放了 '纪念品选择'
@@ -485,52 +484,37 @@ def phone_dialogue(frame, task, room, *, begun=False):
     return None
 
 
-def phone_marker(frame):
-    """唯一蓝白图标相对角色前进线的偏差，接近后向左补偿越肩视角。"""
-    import cv2
-    b,g,r = cv2.split(frame[100:520,200:1700,:3].astype('int16'))
-    mask = ((b>135)&(b-r>30)&(b>g)).astype('uint8')
-    groups = cv2.morphologyEx(mask,cv2.MORPH_CLOSE,cv2.getStructuringElement(cv2.MORPH_RECT,(7,7)))
-    targets = [(int(x+w//2)+200,int(w),int(n)) for x,y,w,h,n in cv2.connectedComponentsWithStats(groups)[2][1:]
-               if 18<=w<=78 and 14<=h<=75 and .75*h<=w<=1.65*h and n>=150
-               and (r[y:y+h,x:x+w]>145).sum()>90]
-    if not targets:
-        return None
-    if len(targets) > 1:
-        targets.sort(key=lambda t: t[2], reverse=True)
-        if targets[0][2] < 3 * targets[1][2]:
-            return None
-    center,width,_ = targets[0]
-    return center - max(710,min(845,935-4*width)),width
+def gold_confirm(frame, task) -> bool:
+    """右下角亮着的金色「F 确认」，费用栏是空的。单独一个 F 读字常漏掉，画面不动就一直漏，这时认键帽图案。"""
+    label = ''.join(_read(frame, task, *CHOICE_LABEL))
+    # 鼠标盖住“确认”时可能只读到 F；即使卡面高亮也不能提交。
+    if label != 'F确认' and not (label == '确认' and button_key(frame)):
+        return False
+    for x, r in ((1580, 1670), (1764, 1848)):
+        part = frame[972:1005, x:r, :3]
+        b, g, r_ = part.mean(axis=(0, 1))
+        if g <= 170 or r_ <= b + 8 or (part.max(axis=2) < 150).sum() >= 20:
+            return False
+    # 悬停时局部金色会变白，落点周围应仍为连续亮底。
+    x, y = CHOICE_CONFIRM
+    if frame[y-5:y+6, x-6:x+7, :3].min() < 150:
+        return False
+    key = frame[976:1000, 1677:1703, :3].min(axis=2)
+    # 费用栏实录为空暗底，额外图标或 OCR 漏掉的价格也阻止确认。
+    x, y, r, b = CHOICE_COST
+    return .50 < (key < 98).mean() < .90 and frame[y:b, x:r, :3].max() < 120
 
 
 def choice_button(frame, task, kind: str) -> str | None:
-    """三类选卡共用同一按钮。灰色只能选卡，金色必须读全 F 和确认。"""
+    """三类选卡共用同一按钮。灰色只能选卡，金色必须是「F 确认」。"""
     if (''.join(_read(frame, task, *ROOM_TITLE)) != kind + '选择'
             or _MODAL_WORDS.search(''.join(_read(frame, task, *MODAL_TITLE)))
             or _read(frame, task, *CHOICE_COST)):
         return None
-    wings = [frame[972:1005, x:r, :3] for x, r in ((1580, 1670), (1764, 1848))]
-    label = ''.join(_read(frame, task, *CHOICE_LABEL))
-    if label == '确认' and all((part > 100).sum() < 20 for part in wings):
+    if (''.join(_read(frame, task, *CHOICE_LABEL)) == '确认'
+            and all((frame[972:1005, x:r, :3] > 100).sum() < 20 for x, r in ((1580, 1670), (1764, 1848)))):
         return '选择'
-    # 鼠标盖住“确认”时可能只读到 F；即使卡面高亮也不能提交。
-    if label != 'F确认':
-        return None
-    for part in wings:
-        b, g, r = part.mean(axis=(0, 1))
-        if g <= 170 or r <= b + 8 or (part.max(axis=2) < 150).sum() >= 20:
-            return None
-    # 悬停时局部金色会变白，落点周围应仍为连续亮底。
-    x, y = CHOICE_CONFIRM
-    if frame[y-5:y+6, x-6:x+7, :3].min() < 150:
-        return None
-    key = frame[976:1000, 1677:1703, :3].min(axis=2)
-    # 费用栏实录为空暗底，额外图标或 OCR 漏掉的价格也阻止确认。
-    x, y, r, b = CHOICE_COST
-    if .50 < (key < 98).mean() < .90 and frame[y:b, x:r, :3].max() < 120:
-        return '确认'
-    return None
+    return '确认' if gold_confirm(frame, task) else None
 
 
 SOUVENIR_CENTERS = ((516, 580), (965, 580), (1413, 580))
@@ -630,6 +614,14 @@ def pause_save_action(frame, task) -> tuple[str, tuple[int, int]] | None:
     if row1 == '继续' and row2 == '保留进度' and row3 == '退出战斗':
         return '保留进度', (210, 898)
     return None
+
+
+def pause_elsewhere(frame, task):
+    """暂停页出来了，上面却没有「保留进度」：不是旅馆里的战斗。"""
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920) or '暂停中' not in ''.join(_read(frame, task, 40, 40, 380, 160)):
+        return False
+    rows = ''.join(_read(frame, task, 100, 600, 360, 1030))
+    return '继续' in rows and not re.search('保留|进度', rows)
 
 
 ABORT_EXIT = ('退出住宿中止结算', (795, 989))

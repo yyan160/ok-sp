@@ -3,9 +3,10 @@ from src.daily_flow.modules.reward_ui import Snapshot, Target, HOME, MENU, OVERL
 from src.daily_flow.journal import PendingOperationError
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT
 from src.daily_flow.modules.reward_cycle import RewardModule, FlowError, PRESEND_REJECTED
-from src.daily_flow.modules.pass_xp import read_pass_xp
+from src.daily_flow.modules.pass_xp import WEEKLY_LIMIT, read_pass_xp
 
 TRACK, TASKS = 'pass_track', 'pass_tasks'
+WEEKLY_TIP = 640, 142, 1290, 176  # 点了领不到时顶部弹出的那句提示，约 3.5 秒
 NEEDS = ('pass_title', 'pass_track_title', 'pass_tasks_title', 'pass_track_on', 'pass_tasks_on',
          'pass_track_tab', 'pass_tasks_tab', 'pass_lane', 'pass_free_check', 'pass_lock',
          'pass_daily', 'pass_done', 'pass_tick', 'pass_collect', 'pass_guard')
@@ -17,6 +18,7 @@ def marker(hit):
 
 def read_pass(frame, task, hit):
     from src.daily_flow.modules.pc_ui import _red, page
+    from src.daily_flow.ocr import region_is
     if frame.shape[:2] != (1080, 1920) or not marker(hit):
         return Snapshot()
     track = hit('pass_track_title', 94, 56, 184, 114, threshold=.80)
@@ -48,32 +50,53 @@ def read_pass(frame, task, hit):
     right = frame[972:1005, 1475:1515, :3].mean()
     targets = [Target(other + '_tab', tab)]
     state = proof = 'unknown'
-    # 两个页签各自看原生黑色一键收取按钮。红点、其它任务行和经验不决定能否点。
-    if button and max(left, right) < 50:
-        targets.append(Target(active + '_claim', button))
-        state, proof = 'ready', 'active_bulk'
+    # 纪事到上限后按钮仍可能亮着，鼠标停在上面时颜色也会变。行录照常看按钮。
+    if tasks and region_is(frame, task, WEEKLY_TIP, '已达本周经验上限'):
+        state, proof = 'blocked', 'weekly_tip'
     elif not button and min(left, right) > 175:
         state, proof = 'done', 'inactive_bulk'
+    elif tasks and xp[2] == WEEKLY_LIMIT:
+        state, proof = 'full', 'weekly_line'
+    elif button and max(left, right) < 50:
+        targets.append(Target(active + '_claim', button))
+        state, proof = 'ready', 'active_bulk'
     return page(active, targets, (state, *xp, track_dot, tasks_dot, proof))
+
+
+def weekly_refused(before, after):
+    """只认本次点击后纪事页的完整提示，等级和两处经验都要读全且没变。"""
+    return (before.page == after.page == TASKS and after.payload[-1:] == ('weekly_tip',)
+            and None not in before.payload[1:4] and before.payload[1:4] == after.payload[1:4])
+
+
+def _xp_increased(before, after):
+    """跨级时也要核对等级经验和本周经验的增量。"""
+    level, xp, weekly = before.payload[1:4]
+    new_level, new_xp, new_weekly = after.payload[1:4]
+    if None in (level, xp, weekly, new_level, new_xp, new_weekly):
+        return False
+    return (new_level-level)*1000 + new_xp-xp == new_weekly-weekly > 0
+
 
 def verified(before, after):
     if (before.page not in (TASKS, TRACK) or before.page != after.page
             or len(before.payload) not in (6, 7) or len(after.payload) != len(before.payload)
-            or not before.target(before.page + '_claim') or after.target(after.page + '_claim')):
+            or before.payload[0] != 'ready' or not before.target(before.page + '_claim')):
+        return False
+    if len(before.payload) == 7 and before.payload[6] != 'active_bulk':
+        return False
+    if before.page == TASKS and after.payload[3] == WEEKLY_LIMIT and before.payload[3] != WEEKLY_LIMIT:
+        # 领到上限时，剩下的任务可能让按钮一直亮着。
+        return after.payload[0] in ('ready', 'done', 'full', 'blocked') and _xp_increased(before, after)
+    if after.payload[0] != 'done' or after.target(after.page + '_claim'):
         return False
     if len(before.payload) == 7:
-        # 实机两次相同的新帧必须证明同页黑色按钮已不可用。
-        # 周经验已封顶或 OCR 缺字段时，不把经验不变当作失败/重试条件。
-        return (before.payload[0] == 'ready' and after.payload[0] == 'done'
-                and before.payload[6] == 'active_bulk' and after.payload[6] == 'inactive_bulk')
-    state, level, xp, weekly, track_dot, tasks_dot = before.payload
-    result, new_level, new_xp, new_weekly, new_track, new_tasks = after.payload
-    if state != 'ready' or result != 'done':
-        return False
+        return after.payload[6] == 'inactive_bulk'
+    track_dot, tasks_dot = before.payload[4:6]
+    new_track, new_tasks = after.payload[4:6]
     if before.page == TRACK:
         return track_dot and not new_track and before.payload[1:4] == after.payload[1:4]
-    gain = (new_level-level)*1000 + new_xp-xp
-    return tasks_dot and not new_tasks and gain > 0 and gain == new_weekly-weekly
+    return tasks_dot and not new_tasks and _xp_increased(before, after)
 
 
 PAGE_LABELS = {HOME: '主界面', MENU: '主菜单', TRACK: '行录页', TASKS: '纪事页', OVERLAY: '奖励弹层'}

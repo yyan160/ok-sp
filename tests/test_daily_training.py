@@ -17,6 +17,7 @@ from tests.test_daily_flow_estate import load_task
 AUTO = '自动历练'  # 一键日常的历练开关（#142）
 
 try:
+    import numpy as np
     from src.daily_flow.modules import daily_training, training_run as tr
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -33,7 +34,7 @@ class DailyTrainingTests(TestCase):
         self.task.executor.interaction = SimpleNamespace(foreground_input=Mock(return_value=self.native))
         self.task.executor.method = SimpleNamespace(hwnd_window=self.window)
         self.task.executor.feature_set = Mock()
-        self.task.executor.next_frame = lambda: SimpleNamespace(shape=(1080,1920,3))
+        self.task.executor.next_frame = lambda: np.zeros((1080,1920,3), np.uint8)
         self.task.config['自动执行授权'] = True
         self.task.config[AUTO] = True  # 以下用例都已开启自动历练；默认关闭见下一项
         self.gateway = ActionGateway(self.task, NoPendingJournal())
@@ -128,7 +129,7 @@ class DailyTrainingTests(TestCase):
         with patch.object(mode,'available',return_value=True), \
                 patch.object(mode,'ensure_simple') as ensure, \
                 patch.object(tr,'run_training',side_effect=train), \
-                patch.object(daily_training,'read_pc',return_value=SimpleNamespace(page=daily_training.HOME)) as home:
+                patch.object(self.task, 'in_world', return_value=True) as home:
             report = DailyOrchestrator(self.task,[follower,trainer],self.gateway).run()
         ensure.assert_called_once()
         self.assertEqual([n for n,_ in seen],[tr.EXERCISE,'roam'])
@@ -147,7 +148,7 @@ class DailyTrainingTests(TestCase):
             return '模拟结果'
         for confirmed in (False,True):
             with acquire_window_lease() as lease, patch.object(tr,'run_training',side_effect=simulate), \
-                    patch.object(daily_training,'read_pc',return_value=SimpleNamespace(page='unknown')):
+                    patch.object(self.task, 'in_world', return_value=False):
                 result = daily_training.DailyTraining(tr.EXERCISE).run(self.task,lease,self.gateway)
                 self.assertFalse(result.returned_home)
                 self.assertEqual(result.status, ModuleStatus.NOT_RETURNED if confirmed else ModuleStatus.UNCERTAIN)
@@ -268,7 +269,7 @@ class ResumeCountTests(TestCase):
             return '已核对结算'
 
         with patch.object(tr, 'run_training', side_effect=train), \
-                patch.object(daily_training, 'read_pc', return_value=SimpleNamespace(page=daily_training.HOME)):
+                patch.object(self.task, 'in_world', return_value=True):
             report = DailyOrchestrator(self.task, [trainer], self.gateway).run()
         return report
 
@@ -345,7 +346,7 @@ class ResumeCountTests(TestCase):
         # CPython 是否复用刚释放的地址不确定；这里让本模块内的 id() 恒为同一值，固定复现地址复用。
         with patch.object(tr, 'run_training', new=train), \
                 patch.object(daily_training, 'id', new=lambda obj: 4242, create=True), \
-                patch.object(daily_training, 'read_pc', return_value=SimpleNamespace(page=daily_training.HOME)):
+                patch.object(self.task, 'in_world', return_value=True):
             report = DailyOrchestrator(self.task, [trainer], self.gateway).run()
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.counts(report), {(2, 2)})

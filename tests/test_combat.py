@@ -1,4 +1,5 @@
 """离线合成图和模板替身，不接触窗口或输入设备。"""
+from base64 import b64decode
 from types import SimpleNamespace
 import unittest
 
@@ -6,10 +7,19 @@ try:
     import numpy as np
     from src.daily_flow.modules import combat
     from src.daily_flow.modules.combat import Player
+    from src.resolution import normalize_frame
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
         raise
     np = None
+
+# 4K 实录里的「1/12」，只留最暗的颜色和 8 级灰度，48×24。
+ONE_OF_TWELVE = (
+    'iVBORw0KGgoAAAANSUhEUgAAADAAAAAYCAAAAACZliEAAAABH0lEQVQ4y8VTSRUCMQwNBQWjIWKiAQ1zQAEaeqgUDtEwGqJhNNAmXaED3Oih'
+    'L1uz/PwC/OMgfnCeahC3eGRRAUCKJYqiytmC6Erbnh8sd1AZaYU9CXTfZaHros8vlmHFviPW9CtVnQUlqqmG01Q0jKAOXJsldpgaopTVqSFI'
+    'X0DjIYRsEJtIDI2LigMsmPzSGaX3ugmoIgeQlhnGeALuxnkdbVbhID9Za27S0XT7MT50FaSrzE2RloYs/q3CwchxK4HnKE07ig2FvAf3ywiR'
+    'OSEtBguXGn6xVe63brdP+SNl6VbIl3EekK+/Aj2C18Vz/g9oPuWXD7kCYSZSkUwxLgkqn6SuMxGy2riWfR8P/QO//F/3Gy/aOQ/aAtv25cET'
+    'QgRzVciAPD4AAAAASUVORK5CYII=')
 
 
 @unittest.skipIf(np is None, '需要 NumPy')
@@ -103,18 +113,56 @@ class CombatReadTests(unittest.TestCase):
         def draw(left, right):
             self.image[:] = 60
             self.image[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
-            self.image[260:285, 234:245] = slash[..., None]
-            for text, x in ((left, 224), (right, 244)):
-                cv2.putText(self.image, text, (x, 279), cv2.FONT_HERSHEY_SIMPLEX, .55, (235, 235, 235), 2)
+            at = 221+13*len(left)  # 左边两位数时斜杠往右移一个数字
+            self.image[260:285, at:at+11] = slash[..., None]
+            for text, x in ((left, 224), (right, at+10)):
+                for i, digit in enumerate(text):
+                    cv2.putText(self.image, digit, (x+13*i, 279), cv2.FONT_HERSHEY_SIMPLEX, .55, (235, 235, 235), 2)
         for left, right, page in (('0', '2', 'combat'), ('1', '2', 'combat'), ('3', '5', 'combat'),
                                   ('1', '4', 'combat'), ('3', '8', 'combat'), ('2', '2', 'cleared'),
                                   ('5', '5', 'cleared'), ('0', '3', 'combat')):
             draw(left, right)
             with self.subTest(left+'/'+right):
                 self.assertEqual(self.detect()['page'], page)
+        # 「1/12」的第一个字形两边相同，也还没打完。四种分辨率的画面都先换算成 1080p 再认。
+        for left, right, page in (('1', '10', 'combat'), ('1', '11', 'combat'), ('1', '12', 'combat'),
+                                  ('2', '20', 'combat'), ('10', '12', 'combat'), ('11', '12', 'combat'),
+                                  ('10', '10', 'cleared'), ('12', '12', 'cleared')):
+            draw(left, right)
+            drawn = self.image
+            for high in (2160, 1440, 1080, 720):
+                self.image = normalize_frame(cv2.resize(drawn, (high*16//9, high), interpolation=cv2.INTER_CUBIC))
+                with self.subTest(left+'/'+right, high=high):
+                    self.assertEqual(self.detect()['page'], page)
+            self.image = drawn.copy()
         draw('2', '2')
         self.image[260:285, 234:245] = 60  # 斜杠看不清就不判断
         self.assertEqual(self.detect()['page'], 'combat')
+
+    def test_real_counts_are_read_digit_by_digit(self):
+        import cv2
+        from src.daily_flow.modules import fight_icon
+        from src.daily_flow.modules.combat import SINGLE
+        icon = fight_icon._image('sp_auto_fight_icon_1920x1080_38_258.png', cv2.IMREAD_COLOR)
+        def cut(key):
+            return fight_icon._image(f'sp_auto_combat_{key}_1920x1080_218_259.png', cv2.IMREAD_COLOR)
+        twelve = cv2.imdecode(np.frombuffer(b64decode(ONE_OF_TWELVE), np.uint8), cv2.IMREAD_COLOR)
+        self.markers -= {'clock', 'objective'}  # 整行文字和计数模板都没对上
+        for name, part, x, single, cleared in (('0/1', cut('single_active_alt'), 218, True, False),
+                                               ('1/1', cut('single_done'), 218, False, True),
+                                               ('1/1', cut('single_done_alt'), 218, False, True),
+                                               ('1/12', twelve, 222, False, False)):
+            drawn = np.zeros((1080, 1920, 3), np.uint8)
+            drawn[258:258+icon.shape[0], 38:38+icon.shape[1]] = icon
+            drawn[259:259+part.shape[0], x:x+part.shape[1]] = part
+            for high in (2160, 1440, 1080, 720):
+                self.image = normalize_frame(cv2.resize(drawn, (high*16//9, high), interpolation=cv2.INTER_CUBIC))
+                with self.subTest(name, high=high):
+                    self.assertEqual(fight_icon.single(self.image), single)
+                    self.assertEqual(fight_icon.cleared(self.image), cleared)
+                    self.player = Player()
+                    self.assertEqual(self.detect({SINGLE: True})['page'], 'combat' if single else 'unknown')
+                    self.assertEqual(self.detect()['page'], 'unknown')  # 没开这个选项就不受影响
 
     def test_simple_mode_mark_is_read_by_strokes_on_any_background(self):
         import cv2
@@ -144,6 +192,32 @@ class CombatReadTests(unittest.TestCase):
         image = draw((0, 0, 0), False, 250, 150)  # 冷却数字和灰图标
         self.assertEqual(combat.any_ultimate(image, 0, 0), (False, True))
         self.assertEqual(combat.any_skill(image, 0, 0), (False, True))
+
+    def test_skill_button_is_compared_with_its_key_when_the_screen_is_tinted(self):
+        import cv2
+        def draw(icon, letter, ground=40, ring=40, dx=0, beam=()):
+            image = np.full((1080, 1920, 3), (ground, ground+40, ground+80), np.uint8)
+            cv2.circle(image, (1805+dx, 882), 36, (ring,)*3, -1)
+            cv2.circle(image, (1805+dx, 882), 28, (ground,)*3, -1)
+            cv2.circle(image, (1805+dx, 882), 12, (icon, min(icon+30, 255), min(icon+60, 255)), -1)
+            if beam:
+                cv2.line(image, *beam, (175, 200, 240), 5)
+            cv2.putText(image, 'E', (1761+dx, 905), cv2.FONT_HERSHEY_SIMPLEX, .65, (letter, letter+20, letter+40), 3)
+            return image
+        for name, image, expected in (
+                ('灰姑娘大招期间整个画面偏红：图标 170，键帽字只有 118', draw(170, 118), (True, False)),
+                ('1280×720 时键帽字更暗', draw(155, 76), (True, False)),
+                ('同样的画面，冷却的灰图标', draw(120, 118), (False, True)),
+                ('正常画面里冷却的灰图标', draw(170, 215), (False, True)),
+                ('灰图标后面是亮的背景', draw(170, 118, ground=110, ring=125), (False, True)),
+                ('一道光斜着穿过灰图标', draw(60, 118, beam=((1765, 842), (1845, 922))), (False, True)),
+                ('一道光横着穿过灰图标', draw(60, 118, beam=((1765, 882), (1845, 882))), (False, True)),
+                ('一道光从灰图标旁边擦过', draw(60, 118, beam=((1765, 870), (1845, 878))), (False, True)),
+                ('火光盖住灰图标和圆盘边缘', draw(200, 118, ground=190, ring=190), (False, False)),
+                ('没有键帽字，不是战斗界面', draw(170, 0), (False, True))):
+            with self.subTest(name):
+                self.assertEqual(combat.any_skill(image, 0, 0), expected)
+        self.assertEqual(combat.any_skill(draw(170, 118, dx=-60), -60, 0), (True, False))
 
     def test_lit_skill_is_repeated_only_when_allowed_and_spaced(self):
         for recast, expected in ((True, 3), (False, 1)):

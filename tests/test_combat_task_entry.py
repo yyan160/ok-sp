@@ -30,12 +30,35 @@ def load_entry():
         'ok.ui.qt.kit': SimpleNamespace(icon=lambda name: name),
         'ok.task.exceptions': SimpleNamespace(TaskDisabledException=TaskDisabledException),
     }
-    with patch.dict('sys.modules', doubles):
+    with patch.dict('sys.modules', doubles) as modules:
+        modules.pop('src.tasks.BaseSPTask', None)
         spec.loader.exec_module(module)
     return module
 
 
 class CombatEntryTests(unittest.TestCase):
+    def test_main_page_reads_one_frame_and_rejects_overlays(self):
+        from src.daily_flow.modules import pc_ui
+        from src.daily_flow.modules.reward_ui import HOME, MENU, OVERLAY, Snapshot
+
+        task = load_entry().CombatTask()
+        task.executor = SimpleNamespace(feature_set=object())
+        frame = object()
+        with patch.object(pc_ui, 'read_pc', return_value=Snapshot(MENU)) as read:
+            self.assertEqual(task.main_page(frame, 'detective'), MENU)
+            read.assert_called_once_with(frame, task, task.executor.feature_set, 'detective')
+            task.frame = object()
+            self.assertTrue(task.in_menu())
+            read.assert_called_with(task.frame, task, task.executor.feature_set, 'roam')
+            read.return_value = Snapshot(HOME)
+            self.assertTrue(task.in_world(frame))
+            read.assert_called_with(frame, task, task.executor.feature_set, 'roam')
+            task.frame = None
+            self.assertFalse(task.in_world())
+            for view in (Snapshot(OVERLAY), Snapshot()):
+                read.return_value = view
+                self.assertIsNone(task.main_page(frame))
+
     def test_simple_attack_default_and_exit_modes_refused_before_lease(self):
         from src.daily_flow.modules.combat import ATTACK, LOCK_ONCE, OPTIONAL, SINGLE
         module = load_entry()

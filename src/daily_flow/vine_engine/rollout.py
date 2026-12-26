@@ -8,17 +8,7 @@ import random
 
 from . import advise
 from . import strategy
-
-
-def order(card):
-    return -advise.RANKS.index(card[0]), card[1]
-
-
-def unseen(cards, st):
-    """估算用的剩余牌：标准 52 种牌面去掉已见的。重复牌的来源和张数未知，不推测多出的牌；结果不会为负。"""
-    known = set(cards) | set(st.get('seen', []))
-    return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
-            for s in 'MRSF' if r+s not in known]
+from .strategy import order, unseen
 
 
 def groups(hand, alliance):
@@ -137,10 +127,7 @@ def kicker_moves(cards, st, choices, base):
     return result
 
 
-def evaluator(cards, st, need):
-    """Return a pure round evaluator shared by search and offline comparisons."""
-    owned = strategy.names(st)
-
+def _scorer(st):
     @lru_cache(None)
     def state(last, pairs, fives):
         ks = [dict(k) for k in st['knowers']]
@@ -153,6 +140,64 @@ def evaluator(cards, st, need):
     def score(combo, last, disc, pairs, fives):
         b = advise.evaluate(combo, state(last,pairs,fives), discards=disc)
         return b['分数'], tuple(b['计分牌']), gain(b)
+
+    return score
+
+
+def last_stand(cards, st, need):
+    """最后一战：先比较用余牌拿分、补牌后能留给末手的分数。"""
+    owned = strategy.names(st)
+    if st['plays'] == 1 or '最后一战' not in owned or '辐射' in owned:
+        return None
+    choices = advise.solve(cards, st, discards=st['disc'])
+    best = choices[0]
+    if best['分数'] >= need:
+        return strategy.plan(cards, st, need, choices=choices)
+    if st['plays'] == 2:
+        finish = strategy.two_play_finish(choices, st, need, best)
+        if finish:
+            return 'play', finish['位置'], finish
+    pool = unseen(cards, st)
+    if len(pool) < 5:
+        return None
+
+    # 比较直接打、保留计分牌、留同族和留对子或三张同点。每种留法都用真实牌位。
+    ranks, suits = groups(cards, '同盟' in owned)
+    holds = [set(), set(advise.scoring_slots(best))]
+    holds.append({i for i,c in enumerate(cards,1) if len(ranks[c[0]]) >= 2})
+    for group in [*suits.values(), *ranks.values()]:
+        if len(group) >= 3:
+            holds.append({i for i,c in enumerate(cards,1) if c in group})
+    moves = {}
+    for hold in holds:
+        free = (c for c in choices if hold.isdisjoint(c['位置']))
+        move = max(free, key=lambda c: (c['分数'], len(c['位置'])), default=None)
+        if move:
+            moves[tuple(move['位置'])] = move
+
+    # 各方案共用同一批补牌，只算本手和留到最后的一手，中间还有出牌机会时逐手重算。
+    score = _scorer(st)
+    rng = random.Random(''.join(cards))
+    draws = [rng.sample(pool, 5) for _ in range(32)]
+
+    def value(move):
+        rest = advise.without(cards, move['出牌'])
+        boost = gain(move)
+        totals = []
+        for draw in draws:
+            hand = tuple(sorted(rest + draw[:len(move['位置'])], key=order))
+            last = max(score(c, True, st['disc'], *boost)[0] for c in proposals(hand, owned))
+            totals.append(move['分数'] + last)
+        return sum(t >= need for t in totals), sum(min(need, t) for t in totals)
+
+    chosen = max(moves.values(), key=value)
+    return 'play', chosen['位置'], chosen
+
+
+def evaluator(cards, st, need):
+    """Return a pure round evaluator shared by search and offline comparisons."""
+    owned = strategy.names(st)
+    score = _scorer(st)
 
     def rollout(action, deck):
         kind, idx, b = action

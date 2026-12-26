@@ -36,8 +36,8 @@ class SyrupTests(TestCase):
 
     def candidates(self, frame, name, *, x, y, to_x, to_y, threshold, limit):
         key = name.removeprefix('sp_auto_coffee_')
-        self.assertEqual((round(x*1920), round(to_x*1920)), (self.x-49, self.x+49))
-        score = self.scores.get(key, 0.)
+        self.assertEqual(round(to_x*1920) - round(x*1920), 98)
+        score = self.scores.get(key, 0.) if round(x*1920) == self.x-49 else 0.    # 别的格子里没有认得的图标
         if score < threshold:
             return []
         return [SimpleNamespace(x=self.x-27, y=246, width=54, height=61, confidence=score,

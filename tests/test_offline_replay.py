@@ -106,7 +106,7 @@ if replay is not None:
     SELECT_1 = f'选择第1张 @{card_center_x(8, 0)},965'
     SELECT_2 = f'选择第2张 @{card_center_x(8, 1)},965'
     PLAY = '出牌·对子 @1117,692'
-    ROUND_WIN = '回合胜利继续 @971,961'
+    ROUND_WIN = '回合胜利继续 @962,972'
 
 
 def vine_scene(frame):

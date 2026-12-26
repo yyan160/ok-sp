@@ -49,12 +49,16 @@ from unittest.mock import patch
 
 from src.daily_flow.actions import ActionGateway, WindowLeaseManager, check_task_runtime
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
+from src.daily_flow.daily_order import progress
+from src.daily_flow.failure import Kind, known_cause
 from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.contracts import ActionPlan
 from src.daily_flow.orchestrator import DailyOrchestrator
+from src.daily_flow.report import format_results
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
-from src.daily_flow.modules.detective import DetectiveModule
+from src.daily_flow.modules.detective import DetectiveModule, read_pass
+from src.resolution import normalize_frame
 from src.daily_flow.modules.reward_ui import CLOSE, ESC, HOME, MENU, OVERLAY, PC, Profile, Snapshot
 
 try:
@@ -87,7 +91,7 @@ def pass_page(kind, ready):
     targets = (Target(other + '_tab', (797, 64) if other == TRACK else (888, 64)),)
     if ready:
         targets += (Target(kind + '_claim', (1404, 989)),)
-    return page(kind, targets, ('ready' if ready else 'done', 17, 200, 12000, False, False,
+    return page(kind, targets, ('ready' if ready else 'done', 17, 200, 11200, False, False,
                                 'active_bulk' if ready else 'inactive_bulk'))
 
 
@@ -96,6 +100,31 @@ MENU_VIEW = page(MENU, (Target('pass_entry', (1466, 460)),))
 TASKS_READY, TASKS_DONE = pass_page(TASKS, True), pass_page(TASKS, False)
 TRACK_READY, TRACK_DONE = pass_page(TRACK, True), pass_page(TRACK, False)
 OVERLAY_VIEW = Snapshot(OVERLAY, (Target(CLOSE, (960, 910)),))
+
+
+def weekly_page(weekly, level=29, xp=200, *, kind=TASKS, tip='', button=True, width=1920):
+    """合成行令页，顶部用白块标出提示文字的位置。"""
+    frame = np.full((width*9//16, width, 3), 230, np.uint8)
+    if button:
+        frame[width*960//1920:width*1020//1920, width*1280//1920:width*1520//1920] = 56 if tip else 5
+    frame[width*149//1920:width*168//1920, width*880//1920:width*1050//1920] = 255
+    hits = {'pass_title', 'pass_guard', kind+'_title', kind+'_on', 'pass_daily', 'pass_lane',
+            'pass_track_tab' if kind == TASKS else 'pass_tasks_tab'}
+    if button:
+        hits.add('pass_collect')
+
+    def hit(name, x, y, r, b, **kw):
+        if name in hits:
+            return (x+r)//2, (y+b)//2
+
+    numbers = iter((f'本周经验上限：{weekly}/12000', str(level), f'{xp}/1000', str(level)))
+
+    def ocr(frame, **kw):
+        if frame.max() == 255:
+            return [SimpleNamespace(name=tip)] if tip else []
+        return [SimpleNamespace(name=next(numbers))]
+
+    return read_pass(normalize_frame(frame), SimpleNamespace(ocr=ocr), hit)
 
 
 class Clock:
@@ -230,6 +259,57 @@ class StageHarness(TestCase):
 
 @unittest.skipUnless(np is not None, 'NumPy required for FrameGate frames')
 class DetectiveStageTests(StageHarness):
+
+    def test_weekly_limit_only_blocks_tasks_with_readable_full_line(self):
+        for width in (3840, 2560, 1920, 1280):
+            with self.subTest(width=width):
+                full = weekly_page(12000, width=width)
+                self.assertIsNone(full.target('pass_tasks_claim'))
+                self.assertEqual(full.payload[1:4], (29, 200, 12000))
+                for weekly in (11800, '12?00'):
+                    self.assertIsNotNone(weekly_page(weekly, width=width).target('pass_tasks_claim'))
+                self.assertIsNotNone(weekly_page(12000, kind=TRACK, width=width).target('pass_track_claim'))
+
+    def test_reaching_limit_counts_only_observed_gain_even_if_still_lit(self):
+        for old, button, tip in ((11200, False, ''), (11200, True, ''), (11800, True, '已达本周经验上限')):
+            with self.subTest(old=old, button=button, tip=tip):
+                before = weekly_page(old, xp=900)
+                gain = 12000-old
+                after = weekly_page(12000, 30, gain-100, button=button, tip=tip)
+                track = weekly_page(12000, 30, gain-100, kind=TRACK, button=False)
+                result = self.run_flow([before], [after], [track], [HOME_VIEW])
+                self.assertEqual(self.driver.sent, ['pass_tasks_claim', 'pass_track_tab', ESC])
+                self.assertEqual(result.status, ModuleStatus.COMPLETED)
+                self.assertEqual(result.verified_actions, 1)
+                self.assertIn(f'纪事经验 +{gain}', result.note)
+                self.assertIn('已达本周经验上限，下周刷新后再领', result.note)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_exact_tip_and_unchanged_numbers_clear_only_this_claim(self):
+        for width in (3840, 2560, 1920, 1280):
+            with self.subTest(width=width):
+                before = weekly_page(11800, width=width)
+                tip = weekly_page(11800, tip='已达本周经验上限', width=width)
+                other = weekly_page(11800, tip='已达本日经验上限', width=width)
+                self.assertNotEqual(tip, other)
+                track = weekly_page(11800, kind=TRACK, button=False, width=width)
+                result = self.run_flow([before], [before, tip], [track], [HOME_VIEW])
+                self.assertEqual(self.driver.sent, ['pass_tasks_claim', 'pass_track_tab', ESC])
+                self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
+                self.assertEqual(result.verified_actions, 0)
+                self.assertIn('已达本周经验上限，下周刷新后再领', result.note)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_conflicting_or_incomplete_numbers_keep_pending(self):
+        before = weekly_page(11800)
+        unclear = [weekly_page(12000, xp=500), weekly_page(12000, xp=200, button=False),
+                   weekly_page(11800, xp=400, tip='已达本周经验上限'),
+                   weekly_page('12?00', tip='已达本周经验上限'),
+                   weekly_page(11800, tip='已达本日经验上限'), weekly_page(11800, tip='网络异常')]
+        result = self.run_flow([before], [view for view in unclear for _ in range(3)])
+        self.assertEqual(self.driver.sent, ['pass_tasks_claim'])
+        self.assertEqual(result.status, ModuleStatus.UNCERTAIN)
+        self.assertTrue(self.journal.has_pending())
 
     # 暂时未知后恢复
     def test_brief_unknown_in_each_stage_recovers_and_continues(self):
@@ -602,6 +682,31 @@ class DetectiveOrchestratorTests(StageHarness):
                                        config={'自动执行授权': True}).run()
         return report, later
 
+    def test_full_week_skips_tasks_but_not_track_or_next_module(self):
+        self.task.manual_daily = True
+        message = '已达本周经验上限，下周刷新后再领'
+        self.assertIsNotNone(known_cause(message))
+        self.assertEqual(known_cause(message).kind, Kind.FINISHED)
+        for ready in (False, True):
+            with self.subTest(ready=ready):
+                track = weekly_page(12000, kind=TRACK, button=False)
+                phases = [[MENU_VIEW], [weekly_page(12000)]]
+                if ready:
+                    phases.append([weekly_page(12000, kind=TRACK)])
+                with patch.object(ActionJournal, 'begin', autospec=True, side_effect=ActionJournal.begin) as begin:
+                    report, later = self.run_daily(*phases, [track], [HOME_VIEW])
+                self.assertEqual([call.args[1].target_key for call in begin.call_args_list],
+                                 ['pass_track_claim'] if ready else [])
+                self.assertNotIn('pass_tasks_claim', self.driver.sent)
+                self.assertIn('pass_track_tab', self.driver.sent)
+                result = report.modules[0]
+                self.assertEqual(result.status, ModuleStatus.COMPLETED if ready else ModuleStatus.SKIPPED_NO_WORK)
+                self.assertIn(message, format_results(report))
+                self.assertIn(message, progress(self.task)['侦探行令'][1])
+                self.assertEqual(report.verified_count, int(ready))
+                self.assertFalse(report.pending)
+                self.assertEqual(later.ran, 1)
+
     def test_next_module_only_after_confirmed_safe_return(self):
         report, later = self.run_daily([HOME_VIEW], [MENU_VIEW], [HOME_VIEW])
         self.assertEqual(later.ran, 1)
@@ -641,11 +746,18 @@ class DetectiveOrchestratorTests(StageHarness):
         self.assertEqual(report.verified_count, 1)
         self.assertFalse(report.pending)
 
-    def test_pending_claim_stops_round_without_recovery(self):
+    def pending_claim(self, back):
         calls = []
-        report, later = self.run_daily([MENU_VIEW], [TASKS_READY], [U],
-                                       recover=lambda *a: calls.append(a) or 'home')
-        self.assertEqual(later.ran, 0)
-        self.assertEqual(calls, [])
+        report, later = self.run_daily([MENU_VIEW], [TASKS_READY], [U], recover=lambda *a: calls.append(a) or back)
+        self.assertEqual(len(calls), 1)
         self.assertTrue(report.pending)
+        self.assertEqual(report.modules[0].status, ModuleStatus.UNCERTAIN)
         self.assertEqual(self.driver.sent, ['pass_entry', 'pass_tasks_claim'])
+        self.assertTrue(self.journal.for_module('detective').has_pending())
+        return later
+
+    def test_pending_claim_locks_itself_and_the_round_goes_on_from_home(self):
+        self.assertEqual(self.pending_claim('home').ran, 1)
+
+    def test_pending_claim_stops_round_when_home_is_not_confirmed(self):
+        self.assertEqual(self.pending_claim(None).ran, 0)

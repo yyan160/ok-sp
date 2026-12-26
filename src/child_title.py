@@ -4,7 +4,7 @@
 提示出现后点一次提示确认。连续两张新画面都是大世界或都是主菜单，才算已进入并开始任务。
 点击前先登记进程号，结果不明也算已点击；记录由先后各个适配器共用（TITLE_RECORD），切换截图方式后仍有效。
 
-本机 -t 启动使用 src/launcher.py 的 enter_game，两边只共用画面识别。
+普通桌面启动使用 src/launcher.py 的 enter_game，两边只共用画面识别。
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import time
 from src import child_session_runtime as rt, child_start
 from src.daily_flow.failure import Failure, Kind, error_cause
 from src.daily_flow.frame_gate import FrameGate
+from src.monthly_card import MonthlyCard
 
 LOAD_TIMEOUT = 300.0     # 开始等待、每次点击后，等到下一步的上限
 START_TIMEOUT = 600.0    # 从窗口出现、开始自动进入算起，这么久以内都按「刚启动」处理：首次启动可能要编译着色器
@@ -160,6 +161,7 @@ class TitleEntry:
         """f10 是这次开始的 F10 记录（child_start.F10Watch），由调用方占用和归还。"""
         self.adapter, self.task, self.f10 = adapter, task, f10
         self.gate = FrameGate()
+        self.card = MonthlyCard(task)
         self.driver = None
         self.prompt = None          # 上一次看到的提示位置；标题上没有其他变化时，提示闪烁不清空
         self.last = None            # 上一张可用画面 (类别, 数据)；中间有读不出的画面时清空
@@ -173,7 +175,8 @@ class TitleEntry:
     def run(self):
         """返回 True 表示已确认进入游戏；False 表示没有遇到标题，任务照常开始。"""
         try:
-            if self.known_process():
+            # 已确认进入的进程也先看一眼：过了每日刷新，月卡弹窗可能挡着大世界。
+            if self.known_process() and not self.card.waiting():
                 return False
             while True:
                 result = self.step()
@@ -272,6 +275,8 @@ class TitleEntry:
         if state == 'title':
             kind, point = title_target(boxes)
             return kind or 'title', point
+        if state in ('game', 'other') and (target := self.card.target(frame, boxes)):
+            return 'card', target
         if state in ('game', 'other') and self.must_confirm():
             page = rt._task_start_page(frame, self.task)
             if page:
@@ -314,6 +319,12 @@ class TitleEntry:
             self.prompt = value
         elif kind != 'wake':
             self.prompt = None
+        if not (kind == 'page' and same) and self.card.after_esc():
+            return None
+        if kind == 'card':
+            if same and self.card.ready(value):
+                self.claim_card(view)
+            return None
         if kind == 'page':
             if same:
                 self.confirm_entered()
@@ -332,7 +343,7 @@ class TitleEntry:
                 self.give_up(Kind.STOPPED, RETURNED if self.sent() else PAGE_ON_TITLE)
             return None
         name = {'confirm': '_ok_title_clicked_pid', 'wake': '_ok_title_wake_pid'}.get(kind)
-        if name and same and self.may_click(name):
+        if name and same and not self.card.sent and self.may_click(name):
             self.click(view, name)
         else:
             self.limit('title' if on_title else kind)
@@ -377,6 +388,23 @@ class TitleEntry:
         self.restart()
         self.deadline = time.monotonic() + LOAD_TIMEOUT
         self.note('已点击「CLICK TO START」，等待大世界或主菜单' if kind == 'confirm' else '已唤醒标题画面，等待提示')
+
+    def claim_card(self, view):
+        """月卡弹窗：点击前同样再读一张新画面，还在才点。之后要确认回到大世界或主菜单，任务才开始。"""
+        latest = self.look()
+        self.observe(latest[0])
+        if self.last is None or latest != view:
+            self.last = None
+            return
+        try:
+            note = self.card.press(self.driver, view[1], self.fresh)
+        except _Again:
+            self.last = None
+            return
+        self.adapter._ok_title_seen_pid = self.driver.identity.pid
+        self.restart()
+        self.deadline = max(self.deadline, time.monotonic() + AWAY_TIMEOUT)
+        self.note(note)
 
     def fresh(self):
         """点击前后各步之间：任务已停止时抛出，暂停或画面过期时放弃这次点击。"""
@@ -460,7 +488,8 @@ class TitleEntry:
         reason, action = message or {
             'title': CLICKED if self.record('_ok_title_clicked_pid') else WOKEN if self.sent() else NOT_CLICKED,
             'game': OTHER_PAGE if self.sent() else AWAY, 'failed': FAILED, 'unreadable': NO_PICTURE}.get(situation, AWAY)
-        raise TitleStop((reason + ('，没有重复点击' if self.sent() else '，没有发送点击'), action), kind)
+        sent = '，月卡弹窗已经点过' if self.card.sent else '，没有重复点击' if self.sent() else '，没有发送点击'
+        raise TitleStop((reason + sent, action), kind)
 
     def note(self, text):
         self.task.info_set('进入游戏', text)

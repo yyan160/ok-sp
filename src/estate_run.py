@@ -59,6 +59,34 @@ def _grown(old, view, elapsed: float) -> bool:
                for a, b, rate in zip(old.amount, view.amount, old.rate))
 
 
+def _post_clear_regrowth_ok(old, previous, view, col_cleared_at, previous_time: float, now: float) -> bool:
+    """清零后连续两帧核验：每栏均已观测到清零，冷却按实耗递减，且复核帧仅按速率自然增长并严格低于领取前。"""
+    if (None in col_cleared_at or None in old.amount or None in old.rate
+            or None in previous.amount or None in view.amount):
+        return False
+    all_cleared_at = max(col_cleared_at)
+    if previous_time < all_cleared_at or now <= previous_time:
+        return False
+    dt = now - previous_time
+    if not 0 < previous.cooldown - view.cooldown <= dt + 1.5:
+        return False
+    if not all(v < o for v, o in zip(view.amount, old.amount) if o > 0):
+        return False
+    for prev_v, cur_v, rate, cleared_at in zip(previous.amount, view.amount, old.rate, col_cleared_at):
+        if rate <= 0:
+            if prev_v != 0 or cur_v != 0:
+                return False
+            continue
+        if prev_v < 0 or cur_v < prev_v:
+            return False
+        prev_limit = int((rate * max(previous_time - cleared_at, 0.0) + 1e-9) // 60) + 2
+        cur_limit = int((rate * max(now - cleared_at, 0.0) + 1e-9) // 60) + 2
+        step_limit = int((rate * max(dt, 0.0) + 1e-9) // 60) + 2
+        if prev_v > prev_limit or cur_v > cur_limit or cur_v - prev_v > step_limit:
+            return False
+    return True
+
+
 def _bonus_paid(reward, change, next_ready) -> bool:
     """余额增量须与奖励一致。下一个里程碑已亮起时，说明上一个确已领走，
     允许另一栏没变（奖励可能是余额里不显示的道具），但至少一栏须恰好到账。"""
@@ -95,6 +123,7 @@ class EstateRun:
         self.pending = None
         self.pending_since = None
         self.settled_at = None
+        self.col_cleared_at = [None, None]
         self.before = None
         self.notes = []
         self.reason = None  # 读取方写入的本帧拒绝分类
@@ -153,12 +182,15 @@ class EstateRun:
         elif action == INCOME and self.pending == INCOME and self.pending_since is None:
             self.pending_since = now
             self.settled_at = None
+            self.col_cleared_at = [None, None]
 
-    def diagnosis(self):
+    def diagnosis(self, *, current_only: bool = False):
         """脱敏诊断：只含阶段、拒绝分类、帧数和耗时。"""
         if self.last_reject is None:
             return ''
         stage, reason, count, same, elapsed = self.last_reject
+        if current_only and stage not in (self._stage(), '发送前复核'):
+            return ''
         rounds = f'，追加复核 {self.rounds} 轮' if self.rounds and stage == '入页确认' else ''
         return (f'{stage}最后拒绝：{reason}，同类连续 {same} 帧，未确认连续 {count} 帧，'
                 f'累计 {elapsed:.1f} 秒{rounds}')
@@ -232,10 +264,19 @@ class EstateRun:
                 self.notes.append(f'未确认{self.expected}' + (f'（{diag}）' if diag else '')
                                   + f'，已停止输入。{TAKEOVER}')
             return
-        if (self.pending == INCOME and self.pending_since is not None and self.settled_at is None
-                and view.page == ESTATE and view.amount == (0, 0)
-                and not view.available and view.cooldown is not None and view.cooldown > 0):
-            self.settled_at = now
+        if self.pending == INCOME and self.before is not None and self.before.ready and self.before.stage is not None:
+            if view.page == ESTATE:
+                if (view.stage != self.before.stage or view.available
+                        or view.cooldown is None or view.cooldown <= 0):
+                    self.col_cleared_at = [None, None]
+                else:
+                    for idx, val in enumerate(view.amount):
+                        if val == 0 and self.col_cleared_at[idx] is None:
+                            self.col_cleared_at[idx] = now
+            if (self.pending_since is not None and self.settled_at is None
+                    and view.page == ESTATE and view.amount == (0, 0)
+                    and not view.available and view.cooldown is not None and view.cooldown > 0):
+                self.settled_at = now
         if self._entry() and self.rounds and stable in (HOME, MENU):
             # 追加复核中已稳定回到主界面或主菜单：立即处理，不等本轮结束。
             return self._entry_stop(stable, now)
@@ -246,12 +287,21 @@ class EstateRun:
             if (old is not None and old.ready and old.stage is not None and previous is not None
                     and previous_time is not None and self.expected == ESTATE
                     and all(v.page == ESTATE and v.stage == old.stage and not v.available
-                            and v.amount == (0, 0) and v.cooldown is not None and v.cooldown > 0
+                            and None not in v.amount and v.cooldown is not None and v.cooldown > 0
                             for v in (previous, view))
                     and 0 <= previous.cooldown - view.cooldown <= now - previous_time + 1.5):
-                self.notes.append('普通收益已清零并进入冷却 ' + clock(view.cooldown) + '；未逐笔核对金额。')
-                self.pending = self.pending_since = self.settled_at = None
-                return self._leave(now)
+                if previous.amount == (0, 0) and view.amount == (0, 0):
+                    self.notes.append('普通收益已清零并进入冷却 ' + clock(view.cooldown) + '；未逐笔核对金额。')
+                    self.pending = self.pending_since = self.settled_at = None
+                    self.col_cleared_at = [None, None]
+                    return self._leave(now)
+                if _post_clear_regrowth_ok(old, previous, view, self.col_cleared_at, previous_time, now):
+                    self.notes.append(
+                        f'普通收益已清零并进入冷却 {clock(view.cooldown)}（复核帧自然增长至 {pair(view.amount)}）；未逐笔核对金额。'
+                    )
+                    self.pending = self.pending_since = self.settled_at = None
+                    self.col_cleared_at = [None, None]
+                    return self._leave(now)
             return
         if stable == UNKNOWN or stable != self.expected:
             return
@@ -338,6 +388,7 @@ class EstateRun:
         self.pending = BONUS if view.milestone_ready else INCOME
         self.pending_since = None
         self.settled_at = None
+        self.col_cleared_at = [None, None]
         return self._send(self.pending, ESTATE, now)
 
     def report(self, scope='独立窗口'):

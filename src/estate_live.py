@@ -1,7 +1,9 @@
 """向已确认的 Windows 游戏客户区派发前台输入。"""
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import threading
 import time
 
 import psutil
@@ -14,15 +16,62 @@ from ok.device.capture_methods.windows_graphics import WindowsGraphicsCaptureMet
 from ok.device.interaction_methods.pynput import PynputInteraction
 
 from src.config import GAME_CLASS, GAME_EXE, host_input_ready
-from src.daily_flow.camera_turn import check_run, check_view_turn, turn
+from src.daily_flow import click_policy
+from src.daily_flow.camera_turn import check_run, check_view_turn, training_units, turn
+from src.daily_flow.key_runtime import one_action
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
 from src.daily_flow.journal import LEGACY_ESTATE_PENDING_PATH as LOCK
-from src.resolution import client_point, scale_point, supported_size, unsupported_reason
+from src.resolution import client_point, supported_size, unsupported_reason
 
 
 # 失焦时仍按着这些键或鼠标，视为用户主动操作（如 Alt+Tab、点别处），不自动继续。
-# 不含骑术、咖啡自己按住的 W/A/D/Shift/空格。
+# 不含任务自身可能按住的 W/A/D/Shift/空格。
 MANUAL_KEYS = (1, 2, 4, 17, 18, 27, 91, 92)
+# 能按住的鼠标键、功能键、字母和数字，程序会按的都在里面。不含日文键盘上松开后仍显示按着的切换键。
+HOLDABLE = (1, 2, 4, 5, 6, 8, 9, 13, 16, 17, 18, 27, *range(32, 93))
+RECLAIM_FOCUS_SWITCH = '失焦自动抢回焦点'
+
+
+def _reclaim_enabled():
+    try:
+        from ok import og
+        return og.global_config.get_config('高级').get(RECLAIM_FOCUS_SWITCH) is True
+    except Exception:
+        return False
+
+
+class _PostDevice:
+    """将 ok-script PostMessageInteraction 包装成 pynput 风格的 press/release 设备（后台战斗不移动物理光标）。"""
+
+    def __init__(self, post, is_mouse=False, get_pos=None, lock=None):
+        self._post = post
+        self._is_mouse = is_mouse
+        self._get_pos = get_pos
+        self._lock = lock
+
+    def _activate(self):
+        # SilverPalace (UnrealWindow) 在失焦后台需先收到 WM_ACTIVATE(WA_ACTIVE) 才会处理后续输入。
+        try:
+            self._post.try_activate(force=True)
+        except Exception:
+            pass
+
+    def press(self, code):
+        with (self._lock if self._lock is not None else nullcontext()):
+            self._activate()
+            if self._is_mouse:
+                x, y = self._get_pos() if self._get_pos is not None else (-1, -1)
+                self._post.mouse_down(x, y, key=code)
+            else:
+                self._post.send_key_down(code, activate=False)
+
+    def release(self, code):
+        with (self._lock if self._lock is not None else nullcontext()):
+            self._activate()
+            if self._is_mouse:
+                self._post.mouse_up(key=code)
+            else:
+                self._post.send_key_up(code)
 
 
 class AspectMismatch(RuntimeError):
@@ -168,7 +217,13 @@ def window_ready():
 
 
 class LiveInput(PynputInteraction):
-    def __init__(self, capture, *, refresh=False):
+    acting = False      # 正在做一次输入，由 one_action 记
+    is_background = False
+    _no_steal_focus = False
+    _post = None
+    _post_lock = None
+
+    def __init__(self, capture, *, refresh=False, no_steal_focus=False, background=False):
         if _selected is None and not refresh:
             raise RuntimeError('游戏尚未绑定，未发送输入。请打开游戏窗口后重新运行任务，助手会自动识别并绑定。')
         if LOCK.exists():
@@ -180,6 +235,10 @@ class LiveInput(PynputInteraction):
         self.identity = _selected
         self.target = _selected.hwnd
         self.size = _selected.size
+        self.is_background = bool(background)
+        self._no_steal_focus = bool(no_steal_focus)
+        self._post = None
+        self._post_lock = threading.RLock()
         reason = unsupported_reason(self.size)
         if reason:
             raise RuntimeError(f'{reason}。未发送输入，也未改变分辨率。')
@@ -198,25 +257,151 @@ class LiveInput(PynputInteraction):
             super().__init__(capture, window, keep_on_top=False)
             self.point = None
             self._click_tol = 0
-            if refresh:
+            if self.is_background:
+                from ok.device.interaction_methods.post_message import PostMessageInteraction
+                self._post = PostMessageInteraction(capture, window)
+                self._post.mouse_pos = (self.size[0] // 2, self.size[1] // 2)
+                self._post.bg_mouse_pos = (self.size[0] // 2, self.size[1] // 2)
+            elif refresh and not self._no_steal_focus:
                 self._wait_initial_foreground()
             self.check()
         except BaseException:
             # 构造未成功时，调用方拿不到实例来撤销注册。
             monitors = getattr(window, 'visible_monitors', ())
+            if self._post is not None and self._post in monitors:
+                monitors.remove(self._post)
             if self in monitors:
                 monitors.remove(self)
             raise
 
+    def on_destroy(self):
+        monitors = getattr(self.hwnd_window, 'visible_monitors', ())
+        if self._post is not None and self._post in monitors:
+            monitors.remove(self._post)
+        if self in monitors:
+            monitors.remove(self)
+
+    def _bg_lock(self):
+        return self._post_lock if self._post_lock is not None else nullcontext()
+
+    def _bg_pos(self):
+        if self.point is not None:
+            return tuple(self.point)
+        return (self.size[0] // 2, self.size[1] // 2)
+
+    def _key_controller(self, key):
+        if self.is_background and self._post is not None:
+            from ok.device.interaction_methods.keys import is_mouse_button
+            k = str(key).lower()
+            is_mouse = k in ('left', 'right', 'middle') or is_mouse_button(key)
+            if is_mouse and not is_mouse_button(key):
+                return _PostDevice(self._post, is_mouse=True, get_pos=self._bg_pos, lock=self._post_lock), k
+            return _PostDevice(self._post, is_mouse=False, lock=self._post_lock), str(key)
+        return super()._key_controller(key)
+
+    def send_key(self, key, down_time=0.01):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                self._post.send_key(key, down_time=down_time)
+            return
+        super().send_key(key, down_time=down_time)
+
+    def send_key_down(self, key):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                self._post.send_key_down(key, activate=False)
+            return
+        super().send_key_down(key)
+
+    def send_key_up(self, key):
+        if self.is_background and self._post is not None:
+            with self._bg_lock():
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                self._post.send_key_up(key)
+            return
+        super().send_key_up(key)
+
+    def move(self, x, y):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                self._post.move(int(x), int(y))
+                self.point = (int(x), int(y))
+            return
+        super().move(x, y)
+
+    def click(self, x=-1, y=-1, move_back=False, name=None, down_time=0.01, move=False, key="left"):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                if x == -1 or y == -1:
+                    x, y = self._bg_pos()
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                # 后台模式绝不移动真实光标（SetCursorPos），避免干扰用户在其他窗口的操作。
+                self._post.click(int(x), int(y), move_back=False, name=name, down_time=down_time, move=True, key=key)
+            return
+        super().click(x=x, y=y, move_back=move_back, name=name, down_time=down_time, move=move, key=key)
+
+    def mouse_down(self, x=-1, y=-1, name=None, key="left"):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                if x == -1 or y == -1:
+                    x, y = self._bg_pos()
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                self._post.mouse_down(int(x), int(y), name=name, key=key)
+            return
+        super().mouse_down(x=x, y=y, name=name, key=key)
+
+    def mouse_up(self, key="left"):
+        if self.is_background and self._post is not None:
+            with self._bg_lock():
+                try:
+                    self._post.try_activate(force=True)
+                except Exception:
+                    pass
+                self._post.mouse_up(key=key)
+            return
+        super().mouse_up(key=key)
+
+    def scroll(self, x, y, scroll_amount):
+        if self.is_background and self._post is not None:
+            self.check()
+            with self._bg_lock():
+                self._post.scroll(int(x), int(y), scroll_amount)
+            return
+        super().scroll(x, y, scroll_amount)
+
     def _wait_initial_foreground(self):
-        # 只有新任务的首次绑定允许请求一次前台。后续模块与执行中失焦均直接停止。
+        # 只有新任务的首次绑定允许请求一次前台。后续模块与执行中失焦默认直接停止。
         self._check_binding()
         deadline = time.monotonic() + 1.5
         if win32gui.GetForegroundWindow() != self.target:
             try:
                 win32gui.SetForegroundWindow(self.target)
             except pywintypes.error as exc:
-                raise RuntimeError('Windows 未允许切到前台。请从助手窗口手动启动任务。') from exc
+                from src.game_start import focus_window
+                if not focus_window(self.target):
+                    raise RuntimeError('Windows 未允许切到前台。请从助手窗口手动启动任务。') from exc
         since = None
         while True:
             self._check_binding()
@@ -230,6 +415,26 @@ class LiveInput(PynputInteraction):
             elif now - since >= .1:
                 return
             time.sleep(min(.025, deadline-now))
+
+    def _reclaim_foreground(self, *, timeout=0.8, force_top=False):
+        """在启用「失焦自动抢回焦点」且无手动按键/F10 时，尝试把绑定游戏窗口拉回前台。"""
+        self._check_binding()
+        if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in MANUAL_KEYS):
+            return False
+        if win32gui.GetForegroundWindow() == self.target and not force_top:
+            return True
+        from src.game_start import focus_window
+        focus_window(self.target)
+        deadline = time.monotonic() + timeout
+        while True:
+            self._check_binding()
+            if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in MANUAL_KEYS):
+                return False
+            if win32gui.GetForegroundWindow() == self.target:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(min(.025, max(0.0, deadline - time.monotonic())))
 
     def check_window(self, window):
         if (window.hwnd != self.target or (window.top_hwnd or window.hwnd) != self.target
@@ -249,14 +454,19 @@ class LiveInput(PynputInteraction):
 
     def check(self):
         self._check_binding()
+        if self.is_background:
+            return
         if win32gui.GetForegroundWindow() != self.target:
             if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in MANUAL_KEYS):
                 raise hard_stop('窗口失焦时检测到手动按键或鼠标，停止输入。')
-            # 弹窗或其他程序抢走前台：一键日常可在窗口恢复后从当前步骤继续。
-            raise blocked('所选窗口不在前台，已停止输入。')
+            # 不在持键路径内同步等待拉回焦点：先立即抛出 blocked 让外层松键，再由恢复阶段尝试拉回并走 2 秒新帧核对。
+            reclaim = self._reclaim_foreground if _reclaim_enabled() else None
+            raise blocked('所选窗口不在前台，已停止输入。', reclaim=reclaim)
 
     def clickable(self):
         self.check()
+        if self.is_background:
+            return True
         if self._any_input_held():
             raise hard_stop('检测到按键或鼠标按下，停止输入。')
         if self.point is not None:
@@ -267,17 +477,31 @@ class LiveInput(PynputInteraction):
             pos = win32gui.GetCursorPos()
             tol = getattr(self, '_click_tol', 0)
             if max(abs(pos[0] - target_screen[0]), abs(pos[1] - target_screen[1])) > tol:
+                # 真实光标偏移可能是用户松键后的手动接管，不自动移回，立即停止。
                 raise hard_stop('光标偏移，停止点击。')
             if (win32gui.WindowFromPoint(pos) != self.target
                     or win32gui.WindowFromPoint(target_screen) != self.target):
-                raise blocked('目标被遮挡，停止点击。', self.point)
+                reclaim = ((lambda: self._reclaim_foreground(force_top=True))
+                           if _reclaim_enabled() and not any(win32api.GetAsyncKeyState(k) & 0x8000 for k in MANUAL_KEYS)
+                           else None)
+                # 先立即抛出 blocked 让外层松键，再由恢复阶段尝试置顶并重新识别新帧。
+                raise blocked('目标被遮挡，停止点击。', self.point, reclaim=reclaim)
         return True
 
     @staticmethod
-    def _any_input_held():
-        return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 27, 91, 92))
+    def _any_input_held(ours=None):
+        """有鼠标键或功能键按着。ours 是程序自己正按着的那一个，不算。"""
+        return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in (1, 2, 4, 16, 17, 18, 27, 91, 92) if k != ours)
+
+    @property
+    def busy(self):
+        """正在做一次输入，或有键、鼠标键按着（自己按的、玩家按的都算）。这时不插进别的输入，画面先交还正在做的事。"""
+        return self.acting or any(win32api.GetAsyncKeyState(k) & 0x8000 for k in HOLDABLE)
 
     def _wait_keys_clear(self, guard=None, *, retries=15, interval=.08):
+        if self.is_background and win32gui.GetForegroundWindow() != self.target:
+            self.check()
+            return False
         waited = False
         for attempt in range(retries + 1):
             self.check()
@@ -334,6 +558,7 @@ class LiveInput(PynputInteraction):
                     self.check()
         raise hard_stop('连续多次尝试归位光标仍发生偏移，停止点击。')
 
+    @one_action
     def send_reward_esc(self, guard):
         # New modules only; old send()/confirmed() behavior unchanged.
         self.point = None
@@ -343,74 +568,44 @@ class LiveInput(PynputInteraction):
 
     def send_reward_point(self, action, point, guard):
         # Caller has validated a same-frame target and reserved its journal entry.
-        reward_areas = {
-            'training_tab': (547, 200, 775, 276),
-            'settings_menu': (1519, 281, 1600, 359),
-            'settings_settings': (1194, 31, 1256, 96),
-            'settings_classic': (1544, 510, 1715, 587),
-            'settings_fold': (1544, 510, 1715, 587),
-            'settings_pick_simple': (1550, 680, 1715, 737),
-            'settings_simple': (1793, 15, 1896, 111),
-            'roam_entry': (501, 445, 619, 515), 'roam_tab': (279, 201, 484, 277),
-            'roam_claim': (1470, 342, 1601, 781), 'footprint_claim': (291, 308, 365, 722),
-            'pass_entry': (1395, 392, 1535, 516),
-            'pass_tasks_tab': (850, 27, 931, 103), 'pass_track_tab': (760, 25, 836, 102),
-            'pass_track_claim': (1314, 950, 1498, 1025), 'pass_tasks_claim': (1314, 950, 1498, 1025),
-        }
-        if action in reward_areas:
-            l, t, r, b = reward_areas[action]
-            if not (l <= point[0] < r and t <= point[1] < b):
-                raise RuntimeError('日常目标超出允许区域')
-        elif action not in {'events_entry', 'sign_entry', 'calendar_entry', 'mail_entry',
-                            'signin_claim', 'mail_claim', 'reward_close_overlay',
-                            'calendar_claim', 'mail_all'}:
-            raise RuntimeError('不支持的日常输入')
-        self.click_client(action, point, guard)
+        self.click_client(action, click_policy.check_reward(action, point), guard)
 
+    @one_action
     def click_client(self, action, point, guard):
-        x, y = point
-        if not (0 <= x < 1920 and 0 <= y < 1080):
-            raise RuntimeError('目标超出客户区')
+        target = click_policy.check_point(point)
         # guard 通过 point 判断是否已悬停。不得把上次的光标位置当作本次落位。
         self.point = None
         guard()
         self._wait_keys_clear(guard)
-        w, h = self.size
-        client = scale_point(point, self.size)
-        if not (0 <= client[0] < w and 0 <= client[1] < h):
-            raise RuntimeError('目标超出实际客户区')
-        hover_wait = .045 if action == 'activity_hand' and y in (780, 938, 965) else .09
-        down_time, retry_wait = .06, .35
-        if action.startswith(('story_', 'map_')):
-            # 剧情和地图按钮无悬停动画，缩短落位等待、按下时长和光标被晃动后的重试间隔，归位与按键检查照旧。
-            hover_wait, down_time, retry_wait = .02, .04, .1
-        self._settle_cursor(client, hover_wait, guard, retry_wait=retry_wait)
+        client = click_policy.to_client(target, self.size)
+        timing = click_policy.timing(action, target[1], fast_ui=True)
+        self._settle_cursor(client, timing.hover, guard, retry_wait=timing.retry)
         self._click_tol = self._cursor_tol()
         try:
-            self.click(name=action, down_time=down_time)
+            self.click(name=action, down_time=timing.hold)
         finally:
             self._click_tol = 0
 
+    @one_action
     def training_turn(self, direction, guard, *, divisor=1):
-        # 鼠标单位，每个约 .0062 度，任何窗口大小都一样
-        step = {'left': -1000, 'right': 1000, 'left_small': -1000, 'right_small': 1000,
-                'left_edge': -3000, 'right_edge': 3000,
-                'left_far': -3000, 'right_far': 3000}.get(direction)
+        step = training_units(direction)
         if step is None or divisor not in (1, 2, 4, 8, 16) or not supported_size(self.size):
             raise RuntimeError('历练视角方向、步长或尺寸不明')
         turn(self, round(step/divisor), guard)
         return 'turned'
 
+    @one_action
     def center_cursor(self, units, guard):
         """转视角前把光标放到窗口正中，确认停稳、没有按着键，正中和落点都没有被别的窗口盖住；不成立就不转。
 
-        等 .07 秒，两次横移隔得太近会被游戏当成甩鼠标而放大。"""
+        等 .07 秒：玩家动过鼠标以后，隔得太近的几次横移只有头一次被放大，前后转得不一样，见 view_turn。"""
         x, y = self.size[0]//2, self.size[1]//2
         self._settle_cursor((x, y), .07, guard)
         self.point = None
         if win32gui.WindowFromPoint(win32gui.ClientToScreen(self.target, (x+units, y))) != self.target:
             raise RuntimeError('转向落点被其他窗口遮挡，未调整视角')
 
+    @one_action
     def hotel_turn_step(self, step, guard):
         """按相对步长分片平滑转动旅馆视角；每片<=60且间隔20ms落入引擎线性区，撞边先安全回位再续发。"""
         if type(step) is not int or step == 0 or abs(step) > 1600 or not supported_size(self.size):
@@ -469,16 +664,20 @@ class LiveInput(PynputInteraction):
                 time.sleep(.016)
         return 'turned'
 
-    def view_turn(self, units, guard):
-        """发一次横移转视角，右正左负；按着方向键跑动时也能用。
+    @one_action
+    def view_turn(self, units, guard, *, observing=False):
+        """发一次横移转视角，右正左负；按着方向键跑动时也能用。observing 表示程序正按住右键观察。
 
-        单独一次横移转多少度只跟移动量有关。隔得太近的几次会被游戏当成甩鼠标而放大，两次之间至少隔 .05 秒。
+        转多少度跟移动量、镜头灵敏度成正比；玩家动过鼠标以后还会被游戏放大约 4.2 倍，见 turn_rate。
+        连着转时两次之间至少隔 .05 秒，否则后面几次按没放大算，前后不一样。
         """
         check_view_turn(units, self.size)
         import win32con
         self.point = None
         guard()
-        self.clickable()
+        self.check()
+        if self._any_input_held(win32con.VK_RBUTTON if observing else None):
+            raise hard_stop('检测到按键或鼠标按下，停止输入。')
         middle = self.size[0]//2, self.size[1]//2
         home = win32gui.ClientToScreen(self.target, middle)
         if tuple(self.capture.get_abs_cords(*middle)) != home:
@@ -520,6 +719,7 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('培养目标滚动范围或列表复核无效')
         return self._scroll_once((900,650), guard, ticks=ticks, still_list=still_list)
 
+    @one_action
     def _scroll_once(self, point, guard, *, training=False, ticks=1, still_list=None):
         point = client_point(point, self.size)
         tol = self._cursor_tol()
@@ -589,6 +789,7 @@ class LiveInput(PynputInteraction):
             raise RuntimeError('不支持的操作')
         LiveInput._guarded_activity_keys(self, keys, seconds, guard, release_when)
 
+    @one_action
     def run(self, keys, seconds, guard, release_when):
         """按住方向键跑到 release_when 成立或时间到；横着、斜着跑都不带动镜头。"""
         check_run(keys, seconds, release_when)
@@ -600,6 +801,7 @@ class LiveInput(PynputInteraction):
         from src.daily_flow.key_runtime import hold_keys
         hold_keys(self._key_controller, keys, seconds, guard, release_when)
 
+    @one_action
     def _guarded_activity_keys(self, keys, seconds, guard, release_when):
         self.point = None
         guard()

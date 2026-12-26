@@ -7,6 +7,14 @@ from src.daily_flow.modules import energy_refill as er
 
 
 class RefillTest(unittest.TestCase):
+    def test_obtained_hint(self):
+        words = {(890, 208, 1030, 262): '已获得'}
+        with patch.object(er, '_text', lambda f, t, box: words.get(box, '')):
+            for hint, page in (('点击空白区域关闭', 'obtained'), ('点击空自区域关闭', 'obtained'),
+                               ('点击空白区域查看', 'unknown'), ('点击空白处继续', 'unknown')):
+                words[850, 970, 1070, 1012] = hint
+                self.assertEqual(er.read(None, None).page, page, hint)
+
     def test_bottles(self):
         for args, expected in (((41, 30, 2, 0, 1), 1), ((41, 30, 1, 0, 5), 0), ((10, 60, 3, 0, 3), 3),
                                ((10, 60, 3, 0, 0), 0), ((200, 60, 4, 0, 5), 0), ((10, 30, 6, 100, 1), 0),

@@ -8,8 +8,8 @@ MAX_SIZE = (3840, 2160)
 # 宽高比与 16:9 的相对偏差上限（含端点）为 1/ASPECT_TOLERANCE_DENOMINATOR，即 0.5%。
 # 1366×768 约差 0.05%，1920×1079 约差 0.09%。用整数比较，避免浮点在端点误拒。
 ASPECT_TOLERANCE_DENOMINATOR = 200
-# 自动调窗的候选客户区，OK 取第一个连同边框能放进主屏幕的尺寸。
-RESIZE_TO = ((1920, 1080), (1600, 900), (1366, 768), (1280, 720))
+# 尺寸不对时自动改成的客户区，取游戏所在屏幕放得下的第一个。前三档是常用的 4K、2K、1080p，其余留给小屏幕。
+RESIZE_TO = ((3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1366, 768), (1280, 720))
 # OK 原生画面检查的配置。原生容差为 1%，本项目为 0.5%，所以它只作补充，不能代替 unsupported_reason。
 # 不写 resize_to：原生检查会在尚未核对新帧时自行调窗，调窗只由启动流程在核实窗口后执行。
 NATIVE_SUPPORTED_RESOLUTION = {'ratio': '16:9', 'min_size': MIN_SIZE, 'force_ratio': True}
@@ -35,6 +35,16 @@ def unsupported_reason(size):
 
 def supported_size(size):
     return unsupported_reason(size) is None
+
+
+def size_problem(size):
+    """不支持的客户区尺寸哪里不对，给玩家看的一句话。日志仍用 unsupported_reason。"""
+    now = f'现在是 {size[0]}×{size[1]}'
+    if not _aspect_16_9(*size):
+        return f'分辨率不对：{now}，只认 16:9'
+    if size[0] < MIN_SIZE[0] or size[1] < MIN_SIZE[1]:
+        return f'窗口太小：{now}，至少要 {MIN_SIZE[0]}×{MIN_SIZE[1]}'
+    return f'分辨率太高：{now}，最高 {MAX_SIZE[0]}×{MAX_SIZE[1]}'
 
 
 # 最近一次 normalize_frame 的原始客户区尺寸。非 1920×1080 时，游戏界面并非按比例整体缩放：

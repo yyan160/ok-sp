@@ -15,9 +15,11 @@ if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.child_session_runtime import ChildInputBase
+from src.daily_flow import turn_rate
 from src.daily_flow.modules import marker_walk as mw
 from src.daily_flow.modules.marker_vision import screen_bearing
 
+TURNED = 2*turn_rate.START         # 没动过鼠标、灵敏度 5 时，转向的一步转多少度
 BODY = .4                          # 角色半径（米）
 PITCH, FOCAL, BACK, HIGH = 14., 975, 3., 1.8   # 镜头俯角、焦距、在角色身后和高出地面多少米
 SIDE = .5                          # 镜头在角色右侧多少米：录像里跑动时约 0.45，站定时约 1
@@ -171,14 +173,14 @@ class World:
         self.violations += type(step) is not int or step == 0 or abs(step) > 1600
         guard()
         self.calls.append(('turn', step))
-        self.yaw += step*mw.DEGREES*self.c.gain*(1+self.c.coast)
+        self.yaw += step*TURNED*self.c.gain*(1+self.c.coast)
         self.advance(abs(step)/60*.018)
 
     def hotel_steer(self, step, guard):
         self.violations += type(step) is not int or step == 0 or abs(step) > 60 or not self.down
         guard()
         self.calls.append(('steer', step))
-        self.yaw += step*mw.DEGREES*self.c.gain
+        self.yaw += step*TURNED*self.c.gain
 
     def activity_keys(self, keys, seconds, guard, release_when=None):
         self.violations += keys not in (('w',), ('a',), ('d',)) or not driver_accepts(keys, seconds, release_when)
@@ -223,6 +225,11 @@ def mirror(case):
 
 def wall(x1, z1, x2, z2):
     return ((x1, z1), (x2, z2))
+
+
+def rate_cases():
+    for gain in (.2, .4, 1, 2, 4.2, 8.4, 9):
+        yield Case(f'转角为初值的 {gain} 倍', (8, -50), gain=gain)
 
 
 def cases():

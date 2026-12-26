@@ -162,7 +162,8 @@ def load(ref=None):
 
 def run(world, modules=None):
     nav, coffee = modules or load()
-    task = Mock()
+    task = Mock(executor=None)
+    task.ocr.return_value = []    # 部分提示：文字读不出来
     task.sleep.side_effect = lambda s: setattr(world, 'clock', world.clock+s)
     native = SimpleNamespace(activity_keys=world.keys, click_client=world.click, send_reward_esc=Mock())
     frames = []

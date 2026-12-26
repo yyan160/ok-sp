@@ -303,7 +303,8 @@ def run_queue(task, native, lease, journal, plan, report, *, prepare):
                     raise TrainingSkip(str(error)) from error
             message = training_run.run_rounds(
                 current, task, native, lease, journal, sample, session.guard, target=item.target,
-                receipt=entry.receipt, direct_only=True, turn_probe=session.turn_probe, expected_energy=expected)
+                receipt=entry.receipt, direct_only=True, turn_probe=session.turn_probe,
+                measure_turn=session.measure_turn, expected_energy=expected)
         except TrainingSkip as error:
             entered = any(r.entered or r.submitted for r in entry.receipt.rounds)
             if same or entered or journal.has_pending():

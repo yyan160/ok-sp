@@ -73,7 +73,7 @@ class CoffeeExtraTest(unittest.TestCase):
             return self.reward.read_reward(self.frame,SimpleNamespace(ocr=ocr),self.hit,why=self.why)
         self.keys={'complete','stars','claim','skip','again'}
         ready=('260/300',),('消耗：','20'),('领取奖励',),('1/1','耗费空闲行程')
-        for answers, item in (((('26O/300',),),'空闲行程余额'), ((('19/300',),),'空闲行程不足 20'),
+        for answers, item in (((('26O/300',),),'空闲行程余额'), ((('19/300',),('消耗：','20')),'空闲行程不足 20'),
                               ((ready[0],('消耗：','40')),'领取价格'), ((*ready[:2],('重新挑战',)),'领取按钮文字'),
                               ((*ready[:3],('1/2','耗费空闲行程')),'领取份数'), ((*ready,('2000',)),'奖励数量')):
             with self.subTest(item):

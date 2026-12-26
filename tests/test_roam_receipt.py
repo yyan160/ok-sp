@@ -6,11 +6,13 @@ from itertools import chain, cycle
 import json
 import unittest
 
+from src.daily import READY, TODO, Item
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.modules.pc_ui import page
 from src.daily_flow.modules.reward_ui import CLOSE, ESC, MENU, OVERLAY, PC, ROAM, Profile, Snapshot, Target
 from src.daily_flow.modules import roam as roam_module
 from src.daily_flow.modules.roam import RoamModule
+from src.daily_flow.modules.roam_paging import RoamView
 from src.daily_flow.actions import WindowLeaseManager
 from tests.test_detective import Driver, HOME_VIEW, OVERLAY_VIEW, Screens, StageHarness, U, np
 
@@ -30,6 +32,17 @@ def roam(total, rows=(), gifts=None, done=(), targets=None):
     if targets is None:
         targets = (CLAIM,) if rows else (GIFT20,) if gifts == (20,) else ()
     return page(ROAM, targets, (total, rows, gifts, done))
+
+
+def listed(total, rows=(), others=0, gifts=None, done=(40, 20), all_read=True):
+    """带可见行的漫游页：可领的行在上，下面是 others 行未完成的任务。"""
+    view = roam(total, rows, gifts, done)
+    items = tuple(Item(n, f'1/1 · 足迹 +{v}', '领取', READY) for n, v in rows) + tuple(
+        Item(f'未完成{i}', '0/1 · 足迹 +20', '前往', TODO) for i in range(others))
+    targets = view.targets
+    if view.payload[2]:
+        targets += (Target('footprint_claim', (328, {100: 342, 60: 515}[view.payload[2][0]])),)
+    return RoamView(view.page, targets, view.payload + ((items,) if len(done) == 5 else ()), items, all_read)
 
 
 ALL_CLAIMED = roam(38, gifts=(20,))      # 三行一次消失，合计 +38，20 档亮起
@@ -62,9 +75,9 @@ class SlowScreens(Screens):
 
 @unittest.skipUnless(np is not None, 'NumPy required for FrameGate frames')
 class RoamReceiptTests(StageHarness):
-    def run_roam(self, *after, follow=(), record=None):
+    def run_roam(self, *after, follow=(), record=None, before=BEFORE):
         phase = after if isinstance(after[-1], cycle) else list(after)
-        self.screens = SlowScreens(self.clock, ([MENU_ROAM], [BEFORE], phase, *follow))
+        self.screens = SlowScreens(self.clock, ([MENU_ROAM], [before], phase, *follow))
         self.driver = Driver(self.screens, self.task)
         if record is not None:
             send = self.driver.send
@@ -142,6 +155,75 @@ class RoamReceiptTests(StageHarness):
         result = self.run_roam(U, U, roam(48, gifts=(40, 20), targets=()))
         self.assertKeptOnePending(result, '足迹增加超过已消失行合计 42 帧',
                                   '（足迹差额 +48，消失 3 行合计 +38）')
+
+    # 4K 录像：可见 3 行全可领，合计 +120；点一次后 50 数到 240，看不到的行也领了，可见行里没有可领的了。
+    SEEN = listed(50, (('任务甲', 20), ('任务乙', 20), ('任务丙', 80)))
+
+    def after_all(self, total, **options):
+        return listed(total, others=3, **options)
+
+    def assertSwept(self, result, total, extra):
+        self.assertEqual(self.driver.sent, ['roam_entry', 'roam_claim', 'footprint_claim', CLOSE, ESC])
+        self.assertEqual((result.status, result.verified_actions), (ModuleStatus.COMPLETED, 2))
+        self.assertIn(f'列表下方的任务也一起领了（足迹多 {extra}），初始 50，足迹 {total}，已达 100 档，礼盒已领 5/5', result.note)
+        self.assertFalse(self.journal.has_pending())
+
+    def follow_boxes(self, total):
+        return ([OVERLAY_VIEW], [self.after_all(total, done=TIERS)], [HOME_VIEW])
+
+    def test_one_click_also_takes_the_finished_rows_below_the_list(self):
+        counting = [self.after_all(n) for n in (107, 137, 170, 207, 230)]     # 170 正好等于可见行合计
+        result = self.run_roam(self.SEEN, U, *counting, self.after_all(240), follow=self.follow_boxes(240),
+                               before=self.SEEN)
+        self.assertSwept(result, 240, 70)
+
+    def test_number_caught_halfway_is_never_the_result(self):
+        # 两帧同为 200，不到 1.5 秒又继续加：等到真正停稳的 240。
+        halfway = self.after_all(200)
+        result = self.run_roam(U, halfway, halfway, self.after_all(240), follow=self.follow_boxes(240), before=self.SEEN)
+        self.assertSwept(result, 240, 70)
+        self.fresh()
+        result = self.run_roam(U, cycle([halfway, halfway, self.after_all(240), self.after_all(240)]), before=self.SEEN)
+        self.assertKeptOnePending(result, '足迹多于已消失行合计，等数字停稳 43 帧', '消失 3 行合计 +120）')
+
+    def test_more_than_the_visible_rows_stays_strict(self):
+        rows = self.SEEN.payload[1]
+        new = ('任务丁', 20)
+        cases = {
+            '最下面一行不可领': (listed(50, rows, others=1), self.after_all(240), 'excess'),
+            '有行没读清': (listed(50, rows, all_read=False), self.after_all(240), 'excess'),
+            '多出的不是 10 的倍数': (self.SEEN, self.after_all(245), 'excess'),
+            '还有可领的行': (self.SEEN, listed(240, (new,), others=2), 'excess'),
+            '可见行没领完': (self.SEEN, listed(240, rows[2:], others=2), 'excess'),
+            '目标行还在': (self.SEEN, listed(240, rows[:1], others=2), 'target'),
+            '剩余行奖励变了': (self.SEEN, listed(240, (('任务丙', 60),), others=2), 'row_value'),
+            '没点礼盒却打了勾': (self.SEEN, self.after_all(240, done=(60, 40, 20)), 'excess'),
+            '档位和足迹不符': (self.SEEN, self.after_all(240, gifts=(60,)), 'tier'),
+            '足迹没增加': (self.SEEN, self.after_all(50), 'not_increased'),
+        }
+        for label, (before, after, code) in cases.items():
+            with self.subTest(label):
+                self.fresh()
+                self.assertEqual(receipt_evidence(before, after)[0], code)
+                self.assertKeptOnePending(self.run_roam(U, after, before=before))
+
+    def test_rows_below_are_also_taken_beyond_100_and_with_all_boxes(self):
+        rows = self.SEEN.payload[1]
+        for done, sent in (((80, 60, 40, 20), ['footprint_claim', CLOSE]), (TIERS, [])):
+            with self.subTest(done=done):
+                self.fresh()
+                before = listed(150 if done == TIERS else 90, rows, done=done)
+                total = before.payload[0] + 150
+                follow = self.follow_boxes(total) if sent else ([HOME_VIEW],)
+                result = self.run_roam(U, self.after_all(total, done=done), follow=follow, before=before)
+                self.assertEqual(self.driver.sent, ['roam_entry', 'roam_claim', *sent, ESC])
+                self.assertEqual(result.status, ModuleStatus.COMPLETED)
+                self.assertIn('（足迹多 30）', result.note)
+                self.assertFalse(self.journal.has_pending())
+
+    def test_recheck_after_a_settled_total_names_the_moving_target(self):
+        a, b = (page(ROAM, (Target('footprint_claim', (328, y)),), self.after_all(240).payload) for y in (342, 343))
+        self.assertEqual(roam_module.recheck_reason(self.SEEN, [a, b]), '下一目标位置未连续两帧一致')
 
     # 足迹计数动画：中途读数不算，追平后两帧一致才继续；停在半途则说明原因。
     def test_footprint_animation_waits_until_total_matches(self):

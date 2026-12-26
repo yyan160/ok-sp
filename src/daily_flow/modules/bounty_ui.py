@@ -2,6 +2,7 @@
 
 坐标为 1920×1080，取自 4K 实录（未入库）。海报、头像都按画面上的名字和形状认，不存某个悬赏的图。"""
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import lru_cache
 from math import ceil, hypot
 import re
@@ -19,11 +20,12 @@ TITLE_AREA = (100, 40, 270, 90)
 EMPTY_AREA, NAME_AREA = (850, 540, 1085, 600), (780, 575, 1135, 645)
 PANEL_AREA, FIGHT_AREA = (1350, 30, 1770, 90), (1350, 200, 1560, 900)  # 「敌人预览」的高低随说明长短变
 BUTTON_AREA = (1440, 955, 1800, 1022)       # 追踪调查、未发现悬赏目标、快速移动、前往、结束观察
-PROMPT_AREA, CONFIRM_AREA = (660, 495, 1260, 565), (1050, 610, 1220, 670)
+PROMPT_AREA, CONFIRM_AREA, CANCEL_AREA = (660, 495, 1260, 565), (1050, 610, 1220, 670), (700, 610, 870, 670)
 ACCEPT_AREA = (980, 685, 1215, 745)
 SLOT_AREAS = ((370, 625, 705, 725), (775, 625, 1115, 725), (1230, 625, 1565, 725))
 TIMER_AREAS = ((370, 765, 705, 825), (775, 765, 1115, 825), (1230, 765, 1565, 825))
 RANK_AREAS = ((320, 200, 480, 410), (785, 200, 945, 410), (1235, 200, 1395, 410))   # 海报左上角的等级字母
+OFFER_AREA, OFFER_TILT = (440, 640, 760, 745), 14   # 点开海报后左边那张大海报上的名字
 KEY_AREA, LABEL_AREA = (985, 535, 1300, 590), (380, 90, 1560, 530)
 MOUSE_AREA = (1786, 758, 1872, 808)         # 右下角左键提示：抓取、宣战
 OBJECTIVE_AREA = (60, 250, 330, 290)
@@ -140,6 +142,15 @@ def confirm(frame, task):
     return find(frame, task, CONFIRM_AREA, '确认') if TRAVEL in asked and '追踪目标' in asked else None
 
 
+def nearer(frame, task):
+    """人比思维图钉离目标还近时会再问一次「当前位置更接近目标点，是否确认使用快速移动？」：「取消」和「确认」的位置。"""
+    asked = ''.join(text for text, _ in read(frame, task, PROMPT_AREA))
+    if TRAVEL not in asked or '更接近目标' not in asked:
+        return None
+    buttons = find(frame, task, CANCEL_AREA, '取消'), find(frame, task, CONFIRM_AREA, '确认')
+    return buttons if all(buttons) else None
+
+
 def ranked(frame, area):
     """海报左上角有红色的等级字母（A、S）。"""
     x0, y0, x1, y1 = area
@@ -155,8 +166,7 @@ def slots(frame, task):
     for area, tilt, timer, rank in zip(SLOT_AREAS, TILTS, TIMER_AREAS, RANK_AREAS):
         clock = re.search(r'(\d\d)[:：](\d\d)[:：](\d\d)', ''.join(text for text, _ in read(frame, task, timer)))
         name = named(read(frame, task, area, tilt=tilt))
-        if not name and clock is None and ranked(frame, rank) and any(
-                set(text) <= set('？?') for text, _ in read(frame, task, area, tilt=tilt, threshold=.5)):
+        if not name and clock is None and ranked(frame, rank) and questioned(frame, task, area, tilt):
             name = SECRET
         found.append(Slot(name, None if clock is None else int(clock[1])*3600 + int(clock[2])*60 + int(clock[3])))
     return tuple(found)
@@ -164,6 +174,30 @@ def slots(frame, task):
 
 def accept(frame, task):
     return find(frame, task, ACCEPT_AREA, '接取悬赏令')
+
+
+def offer(frame, task):
+    """点开的悬赏令：(名字, 「接取悬赏令」的位置)。名字和按钮都读到才算打开。"""
+    point = accept(frame, task)
+    if point is None:
+        return None
+    name = named(read(frame, task, OFFER_AREA, tilt=OFFER_TILT)) or (
+        SECRET if questioned(frame, task, OFFER_AREA, OFFER_TILT) else None)
+    return (name, point) if name else None
+
+
+def questioned(frame, task, area, tilt):
+    """名字的位置只写着问号。"""
+    return any(set(text) <= set('？?') for text, _ in read(frame, task, area, tilt=tilt, threshold=.5))
+
+
+def same(name, other):
+    """两处读到的是不是同一个悬赏。引号等标点有时读不到，只比字；多读或漏读一个字不算换了人。"""
+    first, second = (re.sub(r'\W', '', text) for text in (name, other))
+    if not first or not second:
+        return name == other
+    match = sum(block.size for block in SequenceMatcher(None, first, second, autojunk=False).get_matching_blocks())
+    return match >= max(len(first), len(second))-1 and match >= 2
 
 
 def prompt(frame, task, name):

@@ -101,7 +101,25 @@ def draw_badge(image, x, y, scale=1., glyph='star'):
     area[:] = np.round(area*(1-cover)+cv2.GaussianBlur(shrink(big), (0, 0), .65)*(cover > 0))
 
 
-def scene(markers=(), panel=((0, CREAM, 'house'),), maps=(), size=(1920, 1080), badges=()):
+def draw_patrol(image, x, y, scale):
+    """在 1920×1080 坐标 (x, y) 处画巡逻点：白边的菱形，里面是深浅不一的头像，下方有柔和的投影。"""
+    half, fine = 60, 4
+    cx, cy = round(x*2), round(y*2)
+    axis = (np.arange(2*half*fine)+.5)/fine-half
+    dx, dy = np.meshgrid((axis+cx-x*2)/2/scale, (axis+cy-y*2)/2/scale)
+    far = abs(dx)+abs(dy)
+
+    def cover(mask):
+        return mask.astype('float32').reshape(2*half, fine, 2*half, fine).mean((1, 3))[..., None]
+    area = image[cy-half:cy+half, cx-half:cx+half]
+    shadow = cv2.GaussianBlur(cover(abs(dx-1)+abs(dy-3) <= 15.7), (0, 0), 3*scale)[..., None]
+    patch = area.astype('float32')*(1-.5*shadow)
+    for mask, shade in ((far <= 13, 110), (np.hypot(dx, dy+1) <= 5, 160), ((far >= 12.2) & (far <= 15.7), 235)):
+        patch = patch*(1-cover(mask))+shade*cover(mask)
+    area[:] = np.round(patch)
+
+
+def scene(markers=(), panel=((0, CREAM, 'house'),), maps=(), size=(1920, 1080), badges=(), patrols=()):
     image = scenery().copy()
     for row, colour, kind in panel:
         draw(image, mv.ICON_X, ROW[row], 1., colour, kind)
@@ -112,6 +130,8 @@ def scene(markers=(), panel=((0, CREAM, 'house'),), maps=(), size=(1920, 1080), 
         draw(image, cx+rim*sin(radians(angle)), cy-rim*cos(radians(angle)), mv.MAP, colour, kind)
     for badge in badges:
         draw_badge(image, *badge)
+    for patrol in patrols:
+        draw_patrol(image, *patrol)
     if size != (3840, 2160):
         image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
     return normalize_frame(image)
@@ -245,6 +265,65 @@ class BountyTest(unittest.TestCase):
         alone = mv.find_marker(scene(badges=[(x, y)]), Reader(()), kind=mv.BOUNTY)
         self.assertTrue(alone.edge and alone.rough)
         self.assertEqual((round(alone.bearing), alone.metres), (90, None))
+
+
+def on_map(angle, far):
+    """小地图上相对正前方 angle 度、离中心 far 像素的巡逻点图标。"""
+    cx, cy, _ = mv.MAP_AT
+    return cx+far*sin(radians(angle)), cy-far*cos(radians(angle)), mv.BORDER_MAP
+
+
+class PatrolTest(unittest.TestCase):
+    """路上跟着正在追踪的高危人员巡逻点走。"""
+
+    def find(self, frame, *words):
+        return mv.find_marker(frame, Reader(*words) if words else None, kind=mv.PATROL)
+
+    def test_near_point_is_measured_on_the_minimap_alone(self):
+        for size in SIZES:
+            for angle, far in ((0, 34), (75, 45), (-150, 50)):
+                with self.subTest(size=size, angle=angle):
+                    found = self.find(scene(patrols=[on_map(angle, far)], size=size))
+                    self.assertAlmostEqual(found.bearing, angle, delta=2)
+                    self.assertAlmostEqual(found.metres, far*mv.MAP_METRES, delta=1)
+                    self.assertFalse(found.edge or found.rough)
+
+    def test_far_point_reads_its_distance_under_the_mark_in_the_scene(self):
+        for size in SIZES:
+            with self.subTest(size=size):
+                frame = scene(patrols=[on_map(20, 67), (1315, 420, mv.BORDER)], size=size)
+                found = self.find(frame, ('195m',))
+                self.assertAlmostEqual(found.bearing, 20, delta=2)
+                self.assertEqual(found.metres, 195)
+
+    def test_far_point_behind_the_back_has_only_a_direction(self):
+        for size in SIZES:
+            with self.subTest(size=size):
+                found = self.find(scene(patrols=[on_map(130, 67)], size=size), ())
+                self.assertAlmostEqual(found.bearing, 130, delta=2)
+                self.assertIsNone(found.metres)
+
+    def test_the_mark_in_the_scene_tells_the_tracked_one_from_another_on_the_minimap(self):
+        """路过别的巡逻点时，小地图上同时有两个同样的图标。"""
+        cx, cy, rx, ry = mv.RING
+        for size in SIZES:
+            for target, other, at in ((25, -100, (1415, 420)), (-140, 60, (cx-rx*sin(radians(55)), cy+ry*cos(radians(55))))):
+                with self.subTest(size=size, target=target):
+                    frame = scene(patrols=[on_map(target, 67), on_map(other, 40), (*at, mv.BORDER)], size=size)
+                    self.assertAlmostEqual(self.find(frame, ()).bearing, target, delta=2)
+        self.assertIsNone(self.find(scene(patrols=[on_map(25, 67), on_map(-100, 40)])))
+
+    def test_other_marks_are_not_patrol_points(self):
+        for name, frame in {
+                '任务': dict(markers=[(960, 300, CREAM, 'house')], maps=[(30, CREAM, 'house')]),
+                '支线': dict(markers=[(960, 300, CYAN, 'gem')], maps=[(30, CYAN, 'gem')]),
+                '未接取': dict(markers=[(960, 300, CREAM, 'ask')], maps=[(-60, CREAM, 'ask')]),
+                '悬赏': dict(badges=[(876, 551)]), '没有': {}}.items():
+            for size in SIZES:
+                with self.subTest(name, size=size):
+                    self.assertIsNone(self.find(scene(size=size, **frame)))
+        self.assertIsNone(mv.find_marker(scene(patrols=[on_map(30, 40)])))
+        self.assertIsNone(mv.find_marker(scene(patrols=[on_map(30, 40)]), kind=mv.BOUNTY))
 
 
 class StillnessTest(unittest.TestCase):

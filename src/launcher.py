@@ -1,258 +1,7 @@
-"""普通桌面的命令行任务在 OK 初始化前连接游戏。"""
-
-import logging
-import os
-import subprocess
+"""普通桌面 GUI 和命令行共用的标题页登录。"""
 import time
-from pathlib import Path
 
 from src import game_start
-from src.child_session_agent import LAUNCHER_EXES, _launcher_control as _cn_launcher_control
-from src.config import GAME_EXE, game_window
-
-
-LOG = logging.getLogger(__name__)
-CACHE = Path("configs/official_launcher.txt")
-UNINSTALL_KEY = (
-    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SilverPalaceLauncherCN"
-)
-
-
-def _registered_paths():
-    yield from _paths_for_key(UNINSTALL_KEY)
-    yield from _paths_for_key(UNINSTALL_KEY.removesuffix("CN") + "Global")
-
-
-def _paths_for_key(key_name):
-    import winreg
-
-    folders, icons = [], []
-    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
-        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-            try:
-                with winreg.OpenKey(
-                    root, key_name, 0, winreg.KEY_READ | view
-                ) as key:
-                    for name, bucket in (
-                        ("InstallLocation", folders),
-                        ("DisplayIcon", icons),
-                    ):
-                        try:
-                            value, kind = winreg.QueryValueEx(key, name)
-                        except FileNotFoundError:
-                            continue
-                        if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
-                            bucket.append(os.path.expandvars(value.strip()))
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                LOG.warning("读取启动器注册表失败 %s", exc)
-    for folder in folders:
-        names = ("Launcher.exe", "SilverPalaceLauncherCN.exe") if key_name == UNINSTALL_KEY else ("Launcher.exe",)
-        for exe in names:
-            yield Path(folder.strip('"')) / exe
-    for icon in icons:
-        path, comma, index = icon.rpartition(",")
-        if comma and index.strip().lstrip("-").isdigit():
-            icon = path.rstrip()
-        yield Path(icon.strip('"'))
-
-
-def _valid_path(path):
-    return (
-        path.is_absolute() and path.name.casefold() in LAUNCHER_EXES and path.is_file()
-    )
-
-
-def _official(path):
-    # 自动发现的路径可能来自用户可写的注册表或缓存。
-    if game_start._global_launcher(path):
-        return game_start.trusted_native_launcher(path) is True
-    script = """
-    $ErrorActionPreference = 'Stop'
-    $file = Get-Item -LiteralPath $env:SP_LAUNCHER_CHECK
-    $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
-    if ($sig.Status -ne 'Valid' -or $file.VersionInfo.ProductName -ne 'SilverPalace Launcher' -or
-        $sig.SignerCertificate.Subject -notmatch 'SERIALNUMBER=91310104MA7GFL126H(,|$)') { exit 1 }
-    """
-    shell = (
-        Path(os.environ["SystemRoot"])
-        / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    )
-    # 避免 Windows PowerShell 加载 pwsh 的不兼容模块。
-    env = os.environ.copy()
-    env.pop("PSMODULEPATH", None)
-    env["SP_LAUNCHER_CHECK"] = str(path)
-    try:
-        result = subprocess.run(
-            [str(shell), "-NoProfile", "-NonInteractive", "-Command", script],
-            env=env,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=15,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        LOG.warning("无法核验启动器 %s: %s", path, exc)
-        return False
-    if result.returncode:
-        LOG.warning("启动器签名或产品身份不匹配 %s", path)
-        return False
-    return True
-
-
-def _cache_path(path):
-    try:
-        CACHE.parent.mkdir(parents=True, exist_ok=True)
-        CACHE.write_text(str(path), encoding="utf8")
-    except OSError as exc:
-        LOG.warning("无法缓存启动器位置 %s", exc)
-
-
-def launcher_path():
-    override = os.environ.get("OK_SP_LAUNCHER_PATH", "").strip()
-    if override:
-        path = Path(override)
-        if not _valid_path(path):
-            raise RuntimeError("OK_SP_LAUNCHER_PATH 必须指向官方启动器的完整路径")
-        if not _official(path):
-            raise RuntimeError(
-                "OK_SP_LAUNCHER_PATH 指定的启动器未通过签名或产品身份验证"
-            )
-        return path
-
-    for path in dict.fromkeys(_registered_paths()):
-        if _valid_path(path) and _official(path):
-            _cache_path(path)
-            return path
-    try:
-        path = Path(CACHE.read_text(encoding="utf8").strip())
-    except FileNotFoundError:
-        LOG.debug("尚未缓存启动器位置")
-    except (OSError, UnicodeError) as exc:
-        LOG.warning("无法读取启动器缓存 %s", exc)
-    else:
-        if _valid_path(path) and _official(path):
-            return path
-    raise RuntimeError("未找到可验证的官方启动器，请设置 OK_SP_LAUNCHER_PATH")
-
-
-def game_running():
-    import psutil
-
-    return any(
-        (p.info["name"] or "").casefold() == GAME_EXE.casefold()
-        for p in psutil.process_iter(["name"])
-    )
-
-
-def restore(hwnd):
-    import win32con
-    import win32gui
-
-    if win32gui.IsIconic(hwnd):
-        win32gui.PostMessage(hwnd, win32con.WM_SYSCOMMAND, win32con.SC_RESTORE, 0)
-        return True
-    return False
-
-
-def _launcher_control(invoke=False):
-    # 国际服与国服启动器可能同时可见，不能让国服的 UIA 查询漏掉另一候选。
-    windows, unreadable = game_start._launcher_windows()
-    if any(w.exe.name.casefold() == game_start.GLOBAL_EXE or game_start._global_launcher(w.exe)
-           for w in windows):
-        if invoke or unreadable or len(windows) != 1 or not windows[0].titled:
-            raise RuntimeError("无法确定唯一的官方启动器，未点击")
-        return {"launcher_found": True, "global": windows[0], "hwnd": windows[0].hwnd}
-    return _cn_launcher_control(invoke=invoke)
-
-
-def start_game():
-    opened = False
-    path = None
-    selected = None
-    play = game_start.LauncherPlay()
-    deadline = time.monotonic() + 600
-    while time.monotonic() < deadline:
-        if game_running():
-            return
-        info = _launcher_control()
-        if info.get("ambiguous", False) or "launcher_found" not in info:
-            raise RuntimeError(info.get("reason", "无法确认启动器窗口"))
-        if not info["launcher_found"]:
-            if not opened and not game_running():
-                path = launcher_path()
-                subprocess.Popen([str(path)], cwd=path.parent)
-                opened = True
-        elif "global" in info:
-            from src.windows import _f10_pressed, focus_game
-            target = info["global"]
-            root = target.exe.parent if target.exe.name.casefold() == 'launcher.exe' else target.exe.parent.parent
-            if path and (not game_start._global_launcher(path) or path.parent != root):
-                raise RuntimeError("启动器安装目录不符，未点击")
-            if (selected and selected != target) or play.find() != target or _f10_pressed():
-                raise RuntimeError("启动器变化或已取消，未点击")
-            if not selected:
-                focus_game(target.hwnd)
-                opened = True
-                selected = target
-            if play.poll(lambda: _f10_pressed() or time.monotonic() >= deadline, expected=selected):
-                return
-        else:
-            if selected or (path and game_start._global_launcher(path)):
-                raise RuntimeError("启动器与已选区服不符，未点击")
-            opened = True
-            if (
-                "hwnd" in info
-                and not restore(info["hwnd"])
-                and info.get("startable", False)
-            ):
-                if game_running():
-                    return
-                result = _launcher_control(invoke=True)
-                if not result.get("invoked", False):
-                    raise RuntimeError(result.get("reason", "启动器点击失败"))
-                return
-        time.sleep(1)
-    raise RuntimeError("启动器未就绪，请检查登录或更新进度")
-
-
-def game_geometry():
-    from src.windows import win32_window, win32gui
-
-    window = game_window(
-        win32_window.find_all_visible_windows(),
-        win32gui.GetClassName,
-        allow_missing=True,
-    )
-    if window and not restore(window[0]):
-        _, _, width, height = win32gui.GetClientRect(window[0])
-        if min(width, height) > 200:
-            return window[0], width, height
-    return None
-
-
-def connect_task():
-    from src.windows import connect_game, prepare_desktop
-
-    prepare_desktop()
-
-    running = game_running()
-    if not running:
-        start_game()
-    deadline = time.monotonic() + (120 if running else 600)
-    stable_since = None
-    previous = None
-    while time.monotonic() < deadline:
-        current = game_geometry()
-        if current != previous:
-            previous = current
-            stable_since = time.monotonic()
-        if current and (running or time.monotonic() - stable_since >= 8):
-            config = connect_game()
-            install_task_entry(already_running=running)
-            return config
-        time.sleep(1)
-    raise RuntimeError("等待白银之城窗口超时，未重复点击启动器")
 
 
 def _global_title_point(boxes):
@@ -303,6 +52,7 @@ def enter_game(interaction, task, *, already_running):
         WindowTemporarilyBlocked,
         wait_until_ready,
     )
+    from src.monthly_card import MonthlyCard
 
     driver = interaction.foreground_input()
     international = game_start._global_install(getattr(getattr(driver, 'identity', None), 'path', None))
@@ -326,6 +76,7 @@ def enter_game(interaction, task, *, already_running):
         previous = None
         attempts = 0
         retry_at = 0
+        card = MonthlyCard(task)
 
         gate = FrameGate()
 
@@ -366,9 +117,9 @@ def enter_game(interaction, task, *, already_running):
             try:
                 driver.check()
                 frame = next_frame()
-                # 游戏已运行时，仅在标题页进入登录流程。
+                # 游戏已运行时，仅在标题页或月卡弹窗进入登录流程。
                 if already_running:
-                    if not title_target(frame):
+                    if not title_target(frame) and not card.target(frame):
                         return
                     already_running = False
                 page = _task_start_page(frame, task)
@@ -377,8 +128,13 @@ def enter_game(interaction, task, *, already_running):
                     task.log_info(f"已确认游戏页面 {page}")
                     return
                 previous = page
+                if card.after_esc() or (not page and card.handle(frame, driver, next_frame)):
+                    deadline = max(deadline, card.until)
+                    task.sleep(1)
+                    continue
                 if (
                     not page
+                    and not card.sent
                     and attempts < 2
                     and time.monotonic() >= retry_at
                     and (point := title_target(frame))
@@ -421,37 +177,3 @@ def enter_game(interaction, task, *, already_running):
         monitors = driver.hwnd_window.visible_monitors
         if driver in monitors:
             monitors.remove(driver)
-
-
-def install_task_entry(*, already_running):
-    from ok.task.TaskExecutor import TaskExecutor
-    from src.child_session_runtime import _task_needs_title_entry
-    from src.windows import focus_game
-
-    original = TaskExecutor._prepare_task_for_run
-
-    def prepare(executor, is_trigger_task):
-        task = executor.current_task
-        if is_trigger_task or not _task_needs_title_entry(task):
-            return original(executor, is_trigger_task)
-        # 仅为本次命令行启动接管首个游戏任务，后续手动任务沿用 OK 原流程。
-        TaskExecutor._prepare_task_for_run = original
-        wait_for_capture(executor)
-        original(executor, is_trigger_task)
-        interaction = executor.interaction
-        hwnd = interaction.capture.hwnd_window.hwnd
-        task.log_info(f"游戏截图已连接，切换前台 hwnd={hwnd}")
-        focus_game(hwnd)
-        enter_game(interaction, task, already_running=already_running)
-
-    TaskExecutor._prepare_task_for_run = prepare
-
-
-def wait_for_capture(executor):
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        executor.check_enabled()
-        if executor.interaction is not None and executor.connected():
-            return
-        time.sleep(0.1)
-    raise RuntimeError("等待游戏截图连接超时，未发送输入")

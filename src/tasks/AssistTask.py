@@ -7,15 +7,19 @@ from ok import TriggerTask
 from ok.ui.qt.kit import icon
 
 from src import task_settings
-from src.daily_flow.actions import acquire_window_lease, check_task_runtime
+from src.daily_flow import mode_prompt
+from src.daily_flow.actions import LeaseBusy, acquire_window_lease, check_task_runtime
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import combat, map_travel, qte, story
 from src.daily_flow.player_input import PlayerInput, last_input_tick, player_idle
 from src.daily_flow.window_retry import INTERRUPTIONS, RetryExhausted, WindowTemporarilyBlocked
+from src.tasks.AxisTask import AxisAssist
+from src.tasks.BaseSPTask import BaseSPTask
 from src.tasks.CombatTask import CombatTask
 from src.tasks.StoryTask import NUDGE, StoryTask
 
 QUIET = 1.         # 玩家松手多少秒后才接手
+BG_INPUT = '优先后台输入（PostMessage，实验）'
 FIGHT_LOST = 8.    # 战斗画面消失多少秒算打完；大招演出实测约 6 秒，太短会重复接手并多按一次锁敌
 STORY_LOST = 2.    # 剧情按钮消失多少秒就松手，让自动战斗能接手；这时还不算剧情结束
 FOLLOW = 1.        # 传送点完一下后，再盯多少秒看有没有下一个按钮
@@ -44,17 +48,38 @@ class Assist(TriggerTask):
         window = getattr(self.executor.method, 'hwnd_window', None)  # 刷新失败会撤掉截图方式
         return bool(window and window.hwnd) and win32gui.GetForegroundWindow() == window.hwnd
 
+    def wants_background(self):
+        return False
+
+    def can_run_window(self):
+        if not self.wants_background():
+            return self.on_foreground()
+        import win32gui
+        window = getattr(self.executor.method, 'hwnd_window', None)
+        hwnd = getattr(window, 'hwnd', 0)
+        return bool(hwnd and win32gui.IsWindow(hwnd) and win32gui.IsWindowVisible(hwnd) and not win32gui.IsIconic(hwnd))
+
+    def acquire_input(self):
+        if self.wants_background():
+            return self.executor.interaction.background_input()
+        return self.executor.interaction.foreground_input()
+
     def picture(self):
         from src.resolution import normalize_frame, unsupported_reason
         frame = self.frame
-        if frame is None or unsupported_reason(frame.shape[:2][::-1]):
+        if frame is None:
+            return None
+        if unsupported_reason(frame.shape[:2][::-1]):
+            from src.windows import fix_live_size
+            self._bound = False  # 窗口尺寸变了，接手前重新核对
+            fix_live_size()
             return None
         frame = normalize_frame(frame)
         self.executor.feature_set.check_size(frame)
         return frame
 
     def run(self):
-        if not self.on_foreground():
+        if not self.can_run_window():
             self._hits = 0
             return False
         if f10_down():  # 等待时按下也一直停着，直到用户重新开始
@@ -69,7 +94,7 @@ class Assist(TriggerTask):
         self._hits = self._hits + 1 if frame is not None and self.seen(frame) else 0
         if self._hits < self.sure:
             return False
-        if player_idle() < self.quiet:
+        if (not self.wants_background() or self.on_foreground()) and player_idle() < self.quiet:
             return False
         self._hits = 0
         INTERRUPTIONS.clear()
@@ -77,22 +102,26 @@ class Assist(TriggerTask):
             with acquire_window_lease() as lease:
                 if self.rebind or not self._bound:
                     self.executor.interaction.on_run()  # OK 只替普通任务调用；不调就不会绑定游戏窗口
-                native = self.executor.interaction.foreground_input()
+                native = self.acquire_input()
                 self._bound = True
                 try:
                     result = self.engage(native, lease)
                     if result:
                         self.info_set('状态', result)
                 finally:
-                    monitors = native.hwnd_window.visible_monitors
-                    if native in monitors:
-                        monitors.remove(native)
+                    if hasattr(native, 'on_destroy'):
+                        native.on_destroy()
+                    else:
+                        monitors = native.hwnd_window.visible_monitors
+                        if native in monitors:
+                            monitors.remove(native)
         except RuntimeError as error:
             self._bound = False
             if f10_down():
                 self.executor.pause()
                 self.info_set('状态', '已按 F10 停止实时辅助')
-            elif isinstance(error, (WindowTemporarilyBlocked, RetryExhausted)) or any(w in str(error) for w in YIELD):
+            elif (isinstance(error, (LeaseBusy, WindowTemporarilyBlocked, RetryExhausted))
+                  or any(w in str(error) for w in YIELD)):
                 self.info_set('状态', f'先让开：{error}')
             elif not self.wait_for_player(error):
                 raise  # 框架会关掉这一项的开关并报告
@@ -103,31 +132,84 @@ class Assist(TriggerTask):
         return False
 
 
-class CombatAssist(Assist, CombatTask):
+class FightAssist(Assist):
+    """战斗里同一时刻只能有一项做主：打开一项就自动关掉其他几项。"""
+
+    def enable(self):
+        for other in self.executor.trigger_tasks:
+            if other is not self and isinstance(other, FightAssist) and other.enabled:
+                other.disable()
+                self.log_info(f'已打开「{self.name}」，自动关掉「{other.name}」')
+        super().enable()
+
+
+class AxisTask(AxisAssist, FightAssist, CombatTask):
+    lost_after = FIGHT_LOST
+
+
+class CombatAssist(FightAssist, CombatTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动战斗（常驻）'
         self.description = '开着时，看到战斗就自动打，打完继续等。你持续操作（按住、连按或转视角）就让开，误碰一两下不停；松手约一秒后接着打。'
         self.instructions = ('副本、剧情和街头揭发后的战斗都认；观察路人和按「揭发」仍由你来。'
-                             '边打边看有没有开简化模式，没开会提醒，不停手。长按 F10 停止。')
+                             '边打边看有没有开简化模式，没开会提醒，不停手。长按 F10 停止。'
+                             '开启「优先后台输入（PostMessage，实验）」后可在游戏失焦时后台出招。')
+        self.default_config[BG_INPUT] = False
         self.trigger_interval = .3
         self.arrange_settings()
 
+    def arrange_settings(self):
+        task_settings.arrange(
+            self, [combat.ATTACK, combat.OPTIONAL['parry'], combat.OPTIONAL['dodge']],
+            [BG_INPUT, combat.FINISH, combat.LOCK_ONCE, combat.SINGLE, '大招 Q', '技能 E', '总超时（秒）'],
+            descriptions={
+                **combat.DESCRIPTIONS,
+                BG_INPUT: '实验功能，默认关闭。普攻/化解/闪避走后台消息，不抢鼠标焦点。',
+            },
+            tips=combat.TIPS)
+
+    def wants_background(self):
+        return bool(getattr(self, 'config', {}).get(BG_INPUT, False))
+
     def seen(self, frame):
         from types import SimpleNamespace
+        if not self.wants_background() and mode_prompt.cancel_button(frame, self):
+            return True
         only = SimpleNamespace(config={combat.SINGLE: self.config.get(combat.SINGLE)})
         hit = combat.frame_hit(frame, self.executor.feature_set)
         return combat.Player(untimed=True).step(frame, only, hit)['page'] == 'combat'
 
     def engage(self, native, lease):
+        if mode_prompt.cancel_button(self.picture(), self):     # 没在战斗时弹出来的：取新画面时会关掉它，接着等
+            self.next_frame()
+            return
         journal = ActionJournal()
         journal.assert_clear()
         self.info_set('状态', '看到战斗，接手')
-        with PlayerInput() as player:
+        bg = bool(getattr(native, 'is_background', False))
+        with PlayerInput() as raw_player:
+            player = _ForegroundPlayer(raw_player, self.on_foreground) if bg else raw_player
             result = combat.run_combat(self, native, lease, journal, lost_after=FIGHT_LOST, untimed=True,
                                        person=player)
         return '战斗结束，继续等下一场' if result.startswith('战斗画面消失') else result
+
+
+class _ForegroundPlayer:
+    """后台模式下仅在游戏窗口位于前台时把玩家键鼠视为接管，避免在其他窗口打字误停后台自动战斗。"""
+
+    def __init__(self, player, on_foreground):
+        self._player = player
+        self._on_foreground = on_foreground
+
+    def acting(self, now=None):
+        return self._player.acting(now) if self._on_foreground() else False
+
+    touched = property(lambda self: self.acting())
+
+    def take_click(self):
+        return self._player.take_click() if self._on_foreground() else False
 
 
 class StoryAssist(Assist, StoryTask):
@@ -186,7 +268,7 @@ class _Changed(RuntimeError):
     """准备点的时候画面已经变了，这一下不点。"""
 
 
-class TravelAssist(Assist):
+class TravelAssist(Assist, BaseSPTask):
     quiet = 0.  # 要的就是快：玩家点开地点后马上接着点，不等他停手
     sure = 1    # 按钮按字形核对过，一帧就够
     rebind = False

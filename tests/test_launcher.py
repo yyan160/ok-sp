@@ -1,11 +1,8 @@
-import os
 import sys
 import unittest
 from itertools import chain, repeat
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import ModuleType
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -15,62 +12,6 @@ from src.daily_flow.window_retry import INTERRUPTIONS, WindowTemporarilyBlocked,
 
 
 class LauncherTests(unittest.TestCase):
-    def test_running_game_skips_launcher(self):
-        with (
-            patch.object(launcher, "game_running", return_value=True),
-            patch.object(launcher, "_launcher_control") as control,
-        ):
-            launcher.start_game()
-            control.assert_not_called()
-
-    def test_cold_start_opens_once_and_waits_for_ready(self):
-        missing = {"launcher_found": False}
-        ready = {"launcher_found": True, "hwnd": 7, "startable": True}
-        with (
-            patch.object(launcher, "game_running", return_value=False),
-            patch.object(launcher, "launcher_path", return_value=Path("Launcher.exe")),
-            patch.object(launcher.subprocess, "Popen") as spawn,
-            patch.object(launcher.time, "sleep"),
-            patch.object(launcher, "restore", return_value=False),
-            patch.object(launcher, "_launcher_control") as control,
-        ):
-            control.side_effect = [
-                missing,
-                missing,
-                dict(ready, startable=False),
-                ready,
-                {"invoked": True},
-            ]
-            launcher.start_game()
-            spawn.assert_called_once()
-            self.assertEqual(control.call_args_list, [call()] * 4 + [call(invoke=True)])
-
-    def test_unsigned_launcher_rejected_from_every_source(self):
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "Launcher.exe"
-            path.touch()
-            cache = Path(folder) / "cached.txt"
-            for source in ("override", "registry", "cache"):
-                if source == "cache":
-                    cache.write_text(str(path), encoding="utf8")
-                with (
-                    self.subTest(source=source),
-                    patch.dict(
-                        os.environ,
-                        OK_SP_LAUNCHER_PATH=str(path) if source == "override" else "",
-                    ),
-                    patch.object(launcher, "CACHE", cache),
-                    patch.object(
-                        launcher,
-                        "_registered_paths",
-                        return_value=[path] if source == "registry" else [],
-                    ),
-                    patch.object(launcher, "_official", return_value=False) as verify,
-                    self.assertRaises(RuntimeError),
-                ):
-                    launcher.launcher_path()
-                verify.assert_called_once_with(path)
-
     def test_stop_or_overlay_after_move_prevents_mouse_down(self):
         point = (420, 320)
         for reason in ("F10", "covered"):
@@ -162,6 +103,7 @@ class TitleHarness:
     def __init__(self, size=(1280, 720), *, title_until=None, home_at=None,
                  home_after_click=5.0, already_running=False):
         self.task, self.interaction = Mock(), Mock()
+        self.task.ocr = lambda **_: []  # 没有月卡弹窗
         self.driver = driver = self.interaction.foreground_input.return_value
         driver.size = size
         driver.hwnd_window.visible_monitors = [driver]

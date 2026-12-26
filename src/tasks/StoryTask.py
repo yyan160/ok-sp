@@ -4,7 +4,7 @@
 游戏窗口不在前台时只等待，不点击。剧情里出现带 F 徽标的选项时按 F 选当前项。"""
 from time import monotonic
 
-from ok import BaseTask
+from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 
 from src.daily_flow.actions import acquire_window_lease, check_task_runtime
@@ -21,7 +21,7 @@ NUDGE_AFTER = 3
 NUDGE = '没点上，请移动一下鼠标，动了会自动继续'
 
 
-class StoryTask(BaseTask):
+class StoryTask(BaseSPTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')

@@ -1,5 +1,7 @@
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from src.estate import CITY, DONE, EMPTY, ESTATE, HOME, MENU, READY, UNKNOWN, EstateSession, View
 
@@ -47,6 +49,36 @@ class EstateTests(unittest.TestCase):
         self.assertEqual(self.feed(replace(self.paid, cooldown=301)).page, UNKNOWN)
         self.assertFalse(replace(self.first, amount=(None, 0)).ready)
         self.assertFalse(replace(self.first, amount=(0, 0), red=True).ready)
+
+    def test_shared_reader_uses_callers_frame_threshold_and_single_line_ocr(self):
+        try:
+            from src import estate_reader
+        except ModuleNotFoundError as error:
+            if error.name not in ('numpy', 'cv2', 'ok'):
+                raise
+            self.skipTest(f'需要本机 OK 识别环境：{error.name}')
+
+        # 不让 Mock 保留整帧画面。不同哨兵区分原帧、区域与单行。
+        frame, crop, line, features = object(), object(), object(), object()
+        ocr = Mock(return_value=['地产'])
+        engine = Mock()
+        engine.ocr.return_value = ([('300', .96)], None)
+        executor = SimpleNamespace(feature_set=features, ocr_lib=Mock(return_value=engine))
+        task = SimpleNamespace(executor=executor, ocr=ocr)
+        result = View(ESTATE), [], ['模板命中']
+
+        def inspect(got, templates, read, recognize):
+            self.assertIs(got, frame)
+            self.assertIs(templates, features)
+            self.assertEqual(read(crop), ['地产'])
+            self.assertEqual(recognize(line), [('300', .96)])
+            return result
+
+        with patch.object(estate_reader, 'inspect', inspect):
+            self.assertIs(estate_reader.read_estate(task, frame, .83), result)
+        ocr.assert_called_once_with(frame=crop, threshold=.83)
+        executor.ocr_lib.assert_called_once_with('default')
+        engine.ocr.assert_called_once_with(line, det=False)
 
     def test_moving_income_arrows_are_not_receipt_animation(self):
         try:

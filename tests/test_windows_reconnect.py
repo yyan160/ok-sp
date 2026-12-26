@@ -197,6 +197,28 @@ class ReconnectTests(unittest.TestCase):
             dm.refresh.assert_called_once_with()
             self.assertEqual(dm.config['selected_hwnd'], 0)
 
+    def test_auto_connect_runs_while_triggers_only_watch(self):
+        """模糊保持和实时辅助一直轮转，不算有任务；普通任务、正在操作和正在启动时不刷新。"""
+        from src.daily_flow.actions import acquire_window_lease
+        dm = SimpleNamespace(hwnd_window=SimpleNamespace(exists=True, hwnd=20), capture_method=None,
+                             refresh=Mock(), config={'selected_hwnd': 0})
+        pump, task = SimpleNamespace(enabled=True), SimpleNamespace(enabled=False)
+        executor = SimpleNamespace(current_task=pump, current_job=None, onetime_tasks=[task], trigger_tasks=[pump])
+        controller = SimpleNamespace(starting=False)
+        with patch.object(og, 'device_manager', dm), patch.object(og, 'exit_event', None, create=True), \
+             patch.object(og, 'executor', executor), patch.object(og, 'app', SimpleNamespace(start_controller=controller)), \
+             patch.object(windows, '_capture_ready', return_value=False), patch.object(windows, '_auto_last_request', 0.):
+            controller.starting = True
+            windows._maybe_auto_connect()
+            controller.starting, task.enabled = False, True
+            windows._maybe_auto_connect()
+            task.enabled = False
+            with acquire_window_lease():
+                windows._maybe_auto_connect()
+            dm.refresh.assert_not_called()
+            windows._maybe_auto_connect()
+            dm.refresh.assert_called_once_with()
+
     def test_maybe_auto_connect_repairs_none_selected_hwnd_to_zero(self):
         dm = SimpleNamespace(
             hwnd_window=SimpleNamespace(exists=True, hwnd=20),

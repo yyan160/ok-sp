@@ -1,5 +1,6 @@
 """自动悬赏：读画面的规则，以及用一个小状态机代替游戏走完整流程。不启动游戏，不发真实输入。"""
 from contextlib import ExitStack
+from math import radians, tan
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
@@ -7,11 +8,12 @@ from unittest.mock import Mock, patch
 try:
     import cv2
     import numpy as np
-    from src.daily_flow import stop_outcome
+    from src.daily_flow import stop_outcome, turn_rate
     from src.daily_flow.failure import Kind, known_cause
     from src.daily_flow.modules import bounty, bounty_ui as ui
     from src.daily_flow.modules.marker_walk import ARRIVED
     from src.daily_flow.modules.reward_ui import HOME, MENU
+    from src.daily_flow.window_retry import RetryExhausted, WindowTemporarilyBlocked
 except ModuleNotFoundError as error:
     if error.name not in ('numpy', 'cv2'):
         raise
@@ -64,6 +66,10 @@ class ReadingTests(unittest.TestCase):
         self.assertIsNone(ui.confirm(self.frame, self.task))
         self.words = [('确认', 1131, 640), ('是否快速移动到距离最近的思维', 960, 510), ('图钉处并追踪目标？', 960, 545)]
         self.assertEqual(ui.confirm(self.frame, self.task), (1131, 640))
+        self.assertIsNone(ui.nearer(self.frame, self.task))
+        self.words = [('取消', 788, 642), ('确认', 1130, 645), ('当前位置更接近目标点,是否确认使用快速移动?', 960, 530)]
+        self.assertIsNone(ui.confirm(self.frame, self.task))
+        self.assertEqual(ui.nearer(self.frame, self.task), ((788, 642), (1130, 645)))
 
     def test_board_slots(self):
         self.words = [('哈曼特', 540, 675), ('银刃', 1400, 675), ('刷新时间00:04:07', 945, 795)]
@@ -77,6 +83,30 @@ class ReadingTests(unittest.TestCase):
         for x0, y0, x1, y1 in ui.RANK_AREAS[1:]:
             self.frame[y0+40:y1-40, x0+50:x1-50] = 70, 70, 210     # 红色的等级字母
         self.assertEqual(ui.slots(self.frame, self.task), (ui.Slot(None), ui.Slot(ui.SECRET), ui.Slot(None, 299)))
+
+    def test_the_opened_poster_gives_its_name_and_the_accept_button(self):
+        self.words = [('接取悬赏令', 1098, 714)]
+        self.assertIsNone(ui.offer(self.frame, self.task))      # 海报还没展开，名字没读到
+        self.words.append(('？？？', 600, 692))
+        self.assertEqual(ui.offer(self.frame, self.task), (ui.SECRET, (1098, 714)))
+        self.words[1:] = [('长刀专家', 560, 692), ('“红心”', 680, 692)]
+        self.assertEqual(ui.offer(self.frame, self.task), ('长刀专家“红心”', (1098, 714)))
+        del self.words[0]
+        self.assertIsNone(ui.offer(self.frame, self.task))
+
+    def test_two_readings_of_one_name_are_told_from_two_names(self):
+        for name, other, same in (('劫匪头目“银刃”', '劫匪头目银刃', True), ('劫匪头目“银刃”', '劫匪头目“银刀”', True),
+                                  (ui.SECRET, ui.SECRET, True), (ui.SECRET, '哈曼特', False),
+                                  ('银刃', '银刀', False), ('哈曼特', '狼来了', False), ('安保队长“西格玛”', '安保部员“铁心多莉”', False)):
+            with self.subTest(name=name, other=other):
+                self.assertEqual((ui.same(name, other), ui.same(other, name)), (same, same))
+
+    def test_all_names_seen_on_the_board_are_told_apart(self):
+        names = ['堕落大哥', '神秘来宾', '放贷者哈曼特', '公司经理马克', '邪恶偷窥者', '非法债主“狼来了”', '安保部员“铁心多莉”', '劫匪头目“银刃”',
+                 '自律机械“玩耍杰克”', '安保队长“西格玛”', '长刀专家“红心”', '扫除专家“终结者”', '吞噬者“强食”', '校园乱党“叛逆三人组”', ui.SECRET]
+        misread = [('邪惡偷窥者', '邪恶偷窥者'), ('安保队张“西格玛”', '安保队长“西格玛”'), ('长刀专家“红心', '长刀专家“红心”')]   # 实际读错过的
+        for seen, name in [*zip(names, names), *misread]:
+            self.assertEqual([other for other in names if ui.same(seen, other)], [name])
 
     def test_tilted_names_are_levelled_before_reading(self):
         """框架会丢掉太斜的字：告示板第一格的名字往右上斜约 14 度，以前一直读不到。"""
@@ -171,8 +201,23 @@ class Game:
         self.left = []
         self.fierce = False         # 目标会自己扑上来，走近就开打
         self.beaten = False         # 打不过
+        self.away = lambda: False   # 窗口这一刻是不是不在前台
+        self.covered = {}           # 哪个点击的位置被挡住，还要挡几次
+        self.swapped = []           # 点开海报时，那一格已经换成了谁
+        self.poster = lambda name: name     # 点开的海报上把名字读成了什么
+        self.eyed = self.gap = 0.   # 上次看 F10 的时刻，两次之间最长隔了几秒
+        self.closer = False         # 人比最近的思维图钉离目标还近
+        self.rated = 0              # 站着核对过几次转角，走一段路用掉
 
     # ---- 画面 ----
+    def f10(self):
+        self.gap, self.eyed = max(self.gap, self.now-self.eyed), self.now
+
+    def check(self):
+        self.f10()
+        if self.away():
+            raise WindowTemporarilyBlocked('所选窗口不在前台，已停止输入。')
+
     def place(self):
         return {'world': HOME, 'menu': MENU, 'case': ui.CASE, 'panel': ui.CASE, 'board': ui.BOARD}.get(self.page)
 
@@ -208,6 +253,9 @@ class Game:
     # ---- 输入 ----
     def click(self, name, point, guard):
         guard()
+        if self.covered.get(name):
+            self.covered[name] -= 1
+            raise WindowTemporarilyBlocked('点击位置被遮挡，未点击。')
         self.log.append(name)
         if name in self.lost:
             self.lost.discard(name)
@@ -234,10 +282,15 @@ class Game:
     def on_confirm(self, _):
         if self.page == 'talk':
             self.speak('confirm')
+        elif self.page == 'asked' and self.closer:      # 人比思维图钉离得近，再问一次
+            self.page = 'closer'
         else:
             self.page, self.near, self.steps = 'world', self.map, 0
 
-    def on_poster(self, point): self.page, self.panel = 'poster', ui.POSTERS.index(point)
+    def on_poster(self, point):
+        self.page, self.panel = 'poster', ui.POSTERS.index(point)
+        if self.swapped:
+            self.board[self.panel].name = self.swapped.pop(0)
 
     def on_accept(self, _):
         slot = self.board[self.panel]
@@ -287,8 +340,18 @@ class Game:
         self.page = {'world': 'menu', 'panel': 'case', 'case': 'second'}.get(self.page, 'world')
 
     # ---- 走路和战斗 ----
+    def rate(self, native, picture, guard, wait):
+        guard()
+        if self.covered.get('rate'):
+            self.covered['rate'] -= 1
+            raise WindowTemporarilyBlocked('所选窗口不在前台，已停止输入。')
+        assert picture() is self
+        self.rated += 1
+
     def walk(self, native, see, guard, *, arrived):
         guard()
+        assert self.rated == 1, '每次走之前核对一次转角'
+        self.rated = 0
         assert not arrived(NS(metres=30, picture=self))
         if self.fierce and self.kind(self.near) == 'fight' and not self.walks:
             self.page = 'fight'
@@ -316,8 +379,10 @@ class Game:
                 name == ui.TRACK and on('panel') or name == (ui.TRAVEL if self.anchored else ui.GOTO) and on('map')
                 or name == ui.FINISH and on('watch') and not self.left) else None,
             'confirm': lambda f, t: (1131, 640) if on('asked') else None,
+            'nearer': lambda f, t: ((788, 642), (1130, 645)) if on('closer') else None,
             'slots': lambda f, t: self.slots() if on('board') else (),
             'accept': lambda f, t: (1097, 714) if on('poster') else None,
+            'offer': lambda f, t: (self.poster(self.board[self.panel].name), (1097, 714)) if on('poster') else None,
             'prompt': lambda f, t, name: (1088, 563) if (
                 on('world') and self.near == 'board' and self.steps >= 2 if name == ui.BOARD else self.at('talk', 'watch')) else None,
             'board_label': lambda f, t: None,
@@ -345,26 +410,98 @@ class FlowTests(unittest.TestCase):
         task = NS(config=config, sleep=sleep, info_set=self.info.__setitem__, check_exit_policy=lambda: None,
                   executor=NS(feature_set=None))
         native = NS(click_client=game.click, activity_keys=game.keys, send_reward_esc=game.esc,
-                    hotel_turn_step=lambda step, guard: None)
+                    hotel_turn_step=lambda step, guard: None, _check_binding=game.f10)
 
         def frame(run):
             run.guard()
             game.now += game.lag
             return game
-        page = lambda *_: NS(page=game.place() if game.page in ('world', 'menu') else None)
-        stubs = [(bounty, dict(monotonic=lambda: game.now, read_pc=page, walk_to=game.walk, Eyes=Mock(), run_combat=game.combat)),
-                 (bounty.BountyRun, dict(frame=frame, guard=lambda run: None)), (ui, game.readers()), (bounty.story, game.talking())]
+        task.main_page = lambda *_: game.place() if game.page in ('world', 'menu') else None
+        task.in_world = lambda *_: game.page == 'world'
+        stubs = [(bounty, dict(monotonic=lambda: game.now, walk_to=game.walk, Eyes=Mock(), run_combat=game.combat)),
+                 (bounty.BountyRun, dict(frame=frame, guard=lambda run: game.check())), (ui, game.readers()), (bounty.story, game.talking()),
+                 (turn_rate, dict(TURN=turn_rate.TurnRate(), ready=game.rate))]
         with ExitStack() as patches:
             for owner, names in stubs:
                 for name, stub in names.items():
                     patches.enter_context(patch.object(owner, name, stub))
             return start(bounty.BountyRun(task, native, NS(), NS(), bounty.settings(config)))
 
+    def test_board_is_faced_by_the_rate_checked_on_the_spot(self):
+        """要对准告示板时先站着核对一次转角，再照核对出来的比例转；窗口这时失焦就等它恢复再核对。"""
+        game, steps = Game(), []
+        game.near, game.covered, check = 'board', {'rate': 1}, game.rate
+
+        def rate(*args):
+            check(*args)
+            turn_rate.TURN.learn(1000, 26)
+
+        def open_board(run):
+            run.native.hotel_turn_step = lambda step, guard: steps.append(step)
+            label = lambda *_: (960+bounty.FOCAL*tan(radians(20)), 500) if len(steps) < 2 else None
+            with patch.object(ui, 'board_label', label):
+                run.open_board()
+
+        game.rate = rate
+        self.play(game, open_board)
+        self.assertEqual((steps, game.rated, game.page), ([round(20*.9/(2*.026))]*2, 1, 'board'))
+
+    def test_a_blocked_window_while_checking_the_turn_only_waits(self):
+        game = Game(held=case('狼来了', 'fight'))
+        game.covered = {'rate': 3}
+        self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.LIMIT: 1}))
+
+    def test_turns_are_only_measured_in_the_world(self):
+        for page in ('world', 'menu', 'case'):
+            with self.subTest(page):
+                game = Game()
+                game.page = page
+                self.assertIs(self.play(game, lambda run: run.picture()), game if page == 'world' else None)
+
     def test_takes_every_bounty_on_the_board_then_ends(self):
         game = Game(['哈曼特', '银刃'])
         self.assertEqual(self.play(game, **{bounty.WAIT: False}), '万事公契栏上没有可接的悬赏了，本次完成 2 个悬赏')
         self.assertEqual(game.fights, 4)  # 每个悬赏先打一个前置，再打目标
         self.assertEqual(self.info[bounty.DONE], '2 个：哈曼特、银刃')
+        self.assertEqual(game.page, 'world')
+
+    def test_board_opens_without_travel(self):
+        game = Game(['哈曼特', '银刃'])
+        game.page = 'case'
+        game.on_board = lambda _: setattr(game, 'page', 'board')
+        self.assertEqual(self.play(game, bounty.BountyRun.take), '哈曼特')
+        self.assertEqual(game.log, ['bounty_board', 'bounty_poster', 'bounty_accept', 'bounty_case'])
+
+    def test_go_to_board_opens_a_skipped_poster(self):
+        game = Game(['哈曼特', '银刃'])
+        game.page = 'case'
+        game.on_board = lambda _: game.on_poster(ui.POSTERS[1])
+        self.assertEqual(self.play(game, bounty.BountyRun.take, **{bounty.SKIP: '银刃'}), '哈曼特')
+        self.assertEqual(game.log, ['bounty_board', 'bounty_back', 'bounty_poster', 'bounty_accept', 'bounty_case'])
+        self.assertEqual(game.board[1].name, '银刃')
+
+    def test_starts_on_a_poster_and_picks_again(self):
+        game = Game(['哈曼特', '银刃'])
+        game.on_poster(ui.POSTERS[1])
+        self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.LIMIT: 1}))
+        self.assertEqual(game.log[:2], ['bounty_back', 'bounty_case'])
+        self.assertEqual(self.info[bounty.DONE], '1 个：哈曼特')
+        self.assertEqual(game.page, 'world')
+
+    def test_starts_on_a_poster_with_nothing_to_take(self):
+        game = Game(['哈曼特'])
+        game.on_poster(ui.POSTERS[0])
+        self.assertIn('完成 0 个悬赏', self.play(game, **{bounty.SKIP: '哈曼特'}))
+        self.assertNotIn('bounty_accept', game.log)
+        self.assertEqual(game.page, 'world')
+
+    def test_leaves_a_poster_with_only_the_accept_button_visible(self):
+        game = Game(['哈曼特'])
+        game.on_poster(ui.POSTERS[0])
+        readers = game.readers()
+        game.readers = lambda: dict(readers, offer=lambda f, t: None)
+        self.play(game, bounty.BountyRun.leave)
+        self.assertEqual(game.log, ['bounty_back', 'esc'])
         self.assertEqual(game.page, 'world')
 
     def test_goes_back_to_the_world_before_the_settings_check(self):
@@ -395,6 +532,12 @@ class FlowTests(unittest.TestCase):
         self.assertEqual(game.log.count('bounty_confirm'), 2)
         self.assertNotIn('bounty_travel', game.log)
 
+    def test_being_nearer_than_the_anchor_is_confirmed_once_more(self):
+        game = Game(held=case('狼来了', 'fight'), anchored=False)
+        game.closer = True
+        self.play(game, **{bounty.LIMIT: 1})
+        self.assertEqual((game.log.count('bounty_goto'), game.log.count('bounty_confirm')), (2, 4))
+
     def test_swallowed_clicks_are_repeated(self):
         names = ('next', 'case', 'portrait', 'back', 'track', 'travel', 'challenge', 'settled', 'board', 'poster', 'accept')
         game = Game(['哈曼特'], lost={'bounty_' + name for name in names})
@@ -417,6 +560,165 @@ class FlowTests(unittest.TestCase):
         game = Game(['哈曼特', '劫匪头目“银刃”'])
         self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.WAIT: False, bounty.SKIP: '哈曼特'}))
         self.assertEqual([slot.name for slot in game.board], ['哈曼特', None])
+
+    def test_a_poster_that_changed_after_choosing_is_not_taken_blindly(self):
+        game = Game(['哈曼特', '银刃'])
+        game.swapped = ['劫匪头目']     # 点开第一张时，它已经换成跳过名单里的人
+        self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.WAIT: False, bounty.SKIP: '劫匪'}))
+        self.assertEqual([slot.name for slot in game.board], ['劫匪头目', None])
+        self.assertEqual(self.info[bounty.DONE], '1 个：银刃')
+        game = Game(['哈曼特'])
+        game.swapped = ['狼来了']       # 换成了别的也能做的：退回去看清楚再接
+        self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.LIMIT: 1}))
+        self.assertEqual((game.log.count('bounty_poster'), game.log.count('bounty_accept')), (2, 1))
+        self.assertEqual(self.info[bounty.DONE], '1 个：狼来了')
+
+    def test_names_that_never_match_stop_without_accepting(self):
+        game = Game(['哈曼特'])
+        game.swapped = ['狼来了', '银刃', '玩耍杰克']
+        with self.assertRaisesRegex(RuntimeError, '点开的悬赏令和告示板上的名字对不上，已重挑 3 次，没有接') as caught:
+            self.play(game)
+        self.assertEqual(known_cause(str(caught.exception)).kind, Kind.UNRECOGNIZED)
+        self.assertNotIn('bounty_accept', game.log)
+
+    def test_short_loss_of_focus_anywhere_changes_nothing(self):
+        """窗口每隔 7 秒失焦 2.5 秒，落在哪一步都能接着做，不会多接也不会多打。"""
+        for phase in range(7):
+            with self.subTest(phase=phase):
+                game = Game([ui.SECRET, '银刃'])
+                game.away = lambda: (game.now + phase) % 7 < 2.5
+                self.assertIn('完成 2 个悬赏', self.play(game, **{bounty.WAIT: False}))
+                self.assertEqual((game.log.count('bounty_accept'), game.fights, game.page), (2, 4, 'world'))
+
+    def test_a_window_that_does_not_come_back_stops_the_run(self):
+        for since in (0, 3, 6, 10, 20, 30):
+            with self.subTest(since=since):
+                game = Game(['哈曼特'])
+                game.away = lambda: game.now >= since
+                with self.assertRaisesRegex(RetryExhausted, '已复核 3 次：所选窗口不在前台') as caught:
+                    self.play(game)
+                self.assertEqual(known_cause(str(caught.exception)).kind, Kind.FOCUS)
+                self.assertLess(game.now, since + 11)       # 一次输入加一次读画面，各等 3 次以内
+
+    def test_a_window_that_keeps_flickering_stops_the_run(self):
+        """每次刚恢复又失焦：走路、等画面和重复点击都只来有限几次，不会一直重来。"""
+        game = Game(held=case('狼来了'))
+        game.walk = Mock(side_effect=[WindowTemporarilyBlocked('所选窗口不在前台，已停止输入。')]*9)
+        with self.assertRaisesRegex(RetryExhausted, '已复核 3 次'):
+            self.play(game)
+        self.assertEqual(game.walk.call_count, 4)
+        game, flicker = Game(), iter([False, True]*9)
+        game.page, game.away = 'login', lambda: next(flicker)
+        with self.assertRaisesRegex(RetryExhausted, '已复核 3 次'):
+            self.play(game)
+        game, tries = Game(['哈曼特']), []
+
+        def useless(name, point, guard, click=game.click):
+            if name != 'bounty_poster':
+                return click(name, point, guard)
+            tries.append(name)
+            self.assertLess(len(tries), 60)
+            if len(tries) % 2:      # 一次被挡住，一次点了没反应
+                raise WindowTemporarilyBlocked('点击位置被遮挡，未点击。')
+        game.click = useless
+        with self.assertRaisesRegex(RuntimeError, '没有打开「哈曼特」的悬赏令'):
+            self.play(game)
+
+    def test_f10_is_looked_at_every_second_even_while_waiting(self):
+        """等窗口恢复和等告示板补新的时候，按住 F10 一样在一秒内停下。"""
+        game = Game(['哈曼特'])
+        game.away = lambda: game.now % 20 < 5
+        self.assertIn('完成 2 个悬赏', self.play(game, **{bounty.LIMIT: 2}))
+        self.assertLess(game.gap, 1)
+
+    def test_accept_is_not_repeated_on_another_poster(self):
+        """「接取悬赏令」被挡住没点出去，等的时候开着的换成了另一张：按钮还在同一处，也不接着点，退回去重新挑。"""
+        game = Game(['哈曼特', '银刃'])
+        game.covered, click = {'bounty_accept': 1}, game.click
+
+        def changed(name, point, guard):
+            try:
+                click(name, point, guard)
+            except WindowTemporarilyBlocked:
+                game.panel = 1
+                raise
+        game.click = changed
+        self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.LIMIT: 1}))
+        self.assertEqual(self.info[bounty.DONE], '1 个：哈曼特')
+        self.assertEqual((game.log.count('bounty_poster'), game.log.count('bounty_accept')), (2, 1))
+
+    def test_a_skipped_name_misread_at_first_is_not_taken_after_the_wait(self):
+        """名单写「邪恶」，板上和点开时都读成「邪惡偷窥者」，接取被挡住，等完才读对：不接，去接下一个。"""
+        for names, end in ((['邪惡偷窥者', '哈曼特'], '1 个：哈曼特'), (['邪惡偷窥者'], None)):
+            with self.subTest(names=names):
+                game = Game(names)
+                game.covered = {'bounty_accept': 1}
+                game.poster = lambda name: name if game.covered['bounty_accept'] else name.replace('惡', '恶')
+                self.assertIn('没有可接的悬赏了', self.play(game, **{bounty.WAIT: False, bounty.SKIP: '邪恶'}))
+                self.assertEqual(self.info.get(bounty.DONE), end)
+                self.assertEqual(game.board[0].name, '邪惡偷窥者')
+                self.assertEqual(game.log.count('bounty_accept'), len(names)-1)
+
+    def test_accept_is_never_sent_after_a_skipped_name_was_read_right(self):
+        """接取被挡住以后，不管哪一刻才读对，读对了就不会再点；一直读错才会接下。"""
+        ends = set()
+        for step in range(100):
+            game, blocked, clear = Game(['邪惡偷窥者']), [], []
+
+            def poster(name):
+                if not blocked or game.now < blocked[0] + step*.05:
+                    return name
+                clear.append(game.now)
+                return '邪恶偷窥者'
+
+            def click(name, point, guard, click=game.click):
+                if name == 'bounty_accept' and not blocked:
+                    blocked.append(game.now)
+                    raise WindowTemporarilyBlocked('点击位置被遮挡，未点击。')
+                self.assertFalse(name == 'bounty_accept' and clear, step)
+                click(name, point, guard)
+            game.poster, game.click = poster, click
+            self.play(game, **{bounty.WAIT: False, bounty.SKIP: '邪恶'})
+            ends.add(self.info.get(bounty.DONE))
+        self.assertEqual(ends, {None, '1 个：邪惡偷窥者'})
+
+    def test_one_clear_reading_of_a_skipped_name_is_enough(self):
+        """只读对过一次，或者名单里写的是全名：之后一直读错一个字也不接。"""
+        first = iter(['邪恶偷窥者'])
+        for skip, poster in (('邪恶', lambda name: next(first, name)), ('邪恶偷窥者', lambda name: name)):
+            with self.subTest(skip=skip):
+                game = Game(['邪惡偷窥者'])
+                game.poster = poster
+                self.assertIn('完成 0 个悬赏', self.play(game, **{bounty.WAIT: False, bounty.SKIP: skip}))
+                self.assertNotIn('bounty_accept', game.log)
+
+    def test_a_wanted_name_misread_at_first_is_still_taken_after_the_wait(self):
+        for times in (1, 3, 99):
+            with self.subTest(times=times):
+                game = Game(['安保队张“西格玛”'])
+                game.covered = {'bounty_accept': times}
+                game.poster = lambda name: name if game.covered['bounty_accept'] == times else '安保队长“西格玛”'
+                config = {bounty.LIMIT: 1, bounty.SKIP: '邪恶'}
+                if times > 3:       # 一直挡着：还是等 3 次就停
+                    with self.assertRaisesRegex(RetryExhausted, '已复核 3 次：点击位置被遮挡'):
+                        self.play(game, **config)
+                    self.assertNotIn('bounty_accept', game.log)
+                else:
+                    self.assertIn('完成 1 个悬赏', self.play(game, **config))
+                    self.assertEqual((game.log.count('bounty_poster'), game.log.count('bounty_accept')), (1, 1))
+
+    def test_a_covered_button_is_clicked_after_it_is_free_or_named_as_the_reason(self):
+        for name in ('bounty_poster', 'bounty_accept', 'bounty_travel', 'bounty_settled'):
+            with self.subTest(name):
+                game = Game(['哈曼特'])
+                game.covered = {name: 3}
+                self.assertIn('完成 1 个悬赏', self.play(game, **{bounty.LIMIT: 1}))
+                self.assertEqual(game.log.count('bounty_accept'), 1)
+                game = Game(['哈曼特'])
+                game.covered = {name: 99}
+                with self.assertRaisesRegex(RetryExhausted, '已复核 3 次：点击位置被遮挡'):
+                    self.play(game)
+                self.assertNotIn(name, game.log)
 
     def test_fight_leads_come_before_talk_leads(self):
         game = Game(held=case('狼来了', 'watch', 'fight', 'talk'))

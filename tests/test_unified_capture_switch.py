@@ -85,7 +85,7 @@ class UnifiedCaptureTests(unittest.TestCase):
     def test_start_follows_the_current_capture(self):
         dm = self.use(self.manager(windows.connect_child_session(), capture='ChildSession'))
         native = Mock(return_value='child')
-        controller = SimpleNamespace(start_device=native, start_exe=False)
+        controller = SimpleNamespace(start_device=native, start_exe=False, _do_start=Mock())
         with patch.object(windows, '_start_game_device', return_value='host') as host:
             windows.install_game_start(SimpleNamespace(config=windows.connect_child_session(),
                                                        start_controller=controller))

@@ -7,7 +7,7 @@ from collections import Counter
 import re
 
 from src.daily_flow.modules.vine_rules import HAND_COUNTS, MASKED, RANKS, _draw_keep, _remainder, choose
-from src.daily_flow.vine_engine import advise, es_play, es_value, market, planner, strategy
+from src.daily_flow.vine_engine import advise, es_play, es_value, market, planner, rollout, strategy
 
 SUIT = {'Y': 'M', 'R': 'R', 'B': 'S', 'G': 'F'}
 POLICY_OPTION = '红藤出牌策略'
@@ -118,7 +118,9 @@ class Strategy:
             action, indices, best = es_play.choose(list(map(convert, known)), st, needed + 1)
         elif self.policy in (CLASSIC_POLICY, ES_POLICY):
             path = 'upstream_classic'
-            action, indices, best = strategy.plan(list(map(convert, known)), st, needed + 1)
+            hand = list(map(convert, known))
+            action, indices, best = (rollout.last_stand(hand, st, needed + 1)
+                                     or strategy.plan(hand, st, needed + 1))
         elif protect_flush and max(Counter(c[1] for c in known).values()) >= 5:
             path = 'temporary_flush_guard'
             best = advise.solve(list(map(convert, known)), st, discards=discards)[0]

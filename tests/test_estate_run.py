@@ -279,6 +279,112 @@ class EstateRunTests(unittest.TestCase):
             self.assertEqual(self.runflow.pending,INCOME)
             self.assertEqual(self.keys.count(INCOME),1)
 
+    def test_status_only_confirms_real_400_regrowth_after_clear_and_slow_ocr(self):
+        """#400 实录复现：0/8,462 (300) -> 0/0 (299) -> 2/0 (298) 应在复核帧确认已到账，不误判待核验。"""
+        before = View(ESTATE, (192558, 8462), (144, 24), (720, 399950), True, None, (50000, 30000), 6, False, False)
+        f1_half = replace(before, amount=(0, 8462), balance=(193282, 399950), available=False, cooldown=300)
+        f2_zero = replace(before, amount=(0, 0), balance=(193282, 408412), available=False, cooldown=299)
+        f3_grow = replace(before, amount=(2, 0), balance=(193282, 408412), available=False, cooldown=298)
+        f4_grow = replace(before, amount=(3, 0), balance=(193282, 408412), available=False, cooldown=297)
+
+        # 场景 A：2026-12-26 实录帧序列（单帧 0/0 尚不确认，下一帧 2/0 + 冷却 298 才确认）
+        self.setUp()
+        self.runflow.income_status_only = True
+        self.show(before)
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.time += 1.0
+        self.assertIsNone(self.runflow.tick(f1_half, self.time))
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.time += 0.9
+        self.assertIsNone(self.runflow.tick(f2_zero, self.time))  # 单帧清零绝不直接判定到账
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.time += 0.8
+        self.assertEqual(self.runflow.tick(f3_grow, self.time), ESC)
+        self.keys.append(ESC)
+        self.assertIsNone(self.runflow.pending)
+        self.back()
+        self.assertEqual(self.keys.count(INCOME), 1)
+        self.assertIn('复核帧自然增长至 2 / 0', self.runflow.report())
+
+        # 场景 B：慢 OCR 跳过完整 (0, 0)，但左栏于 f1 清零、右栏于 f3 清零，再经 f4 复核确认
+        self.setUp()
+        self.runflow.income_status_only = True
+        self.show(before)
+        self.time += 1.0
+        self.assertIsNone(self.runflow.tick(f1_half, self.time))
+        self.time += 1.2
+        self.assertIsNone(self.runflow.tick(f3_grow, self.time))  # 右栏首次清零，仅一帧不确认
+        self.assertEqual(self.runflow.pending, INCOME)
+        self.time += 0.8
+        self.assertEqual(self.runflow.tick(f4_grow, self.time), ESC)
+        self.keys.append(ESC)
+        self.assertIsNone(self.runflow.pending)
+        self.back()
+        self.assertEqual(self.keys.count(INCOME), 1)
+
+    def test_status_only_rejects_cooldown_only_single_zero_and_abnormal_regrowth(self):
+        """#400 反例：不能只凭冷却、不能只凭单帧清零、不能接受超速率跳涨或未清零回弹，且绝不重试领取。"""
+        before = View(ESTATE, (192558, 8462), (144, 24), (720, 399950), True, None, (50000, 30000), 6, False, False)
+        zero = replace(before, amount=(0, 0), available=False, cooldown=299)
+        cases = (
+            ('仅进入冷却但收益未清零', [
+                (0.9, replace(before, amount=(192558, 8462), available=False, cooldown=299)),
+                (0.8, replace(before, amount=(192560, 8462), available=False, cooldown=298)),
+                (0.8, replace(before, amount=(192562, 8462), available=False, cooldown=297)),
+            ]),
+            ('仅单栏清零右栏未清', [
+                (0.9, replace(before, amount=(0, 8462), available=False, cooldown=299)),
+                (0.8, replace(before, amount=(2, 8462), available=False, cooldown=298)),
+                (0.8, replace(before, amount=(3, 8462), available=False, cooldown=297)),
+            ]),
+            ('单帧清零后回弹未领', [
+                (0.9, zero),
+                (0.8, replace(before, amount=(192558, 8462), available=False, cooldown=298)),
+                (0.8, replace(before, amount=(192560, 8462), available=False, cooldown=297)),
+            ]),
+            ('单帧清零后出现可领取反例再出现冷却', [
+                (0.9, zero),
+                (0.8, replace(before, amount=(192558, 8462), available=True, cooldown=None)),
+                (0.8, replace(before, amount=(2, 0), available=False, cooldown=298)),
+            ]),
+            ('单帧清零后冷却停滞不减且自然增长', [
+                (0.9, zero),
+                (0.8, replace(before, amount=(2, 0), available=False, cooldown=299)),
+            ]),
+            ('单帧清零后超速率异常跳涨', [
+                (0.9, zero),
+                (0.8, replace(before, amount=(500, 0), available=False, cooldown=298)),
+            ]),
+            ('单帧清零后证据不足(OCR缺失)', [
+                (0.9, zero),
+                (0.8, replace(before, amount=(2, None), available=False, cooldown=298)),
+            ]),
+            ('单帧清零后零速率栏位增长', [
+                (0.9, replace(before, amount=(0, 0), rate=(144, 0), available=False, cooldown=299)),
+                (0.8, replace(before, amount=(2, 5), rate=(144, 0), available=False, cooldown=298)),
+            ]),
+        )
+        for label, seq in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                self.runflow.income_status_only = True
+                self.runflow.stop_uncertain = True
+                start_view = replace(before, rate=(144, 0)) if '零速率' in label else before
+                self.show(start_view)
+                self.assertEqual(self.runflow.pending, INCOME)
+                for dt, frame in seq:
+                    self.time += dt
+                    self.assertIsNone(self.runflow.tick(frame, self.time))
+                self.assertEqual(self.runflow.pending, INCOME)
+                self.assertEqual(self.keys.count(INCOME), 1)
+                # 超时后明确标记结果不明并停止，绝不重发 INCOME
+                self.time += 11.0
+                self.assertIsNone(self.runflow.tick(seq[-1][1], self.time))
+                self.assertTrue(self.runflow.finished)
+                self.assertEqual(self.runflow.pending, INCOME)
+                self.assertEqual(self.keys.count(INCOME), 1)
+                self.assertIn('结果不明', self.runflow.report())
+
     def test_no_blind_input(self):
         self.show(*[replace(self.start, balance=EMPTY)]*4)  # 先有限复读，仍读不到才放弃
         self.back()

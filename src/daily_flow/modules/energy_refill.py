@@ -4,7 +4,7 @@ import re
 from time import monotonic
 
 from src.daily_flow.contracts import ActionPlan
-from src.daily_flow.ocr import read_region_words
+from src.daily_flow.ocr import blank_hint, read_region_words
 
 LIMIT = '体力药上限（每次运行，0不用）'
 LIMIT_MAX = 10
@@ -46,7 +46,7 @@ def read(frame, task):
             return Refill('amount', int(ratio[1]), _energy(_text(frame, task, (1788, 36, 1880, 86))))
         return Refill()
     if (_text(frame, task, (890, 208, 1030, 262)) == '已获得'
-            and _text(frame, task, (850, 970, 1070, 1012)) == '点击空白区域关闭'):
+            and blank_hint(_text(frame, task, (850, 970, 1070, 1012)), '点击空白区域关闭')):
         return Refill('obtained')
     return Refill()
 

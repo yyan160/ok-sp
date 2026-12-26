@@ -39,8 +39,8 @@ def row_ids(items):
 
 @dataclass(frozen=True, eq=False)
 class RoamView(Snapshot):
-    """翻页打开时的漫游画面。可见行只供翻页核对，不参与画面相等比较（eq=False 沿用 Snapshot 的比较），
-    因此别的行文字闪动不影响 #89、#106 的到账核验，也不影响点击前复读。"""
+    """漫游画面。可见行供翻页核对，也用来判断列表下方是否可能还有可领的行；
+    不参与画面相等比较（eq=False 沿用 Snapshot 的比较），因此别的行文字闪动不影响 #89、#106 的到账核验，也不影响点击前复读。"""
     listing: tuple = ()        # 同一帧的完整行
     all_read: bool = False     # 除顶部半行外，每条进度行都读成了完整的一行
 

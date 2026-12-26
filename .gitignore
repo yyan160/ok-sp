@@ -14,6 +14,7 @@ build/
 *.zip
 *.okscript
 plugins/
+ok_import/
 custom_tasks/
 /assets/templates/*.png
 /estate-replay/

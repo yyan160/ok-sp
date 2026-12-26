@@ -61,46 +61,13 @@ class 地产前台键鼠(只读):
         from src.estate_live import LiveInput
         return self._new_input(LiveInput)
 
+    def background_input(self):
+        from src.estate_live import LiveInput
+        return self._new_input(lambda capture, refresh=False: LiveInput(capture, refresh=refresh, background=True))
+
     def estate_input(self):
         from src.estate_input import EstateInput
         return self._new_input(EstateInput)
-
-
-def prepare_desktop():
-    # 与 OK 初始化时采用相同的物理像素坐标，避免绑定后客户区尺寸变化。
-    import ctypes
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-
-
-def focus_game(hwnd):
-    import ctypes
-    from contextlib import ExitStack
-
-    import win32con
-    import time
-
-    if win32gui.IsIconic(hwnd):
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    foreground = win32gui.GetForegroundWindow()
-    if foreground == hwnd:
-        return
-    current = ctypes.windll.kernel32.GetCurrentThreadId()
-    attach = ctypes.windll.user32.AttachThreadInput
-    targets = {win32process.GetWindowThreadProcessId(window)[0]
-               for window in (hwnd, foreground) if window}
-    with ExitStack() as cleanup:
-        for thread in targets - {current}:
-            if attach(current, thread, True):
-                cleanup.callback(attach, current, thread, False)
-        try:
-            win32gui.BringWindowToTop(hwnd)
-            win32gui.SetForegroundWindow(hwnd)
-        except pywintypes.error:
-            if win32gui.GetForegroundWindow() != hwnd:
-                raise
-    time.sleep(.1)
-    if win32gui.GetForegroundWindow() != hwnd:
-        raise RuntimeError('游戏未保持前台，已停止输入')
 
 
 def configure(config):
@@ -126,11 +93,16 @@ def connect_child_session():
 
 def connect_game(*, diagnostics=False):
     from src.config import build_config, game_window, GAME_CLASS
-    from src.estate_live import bind
+    from src.estate_live import AspectMismatch, bind
+    from src.resolution import size_problem
     hwnd, title, exe, path = game_window(win32_window.find_all_visible_windows(), win32gui.GetClassName)
     if diagnostics:
         return build_config(exe, GAME_CLASS, title, diagnostics=True)
-    bind(hwnd, title, path, win32process.GetWindowThreadProcessId(hwnd)[1])
+    try:
+        bind(hwnd, title, path, win32process.GetWindowThreadProcessId(hwnd)[1])
+    except AspectMismatch as exc:  # 命令行启动（-t）不调窗，只说清楚怎么办
+        raise RuntimeError(f'{size_problem(exc.window.size)}。请在游戏里改成 16:9（如 1920×1080）再启动。'
+                           '「高级」里开着「分辨率不对时自动改」时，也可以正常打开助手点一次开始，助手会帮你改。') from exc
     config = build_config(exe, GAME_CLASS, title)
     config['windows'].update(capture_method=['WGC'], interaction=[地产前台键鼠])
     return config
@@ -211,10 +183,8 @@ def _task_running():
     controller = getattr(getattr(og, 'app', None), 'start_controller', None)
     if getattr(controller, 'starting', False):
         return True
-    if executor is None:
-        return False
-    return (getattr(executor, 'current_task', None) is not None
-            or getattr(executor, 'current_job', None) is not None)
+    from src.start_queue import busy
+    return executor is not None and busy(executor)
 
 
 def _clear_stale_selected(dm):
@@ -344,29 +314,145 @@ def _f10_pressed():
     return bool(win32api.GetAsyncKeyState(0x79) & 0x8000)
 
 
+def _identify(match):
+    """核实窗口身份。客户区不是 16:9 时身份同样已经核实，可以调窗。"""
+    from src.estate_live import AspectMismatch, Window
+    try:
+        return Window.identify(match[0])
+    except AspectMismatch as exc:
+        return exc.window
+
+
+def _window_room(hwnd):
+    """窗口的边框、所在屏幕和去掉任务栏后的区域，都是物理像素。"""
+    import win32api
+    import win32con
+    from src.startup_resize import Room
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    x, y = win32gui.ClientToScreen(hwnd, (0, 0))
+    _, _, width, height = win32gui.GetClientRect(hwnd)
+    info = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST))
+    return Room((x-left, y-top, right-x-width, bottom-y-height), info['Monitor'], info['Work'])
+
+
+RESIZE_SECONDS = 2.0  # 调窗后最多等这么久让客户区变成目标尺寸
+
+
+def _fit_window(target, fit, room, cancelled):
+    """把刚核实过的游戏窗口改成 fit 给出的尺寸和位置。游戏拒绝时不报错，由调用方重新核实客户区。"""
+    import win32con
+    goal, rect = fit
+    _log(f'客户区 {target.size} 不受支持，改成 {goal}：{room}，外框 {rect}')
+    try:
+        if win32gui.GetWindowPlacement(target.hwnd)[1] == win32con.SW_SHOWMAXIMIZED:
+            win32gui.ShowWindow(target.hwnd, win32con.SW_RESTORE)  # 最大化的窗口不还原就改尺寸，状态会错乱
+        win32gui.SetWindowPos(target.hwnd, 0, *rect, win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+        until = time.monotonic() + RESIZE_SECONDS
+        while win32gui.GetClientRect(target.hwnd)[2:] != goal and time.monotonic() < until and not cancelled():
+            time.sleep(.05)
+        _log(f'调窗后客户区 {win32gui.GetClientRect(target.hwnd)[2:]}')
+    except pywintypes.error as exc:
+        _log(f'调窗失败：{exc}')
+
+
+def _log(text):
+    import logging
+    logging.getLogger('ok').info(f'windows:{text}')
+
+
+class LiveSize:
+    """实时辅助等待时，玩家在游戏里把分辨率改得不对：先提醒，稳定后改一次。
+
+    沿用这次开始用掉的调窗次数，合计最多 MAX_RESIZES 次，之后只提醒，不和玩家来回争；游戏重启后重新计数。"""
+
+    def __init__(self, target, sizing, settle):
+        self.target, self.sizing, self.settle = target, sizing, settle
+        self.size, self.since, self.next = None, 0., 0.
+
+    def check(self):
+        """看到尺寸不受支持的画面时由任务执行线程调用。"""
+        from ok import og
+        from src.daily_flow.actions import LeaseBusy, acquire_window_lease
+        from src.log_overlay import alert
+        from src.resolution import supported_size, unsupported_reason
+        from src.startup_resize import RESIZE, STARTUP_SECONDS, StartupResize, fixed, fixing, waiting, wrong
+        now = time.monotonic()
+        if now < self.next or og.app.start_controller.starting:
+            return
+        self.next = now + .25
+        try:
+            match = _visible_game()
+            target = _identify(match) if match else None
+            if (target is None or (target.title, target.path) != (match[1], match[3])
+                    or target.path != self.target.path or supported_size(target.size)):
+                self.size = None
+                return
+            if (target.pid, target.started) != (self.target.pid, self.target.started):
+                self.sizing = StartupResize(allowed=self.sizing.allowed)
+            self.target = target
+            if target.size != self.size:
+                self.size, self.since = target.size, now
+            if 0 <= time.time() - target.started < STARTUP_SECONDS:
+                return  # 可能还是启动初期的临时窗口
+            room = _window_room(target.hwnd)
+            before = self.sizing.reason
+            if self.sizing.correct(target.size, room) != RESIZE:
+                if self.sizing.reason != before:
+                    _log(f'{unsupported_reason(target.size)}：{room}，已调 {self.sizing.resizes} 次。{self.sizing.reason}')
+                alert(self.sizing.stuck(target.size, room))
+            elif now - self.since < self.settle:
+                alert(wrong(target.size))
+            else:
+                with acquire_window_lease():  # 和开始时一样，改的时候别人不能接手
+                    alert(fixing(target.size, self.sizing.fit[0]), 4.)
+                    _fit_window(target, self.sizing.fit, room, _f10_pressed)
+                    size = win32gui.GetClientRect(target.hwnd)[2:]
+                    self.sizing.resized(size, time.monotonic(), 0.)  # 不再核实身份：核实失败就漏记这一次了
+                if supported_size(size):
+                    alert(fixed(size), 5.)
+        except LeaseBusy:  # 有任务正在操作游戏，也可能就是这个辅助自己正在点：这次不改，也不算一次
+            alert(waiting(target.size))
+        except (RuntimeError, OSError, psutil.Error, pywintypes.error):
+            self.size = None  # 窗口正在切换或刚关闭，下次再看
+
+
+_live = None  # 最近一次允许开始的窗口
+
+
+def fix_live_size():
+    if _live is not None:
+        _live.check()
+
+
 AFTER_PLAY_SECONDS = 60.0  # 点击「开始游戏」后至少再等这么久，只会延长一次
 HINT_SECONDS = {'missing': 15.0, 'running': 30.0}  # 持续多久才提示，默认 5 秒；打开启动器和加载游戏本身较慢
 
 
-def _start_game_device(controller, *, initial_refresh_done=False):
+def _start_game_device(controller, *, task=None, initial_refresh_done=False):
     """OK 开始按钮的 Windows 启动步骤。任何交互任务仍由原控制器排队。"""
     from PySide6.QtCore import QStandardPaths
     from ok import og
     from ok.core.events import communicate
-    from src.estate_live import AspectMismatch, Window, approve_start
+    from src.daily_flow.actions import LeaseBusy, acquire_window_lease
+    from src.estate_live import approve_start
+    from src.start_queue import paused_holder
     from pynput import keyboard
     from src.game_start import LauncherPlay, check_launch_install, request_start
-    from src.resolution import RESIZE_TO, supported_size, unsupported_reason
-    from src.startup_resize import (BLOCKED, READY, RESIZE, StartupResize, auto_resize_enabled,
-                                    release_enforced_size, requested_size)
+    from src.log_overlay import alert
+    from src.resolution import supported_size, unsupported_reason
+    from src.startup_resize import (AGAIN, BLOCKED, READY, RESIZE, STARTUP_SECONDS, StartupResize, fixed, fixing,
+                                    release_enforced_size, requested_size, switched_on, waiting, wrong)
 
+    global _live
     manager = og.device_manager
     locked = False
     lock = None
     play = None
     game_path = None
     sizing = None
-    explained = False
+    room = None  # 尺寸不受支持时窗口能放多大
+    told = False  # 已在画面上方提醒过尺寸不对
+    blocked = ()  # 调不了、正在等玩家改时，等到最后仍要显示的提醒
     confirmed = None
     previous = None
     stable_since = 0.0
@@ -389,6 +475,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         nonlocal stop_requested
         if stop_requested:
             return True
+        if task is not None and (not task.enabled or task.paused or task.executor.paused):
+            return True
         if controller.exit_event.is_set() or controller._cancelled():
             return True
         if emergency_stop.is_set() or _f10_pressed():
@@ -400,7 +488,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         return False
 
     def verify_client(match):
-        nonlocal confirmed, reason
+        nonlocal confirmed, reason, room
         if not match:
             return None
         check_launch_install(game_path, match[3])
@@ -408,9 +496,8 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         if confirmed and (match[0], match[3]) != (confirmed.hwnd, confirmed.path):
             raise RuntimeError(changed)
         try:
-            target = Window.identify(match[0])
-        except AspectMismatch as exc:
-            target = exc.window  # 身份已核实，只是比例不符：可以调窗
+            target = _identify(match)
+            room = None if sizing.requested or supported_size(target.size) else _window_room(match[0])
         except (RuntimeError, OSError, psutil.Error, pywintypes.error) as exc:
             reason = str(exc)
             return None
@@ -438,11 +525,17 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             controller.resize_to_requested_size()
             release_enforced_size(window)  # 保持线程不核实身份，等允许开始时再开启
         else:
-            window.try_resize_to(list(RESIZE_TO))
+            tell(fixing(target.size, sizing.fit[0]), 4.)
+            _fit_window(target, sizing.fit, room, cancelled)
         current = verify_client(_visible_game())
         if current is None:
             raise RuntimeError('调窗后无法确认游戏窗口，请重新点击开始。')
         sizing.resized(current.size, time.monotonic(), stable_for)
+
+    def tell(lines, seconds=2.):
+        nonlocal told
+        told = True
+        alert(lines, seconds)
 
     def notify(message):
         communicate.notification.emit(message, '白银之城启动', False, True, 'start', None, None)
@@ -454,7 +547,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         if result:
             controller._oksp_last_play = time.monotonic()
             deadline = max(deadline, time.monotonic() + AFTER_PLAY_SECONDS)
-            notify({'invoked': '已调用官方「开始游戏」，等待游戏窗口。',
+            notify({'invoked': '已点击官方启动器「开始游戏」，等待游戏窗口。',
                     'uncertain': '无法确认「开始游戏」的回执，未重复点击。请检查官方启动器。'}[result])
         reason = play.reason
         if play.hint != hint:
@@ -476,9 +569,23 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         listener = keyboard.Listener(win32_event_filter=watch_f10)
         listener.start()
         listener.wait()
+        loading = getattr(controller, 'ocr_loading', None)
+        if loading and loading():
+            notify('正在准备文字识别，准备好就继续。')
+            while True:
+                if cancelled():
+                    return False
+                if not loading():
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('等待文字识别超时，未运行任务。')
+                controller.exit_event.wait(.1)
+            deadline = time.monotonic() + controller.start_timeout
         release_enforced_size(getattr(manager, 'hwnd_window', None))  # 上次开始留下的尺寸保持
         original = _visible_game()
-        sizing = StartupResize(requested_size(og), lambda: auto_resize_enabled(og), launched=original is None)
+        if task is not None:
+            task.already_running = original is not None
+        sizing = StartupResize(requested_size(og), launched=original is None, allowed=lambda: switched_on(og))
         match = original
         if original is None:
             lock = _start_lock()
@@ -501,7 +608,7 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                         game_path=game_path,
                         open_launcher=lambda path: dispatch(path, cwd=str(path.parent)),
                     )
-                notify(message + '会尝试点击前台官方启动器的「开始游戏」，不处理登录或更新。')
+                notify(message + '会尝试唤起官方启动器并点击「开始游戏」，不处理登录或更新。')
 
         if match:
             verify_client(match)
@@ -509,7 +616,14 @@ def _start_game_device(controller, *, initial_refresh_done=False):
         while not cancelled():
             now = time.monotonic()
             if now >= deadline:
-                raise RuntimeError(f'等待白银之城超时，未运行任务。{reason}')
+                if not blocked:
+                    raise RuntimeError(f'等待白银之城超时，未运行任务。{reason}')
+                if not alert(blocked, 20.):
+                    raise RuntimeError(reason)
+                controller.cancel_start()  # 画面上方已写明怎么改，不再弹错误提示
+                communicate.starting_emulator.emit(True, None, 0)
+                return False
+            blocked = ()
             sizing.check_deadline(now)
             match = _visible_game()
             if not match and play and confirmed is None:
@@ -525,24 +639,46 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                 reason = unsupported_reason(target.size) or reason
             elif now - stable_since < stable_for:
                 pass
-            elif (step := sizing.plan(target.size, now, stable_for)) != READY and sizing.unsettled(
-                    target.size, now - stable_since, controller.window_stable_seconds, time.time() - target.started):
+            elif (step := sizing.plan(target.size, now, stable_for, room)) != READY and sizing.unsettled(
+                    target.size, now - stable_since, controller.window_stable_seconds,
+                    age := time.time() - target.started):
                 reason = '等待游戏启动完成、窗口稳定后再处理尺寸。'
+                if sizing.requested is None and not 0 <= age < STARTUP_SECONDS:
+                    tell(wrong(target.size))
             elif step == BLOCKED:
-                reason = sizing.reason
-                if sizing.requested is None and not explained:
-                    explained = True
-                    notify(reason)
+                if reason != sizing.reason:
+                    reason = sizing.reason
+                    _log(f'{unsupported_reason(target.size)}：{room}，已调 {sizing.resizes} 次。{reason}')
+                if sizing.requested is None:
+                    tell(sizing.stuck(target.size, room))
+                    blocked = sizing.stuck(target.size, room, AGAIN)
             else:
                 window = getattr(manager, 'hwnd_window', None)
                 capture = getattr(manager, 'capture_method', None)
+                own = step == RESIZE and sizing.requested is None  # 不靠截图；窗口太大、伸出屏幕时也要能改回来
                 if (getattr(window, 'hwnd', 0) == target.hwnd
-                        and getattr(window, 'pos_valid', False)
-                        and _capture_ready(capture, window)):
-                    if step == RESIZE and sizing.window_agrees(window, target):
-                        resize_client(target, window)
-                        previous = None
-                    elif step == RESIZE or not sizing.confirm(
+                        and (own or getattr(window, 'pos_valid', False) and _capture_ready(capture, window))):
+                    if step == RESIZE:
+                        try:
+                            with acquire_window_lease():  # 调整期间占住窗口，实时辅助不能中途接手
+                                if own or sizing.window_agrees(window, target):
+                                    resize_client(target, window)
+                                    previous = None
+                                else:
+                                    reason = sizing.reason
+                        except LeaseBusy:
+                            if sizing.accepts(target.size):
+                                # 尺寸已经正确：不动窗口，不必等它让开。取帧确认后开启尺寸保持。
+                                sizing.resized(target.size, now, stable_for)
+                            elif paused_holder(getattr(og, 'executor', None)):
+                                # 刚按下暂停时，任务可能还在完成一次输入，这时不能改窗口。
+                                raise RuntimeError('需要调整游戏窗口，但已暂停的任务还没有放开游戏。'
+                                                   '请先取消已暂停的任务，或关掉实时辅助，再点击开始。')
+                            else:
+                                reason = '有任务正在操作游戏，等它让开后再调整窗口。'
+                                if own:
+                                    tell(waiting(target.size))
+                    elif not sizing.confirm(
                             window, target, lambda: capture.get_frame(busy_wait=1)):
                         reason = sizing.reason
                     else:
@@ -558,6 +694,10 @@ def _start_game_device(controller, *, initial_refresh_done=False):
                                     return False
                                 if sizing.requested is not None:
                                     current_window.enforce_size(sizing.requested)
+                                _live = None if sizing.requested else LiveSize(
+                                    target, sizing, controller.window_stable_seconds)
+                                if told:
+                                    alert(fixed(target.size), 5.)
                                 approve_start(target)
                                 communicate.starting_emulator.emit(True, None, 0)
                                 return True
@@ -586,11 +726,238 @@ def _start_game_device(controller, *, initial_refresh_done=False):
             lock.unlock()
 
 
+def _capture_bound_game_info():
+    """读取当前绑定游戏窗口的进程、创建时间、会话和安装根目录；子会话或归属不明返回 None。"""
+    from ok import og
+    from src.config import child_selected
+    from src.game_start import _default_session_of, _launcher_root_from_game, _valid_session_id
+
+    dm = getattr(og, 'device_manager', None)
+    if dm is None:
+        return None
+    if child_selected(dm):
+        return None
+    hwnd_window = getattr(dm, 'hwnd_window', None)
+    hwnd = getattr(hwnd_window, 'hwnd', 0) if hwnd_window is not None else 0
+    if not hwnd or not win32gui.IsWindow(hwnd):
+        return None
+    try:
+        pid = win32process.GetWindowThreadProcessId(hwnd)[1]
+        proc = psutil.Process(pid)
+        exe_path = proc.exe() or ''
+        create_time = proc.create_time()
+    except (psutil.Error, OSError, ValueError, pywintypes.error):
+        return None
+    launcher_root = _launcher_root_from_game(exe_path)
+    session_id = _default_session_of(pid)
+    host_session = _default_session_of(os.getpid())
+    if not launcher_root or not _valid_session_id(session_id) or session_id != host_session:
+        return None
+    return {
+        'pid': pid,
+        'create_time': create_time,
+        'session_id': session_id,
+        'game_path': exe_path,
+        'launcher_root': launcher_root,
+    }
+
+
+def install_launcher_closer(app):
+    """在检测到游戏关闭后，按「高级 → 游戏关闭后关闭启动器」强制关闭对应官方启动器。"""
+    if not app or getattr(app, '_oksp_launcher_closer', False):
+        return
+    from ok import og
+    from ok.core.events import communicate
+    from src.game_start import close_launcher_enabled, kill_official_launchers, wait_and_kill_launchers
+
+    state = {
+        'generation': 0,
+        'game_exit_pending': False,
+        'pending_gen': None,
+        'pending_bound': None,
+        'bound': None,
+        'cancel_event': threading.Event(),
+        'worker': None,
+    }
+    lock = threading.Lock()
+
+    def enabled():
+        return close_launcher_enabled(og)
+
+    def in_child_session():
+        try:
+            from src.config import child_selected
+            return child_selected(getattr(og, 'device_manager', None))
+        except Exception:
+            return True
+
+    def cancel_pending(reason=''):
+        with lock:
+            had_pending = state['game_exit_pending'] or (
+                state['worker'] is not None and state['worker'].is_alive()
+            )
+            state['generation'] += 1
+            state['game_exit_pending'] = False
+            state['pending_gen'] = None
+            state['pending_bound'] = None
+            old_event = state['cancel_event']
+            state['cancel_event'] = threading.Event()
+            old_event.set()
+        if had_pending and reason and enabled():
+            _log(f'关闭官方启动器：已取消待执行的关闭动作（{reason}）')
+
+    def refresh_bound():
+        if in_child_session():
+            state['bound'] = None
+            cancel_pending('已切换到子会话')
+            return None
+        info = _capture_bound_game_info()
+        if info is None:
+            return state['bound']
+        with lock:
+            prev = state['bound']
+            state['bound'] = info
+            if prev is None or (prev['pid'], prev['create_time']) != (info['pid'], info['create_time']):
+                is_new_game = state['game_exit_pending'] or (
+                    state['worker'] is not None and state['worker'].is_alive()
+                )
+            else:
+                is_new_game = False
+        if is_new_game:
+            cancel_pending('检测到新游戏窗口')
+        return info
+
+    def kill_now(source, bound, gen):
+        if not bound:
+            _log(f'关闭官方启动器({source})：跳过（未绑定当前游戏安装路径或会话归属）')
+            return
+        try:
+            killed = kill_official_launchers(
+                game_path=bound['game_path'],
+                launcher_root=bound['launcher_root'],
+                target_session=bound['session_id'],
+                bound_game=bound,
+                cancelled=lambda: gen != state['generation'] or in_child_session(),
+            )
+            _log(f'关闭官方启动器({source})：' + (f'已结束 {killed}' if killed else '未结束（无匹配进程、归属不明或存在新局）'))
+        except Exception as exc:
+            _log(f'关闭官方启动器失败({source})：{exc}')
+
+    def run_wait_kill(source, bound, gen, cancel_event, timeout=30.0):
+        try:
+            def is_cancelled():
+                return cancel_event.is_set() or gen != state['generation'] or in_child_session()
+
+            def do_kill():
+                killed = kill_official_launchers(
+                    game_path=bound['game_path'],
+                    launcher_root=bound['launcher_root'],
+                    target_session=bound['session_id'],
+                    bound_game=bound,
+                    cancelled=is_cancelled,
+                )
+                _log(f'关闭官方启动器({source})：' + (f'已结束 {killed}' if killed else '未结束（无匹配进程、归属不明或存在新局）'))
+
+            ok = wait_and_kill_launchers(
+                timeout=timeout,
+                game_path=bound['game_path'],
+                launcher_root=bound['launcher_root'],
+                target_session=bound['session_id'],
+                bound_game=bound,
+                should_run=enabled,
+                cancelled=is_cancelled,
+                sleep=lambda s: cancel_event.wait(s),
+                killer=do_kill,
+            )
+            if not ok and not is_cancelled():
+                _log(f'关闭官方启动器({source})：跳过（开关已关闭、检测到新局或等待 {timeout:.0f}s 游戏进程仍未退出）')
+        except Exception as exc:
+            _log(f'关闭官方启动器失败({source})：{exc}')
+
+    def spawn_kill(source, bound, timeout=30.0):
+        if not bound:
+            _log(f'关闭官方启动器({source})：跳过（未绑定当前游戏安装路径或会话归属）')
+            return
+        with lock:
+            state['generation'] += 1
+            state['game_exit_pending'] = False
+            state['pending_gen'] = None
+            state['pending_bound'] = None
+            old_event = state['cancel_event']
+            cancel_event = threading.Event()
+            state['cancel_event'] = cancel_event
+            old_event.set()
+            gen = state['generation']
+            worker = threading.Thread(
+                target=run_wait_kill,
+                args=(source, bound, gen, cancel_event, timeout),
+                name='oksp-close-launcher',
+                daemon=True,
+            )
+            state['worker'] = worker
+            worker.start()
+
+    def on_window(*_args, **_kwargs):
+        refresh_bound()
+
+    def on_start_success(*_args, **_kwargs):
+        cancel_pending('启动新游戏')
+        refresh_bound()
+
+    def on_starting_emulator(done=True, *_args, **_kwargs):
+        if done is False:
+            cancel_pending('开始新一轮启动')
+
+    def on_notification(message, *_args, **_kwargs):
+        if message in ('Auto exit because game exited', 'Successfully Executed Task, Exiting Game and App!'):
+            if not enabled() or in_child_session():
+                return
+            bound = state['bound'] or refresh_bound()
+            if not bound:
+                _log(f'关闭官方启动器：跳过退出事件 {message}（未绑定游戏安装路径或会话归属）')
+                return
+            with lock:
+                state['generation'] += 1
+                old_event = state['cancel_event']
+                state['cancel_event'] = threading.Event()
+                old_event.set()
+                state['game_exit_pending'] = True
+                state['pending_gen'] = state['generation']
+                state['pending_bound'] = dict(bound)
+            _log(f'关闭官方启动器：收到退出事件 {message}')
+        elif message == 'Game Exited':
+            if not enabled() or in_child_session():
+                return
+            bound = state['bound'] or refresh_bound()
+            spawn_kill('Game Exited', bound, timeout=30.0)
+
+    def on_quit(*_args, **_kwargs):
+        with lock:
+            pending = state['game_exit_pending']
+            gen = state['pending_gen']
+            bound = state['pending_bound']
+            state['game_exit_pending'] = False
+            state['pending_gen'] = None
+            state['pending_bound'] = None
+        if pending and gen == state['generation'] and enabled() and not in_child_session():
+            # 游戏窗口已经关闭（或 stop_hwnd 已结束进程），退出时只排除当前正在退出的 game 实例，
+            # 立即强杀对应安装路径和会话的启动器，避免同步等待后台收尾超时跳过。
+            kill_now('on_quit', bound, gen)
+
+    communicate.window.connect(on_window)
+    communicate.start_success.connect(on_start_success)
+    communicate.starting_emulator.connect(on_starting_emulator)
+    communicate.notification.connect(on_notification)
+    communicate.quit.connect(on_quit)
+    refresh_bound()
+    app._oksp_launcher_closer = True
+
+
 def install_game_start(app):
-    """只为正常 GUI 运行替换此实例的启动步骤，不改 OK 包或诊断入口。"""
-    from functools import partial
+    """为普通桌面任务替换此实例的启动步骤，不改 OK 包或诊断入口。"""
     if not app or not app.config.get('oksp_start_from_ui'):
         return
+    install_launcher_closer(app)
     controller = app.start_controller
     if getattr(controller, '_oksp_ui_start', False):
         return
@@ -604,9 +971,9 @@ def install_game_start(app):
             return _start_game_device(controller, initial_refresh_done=initial_refresh_done)
 
         controller.start_device = start_device
-    else:
-        controller.start_device = partial(_start_game_device, controller)
-    controller.start_exe = True  # 保留 OK 的等待/排队分支，不启用原生直接启动 EXE。
+    controller.start_exe = bool(app.config.get('child_session'))
+    from src.start_queue import install_full_start
+    install_full_start(controller)
     controller._oksp_ui_start = True
 
 

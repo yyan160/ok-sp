@@ -1,4 +1,4 @@
-"""七个手动任务共用的设置布局：首屏常用项加默认收起的「高级设置」。
+"""八个手动任务共用的设置布局：首屏常用项加默认收起的「高级设置」。
 
 布局只用 OK 原生 ``sub_configs``：「高级设置」是一个开关，打开时显示其下各项。
 ``install()`` 在界面上补两件 OK 没有的小事，失败时保持原生行为：
@@ -188,6 +188,45 @@ def name_categories():
     from ok.ui.qt.tasks import tasks_page
     original = tasks_page._t
     tasks_page._t = lambda context, text: (CATEGORIES.get(text) if context == 'TasksPage' else None) or original(context, text)
+
+
+def install_advanced():
+    """原版任务页重建列表时，在两个常规分组后补一个默认收起的分组。"""
+    from ok.ui.qt.tasks import tasks_page as base
+    from src.task_registry import advanced_task
+
+    original = base.TasksPage._build_filters
+    if getattr(original, _MARK, False):
+        return
+
+    def build(page):
+        original(page)
+        tasks = [task for host in page.trigger_tasks if (task := advanced_task(host))]
+        section = getattr(page, 'advanced_section', None)
+        if not tasks and not section:
+            return
+        if not section:
+            section = page.advanced_section = base.TaskSection('高级', 'bolt')
+            page.list_column.addWidget(section)
+
+            def resize(opened):
+                section.setFixedHeight(section.header.height() + 2 + (section.content_height() if opened else 0))
+
+            section.toggled.connect(resize)
+            section.set_expanded(False)
+        rows = []
+        for task in tasks:
+            row = page._make_row(task, False)
+            row._name = task.entry_title
+            row.name_label.setText(row._name)
+            rows.append(row)
+        section.set_rows(rows)
+        for row in rows:
+            row.show()
+        section.setVisible(bool(rows))
+
+    setattr(build, _MARK, True)
+    base.TasksPage._build_filters = build
 
 
 def decorate(widget, task, key):

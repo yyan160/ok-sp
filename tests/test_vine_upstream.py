@@ -131,7 +131,7 @@ class UpstreamVineTest(unittest.TestCase):
                 def run():
                     return s.execute_sale(task,native,lease,journal,lambda:(Frame(stage[0]),None),lambda:None,
                               offer=offer,index=0,held=cards,all_offers=lambda *a,**k:[offer],
-                              shop=lambda _:True,clues=lambda frame,task:28 if frame=='paid' else 25,refund=3)
+                              shop=lambda *a:True,clues=lambda frame,task:28 if frame=='paid' else 25,refund=3)
                 if enabled and (not popup or not receipt):
                     with self.assertRaises(RuntimeError):
                         run()
@@ -213,7 +213,7 @@ class UpstreamVineTest(unittest.TestCase):
 
     def test_new_style_reward_never_pays_more_than_one_unit(self):
         import numpy as np
-        from src.daily_flow.modules import vine_reward, vine_skip, riding_reward
+        from src.daily_flow.modules import vine_reward, vine_skip
         frame=np.zeros((1080,1920,3),np.uint8)
         slot=(899,574,1026,628)
         count=['1/3']
@@ -223,8 +223,9 @@ class UpstreamVineTest(unittest.TestCase):
             return (1,1) if name=='vine_items' else None
         with patch('src.daily_flow.ocr.read_region_words',side_effect=read), \
              patch.object(vine_reward,'_energy',return_value=17), \
+             patch.object(vine_skip,'page_preview',side_effect=lambda *a: vine_skip.parse_preview(count[0],'消耗:5')), \
              patch.object(vine_skip,'result_action',return_value='skip'):
-            expected=vine_reward.Reward('ready','竞秘成功',17,(1330,989))
-            self.assertEqual(vine_reward.read_reward(frame,None,hit),expected)
+            expected=vine_reward.Reward('ready','竞秘成功',17,(1330,989),total=3)
+            self.assertEqual(vine_reward.read_reward(frame,SimpleNamespace(ocr=lambda **k: ()),hit),expected)
             count[0]='2/3'
-            self.assertIsNone(vine_reward.read_reward(frame,None,hit))
+            self.assertIsNone(vine_reward.read_reward(frame,SimpleNamespace(ocr=lambda **k: ()),hit))

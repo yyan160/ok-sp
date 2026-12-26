@@ -44,6 +44,7 @@ class ArchitectureInterfacesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / 'pending.txt'
             driver = Mock(spec=EstateInput)
+            driver.journal = None
             driver.point = None
             driver.pending = None
             driver.size = (1920, 1080)
@@ -53,7 +54,6 @@ class ArchitectureInterfacesTest(unittest.TestCase):
             btn = SimpleNamespace(name=BONUS, center=lambda: (110, 400))
             driver.click.side_effect = lambda **kw: self.assertTrue(lock.exists())
             with patch('src.estate_input.LOCK', lock), \
-                 patch('src.estate_input.time.sleep'), \
                  patch('src.estate_input.win32gui.ClientToScreen', return_value=(110, 400)), \
                  patch('src.estate_input.win32gui.WindowFromPoint', return_value=1):
                 EstateInput.send(driver, ESC, ())

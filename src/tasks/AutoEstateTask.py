@@ -1,6 +1,7 @@
 from time import monotonic
 
-from ok import BaseTask, og
+from ok import og
+from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 import psutil
 import pywintypes
@@ -11,11 +12,11 @@ from src.daily_flow.frame_gate import FrameGate
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
 from src.estate_local import LocalInput, guard
 from src.estate_live import integrity
+from src.estate_reader import read_estate
 from src.estate_run import EstateRun
-from src.tasks.EstateTask import read_estate
 
 
-class AutoEstateTask(BaseTask):
+class AutoEstateTask(BaseSPTask):
     scope = '独立窗口'
     live = False
 
@@ -31,7 +32,7 @@ class AutoEstateTask(BaseTask):
         try:
             with acquire_window_lease() as lease:
                 try:
-                    journal = ActionJournal() if self.live else NoPendingJournal()
+                    journal = ActionJournal().for_module('estate') if self.live else NoPendingJournal()
                     if self.live:
                         journal.assert_clear()
                         driver = self.executor.interaction.estate_input()
