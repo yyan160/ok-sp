@@ -65,6 +65,7 @@ class Rules:
     sector_ratio: float = 0.85    # 有纹理的扇区中须吻合的比例
     sectors_needed: int = 6       # 至少有几个扇区有纹理
     texture_min: float = 6.0      # 灰度标准差下限
+    border_margin: float = 0.05   # 圆伸出地图的位置，同一块画面的相关系数至少低多少才不算相似
     angle_apart: float = 20.0     # 相差超过它才算另一个方向
     angle_margin: float = 0.08    # 与其他方向的最高相关系数至少相差多少
     confirm_frames: int = 3       # 连续多少个独立新帧才确认
@@ -119,6 +120,9 @@ class Fix:
     candidate: tuple | None = None         # 未确认的候选位置，仅供排查
 
 
+BORDER_SCOUTED = 12  # 地图四边合计最多细查几个
+BORDER_WORTH = 0.45  # 粗比较低于它的边缘位置不再细比
+BORDER_SEEN = 0.2   # 圆至少有多少在地图内才比较
 SCOUTED = 64  # 全图初筛保留的候选数；少了会漏掉相似街区，见 tasks/188-explore-locate
 
 
@@ -157,6 +161,7 @@ class Matcher:
         # 全图初筛用更小的地图：小地图直径约 20 像素，只负责列出足够多的候选，不做判断。
         self.scout = max(self.coarse, int(2 * self.radius / 20))
         self.levels = {f: self._shrink(ground, f) for f in {self.coarse, self.fine}}
+        self.whole = self._shrink(ground, self.scout)  # 初筛级别、不延长的地图，用来比较边缘处
         self.margin = 0
         if self.scout != self.coarse:
             # 初筛的像素大，取整后四周各有一两格放不下模板，贴边的位置会看不到。先把地图四周延长再缩小，
@@ -368,6 +373,90 @@ class Matcher:
                 other = max(other, score)
         return own - other
 
+    def _border_rival(self, crop, position, angle, near, reach):
+        """玩家可能站在地图边缘、圆形区域伸出地图的地方。那里不能给出位置，但要参与比较：
+
+        只比圆仍在地图内的那部分画面。若边缘处与接受的位置差不多一样吻合，就分不清是哪一处。"""
+        turning, f = self.spec.rotates, self.fine
+        found = self._partial(crop, self.scout, self.scout_angles, near, reach, 6)
+        for _, at, turn in sorted(found, key=lambda peak: -peak[0])[:BORDER_SCOUTED]:
+            wide = 180 / len(self.scout_angles) + self.step
+            angles = self.angles[angle_diff(self.angles, turn) <= wide] if turning else self.angles
+            for score, spot, close in self._partial(crop, self.coarse, angles, at, self.scout + self.coarse):
+                if score < BORDER_WORTH:
+                    continue
+                exact = close + np.linspace(-0.5, 0.5, 5) * self.step if turning else self.angles
+                for score, spot, close in self._partial(crop, f, exact, spot, 1.5 * self.coarse + f):
+                    if score >= self._same_part(crop, position, angle, spot, close) - self.rules.border_margin:
+                        return True
+        return False
+
+    def _same_part(self, crop, position, angle, spot, close):
+        """接受的位置上，只用「圆放在 spot 时仍在地图内」的那部分画面算出的相关系数。"""
+        f, mask = self.fine, self.masks[self.fine]
+        n, (h, w) = mask.shape[0], self.levels[f].shape
+        yy, xx = np.mgrid[:n, :n] - n // 2
+        turn = radians(angle - close)  # 同一块画面在两处的朝向不同，先转到 spot 的朝向再看是否在地图内
+        u = spot[0] / f - 0.5 + cos(turn) * xx + sin(turn) * yy
+        v = spot[1] / f - 0.5 - sin(turn) * xx + cos(turn) * yy
+        part = (mask > 0) & (u > -0.5) & (u < w - 0.5) & (v > -0.5) & (v < h - 0.5)
+        patch = cv2.getRectSubPix(self.levels[f], (n, n), (position[0] / f - 0.5, position[1] / f - 0.5),
+                                  patchType=cv2.CV_32F)
+        a, b = patch[part], self._template(crop, f, angle)[part]
+        a, b = a - a.mean(), b - b.mean()
+        return float((a * b).sum() / np.sqrt(max((a * a).sum() * (b * b).sum(), 1e-6)))
+
+    def _partial(self, crop, f, angles, near, reach, count=1):
+        """圆伸出地图（或取整后放不下）的中心，只算地图内部分的相关系数。
+
+        沿地图四边分别看，每边返回最高的 count 处 [(分数, 位置, 方向)]；中心可在地图外。"""
+        level, mask = self.whole if f == self.scout else self.levels[f], self.masks[f]
+        (h, w), half = level.shape, mask.shape[0] // 2
+        x0, y0, x1, y1 = -half, -half, w - 1 + half, h - 1 + half
+        if near is not None:
+            cx, cy, r = near[0] / f - 0.5, near[1] / f - 0.5, reach / f
+            x0, y0 = max(x0, int(np.floor(cx - r))), max(y0, int(np.floor(cy - r)))
+            x1, y1 = min(x1, ceil(cx + r)), min(y1, ceil(cy + r))
+        top, bottom, left, right = half, h - 1 - half, half, w - 1 - half
+        areas = ((x0, y0, x1, min(y1, top - 1)), (x0, max(y0, bottom + 1), x1, y1),
+                 (x0, max(y0, top), min(x1, left - 1), min(y1, bottom)),
+                 (max(x0, right + 1), max(y0, top), x1, min(y1, bottom)))
+        need, floor, peaks = BORDER_SEEN * float(mask.sum()), self.rules.texture_min ** 2 / 4, []
+        turned = [self._template(crop, f, angle) - 128.0 for angle in angles]
+        for left, top, right, bottom in areas:
+            if right < left or bottom < top:
+                continue
+            a, b = top - half, left - half  # 窗口可伸出地图，伸出处的值和权重都是 0
+            image = np.zeros((bottom - top + 1 + 2 * half, right - left + 1 + 2 * half), np.float32)
+            inside = np.zeros_like(image)
+            rows = slice(max(0, a), min(h, bottom + half + 1))
+            cols = slice(max(0, b), min(w, right + half + 1))
+            if rows.start >= rows.stop or cols.start >= cols.stop:
+                continue
+            place = slice(rows.start - a, rows.stop - a), slice(cols.start - b, cols.stop - b)
+            image[place], inside[place] = level[rows, cols].astype(np.float32) - 128.0, 1.0
+            n = np.maximum(_disc_sum(inside, mask), 1.0)
+            mean = _disc_sum(image, mask)
+            spread = _disc_sum(image * image, mask) - mean * mean / n
+            best, turn = np.full(n.shape, -1, np.float32), np.zeros(n.shape, np.float32)
+            for angle, t in zip(angles, turned):
+                part = t * mask
+                total = _disc_sum(inside, part)
+                own = _disc_sum(inside, part * t) - total * total / n
+                usable = (n >= need) & (spread > n * floor) & (own > n * floor)
+                score = np.where(usable, (_disc_sum(image, part) - mean * total / n)
+                                 / np.sqrt(np.maximum(spread * own, 1e-6)), -1.0)
+                np.copyto(turn, angle, where=score > best)
+                np.maximum(best, score, out=best, casting='same_kind')
+            gap = max(2, ceil(self.rules.exclusion / f))
+            for _ in range(count):
+                _, value, _, (x, y) = cv2.minMaxLoc(best)
+                if value <= 0:
+                    break
+                peaks.append((value, ((x + left + 0.5) * f, (y + top + 0.5) * f), float(turn[y, x])))
+                best[max(0, y - gap):y + gap + 1, max(0, x - gap):x + gap + 1] = -1
+        return peaks
+
     def _at_edge(self, position):
         """圆形区域须完整落在地图内。真实位置在界外时，最高点会停在边界上，位置不可信。"""
         h, w = self.levels[self.fine].shape
@@ -412,6 +501,8 @@ class Matcher:
         reason = 'edge' if self._at_edge(position) else verdict(rules, score, runner_up, used, agree)
         if reason == 'ok' and near is not None and hypot(position[0] - near[0], position[1] - near[1]) > radius:
             reason = 'jump'
+        if reason == 'ok' and self._border_rival(crop, position, rotation, near, reach):
+            reason = 'ambiguous'
         if not spec.rotates:
             rotation = 0.0
         elif reason != 'ok' or self._rotation_gap(crop, position, rotation) < rules.angle_margin:
