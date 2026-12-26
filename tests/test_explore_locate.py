@@ -158,6 +158,27 @@ class MatcherTest(unittest.TestCase):
                             for at in ((u, v), (x, y)):
                                 self.assertLess(min(hypot(p[0] - at[0], p[1] - at[1]) for p in seen), 2 * quick.coarse)
 
+    def test_rival_whose_first_pass_peak_is_past_the_border(self):
+        # 玩家贴近边缘、圆形区域伸出地图几个像素，地图内另有八成相似的街区。初筛的最高点落在延长部分，
+        # 仍须细查到边缘那一处；漏掉它就会把另一处当成唯一位置。
+        for seed, outer, width, height, past, rival, u, v in (
+                (5001, 36, 239, 201, 4, (82, 122), 207, 100), (1291, 36, 228, 239, 5, (131, 43), 114, 208),
+                (4310, 45, 306, 285, 5, (76, 124), 40, 245), (4735, 36, 208, 215, 5, (75, 171), 177, 184)):
+            ground, r = synthetic_map(seed, width, height), outer + past + 2
+
+            def wide():
+                return cv2.copyMakeBorder(ground, r, r, r, r, cv2.BORDER_REFLECT)
+            x, y = rival
+            near = wide()[v:v + 2 * r, u:u + 2 * r].astype(np.float32)
+            ground[y - r:y + r, x - r:x + r] = near * .8 + ground[y - r:y + r, x - r:x + r] * .2
+            for turn in range(4):  # 旋转整张地图，四边四角都查到
+                spec = MinimapSpec(1, outer, 4, False)
+                crop = render(wide(), spec, (u + r, v + r, 0), Look(icons=0, noise=3), np.random.default_rng(seed))
+                quick = Matcher(np.rot90(ground, turn).copy(), spec)
+                with self.subTest(seed=seed, turn=turn):
+                    self.assertGreater(quick.scout, quick.coarse)
+                    self.assertIn(quick.locate(np.rot90(crop, turn).copy()).reason, ('ambiguous', 'edge'))
+
     def test_minimap_covering_almost_the_whole_map(self):
         for size, scale, outer in ((256, 1, 124), (300, 4, 36)):
             ground, spec = synthetic_map(3, size, size), MinimapSpec(scale, outer, 5, False)

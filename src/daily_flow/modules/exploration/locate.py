@@ -245,8 +245,10 @@ class Matcher:
         best = self._sweep(crop, self.scout, self.scout_angles, None, None, templates)
         found = []
         spread = 180 / len(self.scout_angles) + self.step
+        half, size = self.masks[self.coarse].shape[0] / 2 * self.coarse, self.levels[self.coarse].shape[::-1]
         for _, position, angle in self._peaks(best, self.scout, SCOUTED, floor=0.0, drop=2.0) if best else []:
-            position = position[0] - self.margin, position[1] - self.margin
+            # 贴边的相似处，初筛的最高点可能落在延长部分里。移回粗级别的可用范围，否则细查够不到它。
+            position = tuple(min(max(p - self.margin, half), n * self.coarse - half) for p, n in zip(position, size))
             angles = self.angles[angle_diff(self.angles, angle) <= spread] if self.spec.rotates else self.angles
             local = self._sweep(crop, self.coarse, angles, position, self.scout + self.coarse, templates)
             found += self._peaks(local, self.coarse, 1) if local else []
