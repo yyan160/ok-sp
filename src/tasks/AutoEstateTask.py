@@ -1,21 +1,21 @@
-from time import monotonic
-
-from ok import BaseTask, og
+from ok import og
+from src.daily_flow.reconnect import monotonic
+from src.tasks.BaseSPTask import BaseSPTask
 from ok.ui.qt.kit import icon
 import psutil
 import pywintypes
 
 from src.daily_flow.actions import ActionGateway, acquire_window_lease
 from src.daily_flow.estate_runner import run_estate_cycle
-from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.journal import ActionJournal, NoPendingJournal
 from src.estate_local import LocalInput, guard
 from src.estate_live import integrity
+from src.estate_reader import read_estate
 from src.estate_run import EstateRun
-from src.tasks.EstateTask import read_estate
 
 
-class AutoEstateTask(BaseTask):
+class AutoEstateTask(BaseSPTask):
     scope = '独立窗口'
     live = False
 
@@ -23,15 +23,15 @@ class AutoEstateTask(BaseTask):
         super().__init__(*args, **kwargs)
         self.icon = icon('scan')
         self.name = '自动地产收益领取（独立窗口）'
-        self.description = '从主界面自动导航、领取、核账并返回。仅操作本次创建的测试窗口。'
+        self.description = '从主界面自动导航、领取、确认冷却并返回。仅操作本次创建的测试窗口。'
 
     def run(self):
-        flow = EstateRun(monotonic(), stop_uncertain=self.live)
+        flow = EstateRun(monotonic(), stop_uncertain=self.live, income_status_only=True, cooldown_only=True)
         driver = None
         try:
             with acquire_window_lease() as lease:
                 try:
-                    journal = ActionJournal() if self.live else NoPendingJournal()
+                    journal = ActionJournal().for_module('estate') if self.live else NoPendingJournal()
                     if self.live:
                         journal.assert_clear()
                         driver = self.executor.interaction.estate_input()
@@ -53,11 +53,10 @@ class AutoEstateTask(BaseTask):
                     def next_image():
                         if self.live:
                             driver.check()
+                            frame = read_frame(gate, self, driver, lease.assert_valid)
                         else:
                             guard(driver.target)
-                        frame = self.next_frame()
-                        frame = gate.accept(frame, self.executor,
-                                            client_size=driver.size if self.live else (1920, 1080))
+                            frame = gate.accept(self.next_frame(), self.executor, client_size=(1920, 1080))
                         from src.resolution import supported_size
                         if (frame.shape[:2] != (1080,1920) or not supported_size(driver.size if self.live else (1920,1080))
                                 or self.executor.method.hwnd_window is not driver.hwnd_window
@@ -85,6 +84,7 @@ class AutoEstateTask(BaseTask):
         og.my_app.ready.emit(None, result)
 
 
+# 自 #142 起不再注册为手动任务：地产收益由一键日常的城市地产模块领取，旧计划任务的编号和名称在 main 中拒绝启动。
 class GameEstateTask(AutoEstateTask):
     scope = '游戏窗口'
     live = True
@@ -92,4 +92,4 @@ class GameEstateTask(AutoEstateTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = '自动地产收益领取'
-        self.description = '使用前台键鼠领取一次地产收益，核对到账后返回主界面。'
+        self.description = '使用前台键鼠领取一次地产收益，确认冷却后返回主界面。'

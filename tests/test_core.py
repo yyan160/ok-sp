@@ -2,11 +2,12 @@ import ast
 import json
 import os
 from pathlib import Path
+import re
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from src.config import GAME_CLASS, GAME_EXE, build_config, config_from_env, game_window
+from src.config import GAME_CLASS, GAME_EXE, GAME_TITLE_RE, build_config, config_from_env, game_window
 from src.vision import recognized_text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,12 +36,30 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(config['windows']['exe'], ['test.EXE'])
         self.assertFalse(config['windows']['start_exe'])
         self.assertFalse(config['custom_tasks'])
+        self.assertTrue(config['plugin'])
+        self.assertFalse(build_config('test.exe', diagnostics=True)['plugin'])
         self.assertFalse(config['mcp']['enabled'])
-        self.assertEqual(config['trigger_tasks'], [])
+        self.assertEqual(config['trigger_tasks'], [['src.tasks.FramePumpTask', 'FramePumpTask'],
+                                                   ['src.tasks.AssistTask', 'CombatAssist'],
+                                                   ['src.tasks.AssistTask', 'AxisTask'],
+                                                   ['src.tasks.AssistTask', 'StoryAssist'],
+                                                   ['src.tasks.AssistTask', 'TravelAssist']])
+        # #142：普通手动任务按首屏顺序；独立地产入口已移除。最后一项由「抽卡总结」页启动，不在列表里。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
-            ['src.tasks.AutoEstateTask', 'GameEstateTask']])
+            ['src.tasks.CombatTask', 'CombatTask'],
+            ['src.tasks.WeeklyReviewTask', 'WeeklyReviewTask'],
+            ['src.tasks.TrainingTask', 'TrainingTask'],
+            ['src.tasks.ActivityTask', 'CoffeeTask'],
+            ['src.tasks.ActivityTask', 'CoffeeIdleTask'],
+            ['src.tasks.ActivityTask', 'VineTask'],
+            ['src.tasks.HotelTask', 'HotelTask'],
+            ['src.tasks.BountyTask', 'BountyTask'],
+            ['src.tasks.StreetHuntTask', 'StreetHuntTask'],
+            ['src.tasks.GatherTask', 'GatherTask'],
+            ['src.tasks.GachaTask', 'GachaTask']])
         self.assertEqual(build_config('test.exe', diagnostics=True)['onetime_tasks'], [
+            ['src.tasks.ConnectionCheckTask', 'ConnectionCheckTask'],
             ['src.tasks.PreviewTask', 'PreviewTask'], ['src.tasks.ScreenReadTask', 'ScreenReadTask'],
                           ['src.tasks.DailyReadTask', 'DailyReadTask'],
                           ['src.tasks.DailyRoundTask', 'DailyRoundTask'],
@@ -53,6 +72,13 @@ class CoreTests(unittest.TestCase):
     def test_optional_class(self):
         self.assertNotIn('hwnd_class', build_config('test.exe')['windows'])
         self.assertEqual(build_config('test.exe', ' Example ')['windows']['hwnd_class'], 'Example')
+
+    def test_game_title_regex_and_pattern_title(self):
+        for title in ('SilverPalace', 'SilverPalace ', 'SilverPalace  '):
+            self.assertTrue(GAME_TITLE_RE.match(title), title)
+        self.assertFalse(GAME_TITLE_RE.match('SilverPalace Helper'))
+        pattern = re.compile(r'^\s*SilverPalace\s*\Z')
+        self.assertIs(build_config('test.exe', GAME_CLASS, pattern)['windows']['title'], pattern)
 
     def test_environment(self):
         with patch.dict(os.environ, {'OK_SP_GAME_EXE': 'test.exe', 'OK_SP_WINDOW_TITLE': '测试 1',

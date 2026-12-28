@@ -18,6 +18,45 @@ class BattleModeTest(unittest.TestCase):
             seen.add(key)
         seen.add('simple')
         self.assertIsNone(classify(hit))
+        self.assertIsNone(classify(hit, hover=True))
+
+    def test_hovered_option_only_ignores_its_own_ring(self):
+        # 光标停到「简化模式」上，整行变亮，右边的空圈认不出。实机因此没有点下去。
+        seen = {'title', 'battle_title', 'mode_row', 'classic_current', 'classic_selected', 'simple_option',
+                'checked_upper', 'close'}
+        def hit(name, *args):
+            return (1630, 708) if name.removeprefix('settings_') in seen else None
+        self.assertIsNone(classify(hit))
+        self.assertEqual(classify(hit, hover=True), ('pick_simple', (1630, 708)))
+        for key in sorted(seen):
+            seen.remove(key)
+            self.assertNotEqual((classify(hit, hover=True) or [''])[0], 'pick_simple', key)
+            seen.add(key)
+
+    def test_in_combat_rechecks_label_by_strokes(self):
+        # 背景偏亮时右侧「简化模式」的模板分不够，由去掉背景只比笔画的判断补核；其余标志仍须都在。
+        seen = {'combat_e_key', 'combat_shift'}
+        def hit(name, *args):
+            return (1, 1) if name in seen else None
+        self.assertIsNone(classify(hit))
+        self.assertIsNone(classify(hit, simple=lambda: False))
+        self.assertEqual(classify(hit, simple=lambda: True), ('in_combat', None))
+        for key in ('combat_e_key', 'combat_shift'):
+            seen.remove(key)
+            self.assertIsNone(classify(hit, simple=lambda: True), key)
+            seen.add(key)
+
+    def test_extra_e_key_only_replaces_a_missed_key(self):
+        seen = {'settings_simple_hud', 'combat_shift'}
+        hit = lambda name, *args: name in seen
+        self.assertIsNone(classify(hit))
+        self.assertEqual(classify(hit, e_key=lambda: True), ('in_combat', None))
+        for missing in tuple(seen):
+            seen.remove(missing)
+            self.assertIsNone(classify(hit, e_key=lambda: True), missing)
+            seen.add(missing)
+        seen.add('combat_e_key')
+        self.assertEqual(classify(hit, e_key=self.fail), ('in_combat', None))
 
     def simulate(self,path,**options):
         actions = []

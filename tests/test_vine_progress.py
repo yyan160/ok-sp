@@ -1,8 +1,47 @@
 """左栏状态测试，不把首通提示或固定难度编号当成通关回执。"""
 import unittest
+
+import cv2
 import numpy as np
 
 from src.daily_flow.modules.vine_progress import ROWS, next_stage_ready, next_stage_selection, stage_evidence
+from src.resolution import normalize_frame
+
+SIZES = ((3840, 2160), (2560, 1440), (1920, 1080), (1600, 900), (1280, 720))
+
+
+def thin_page(size, selected, *, cleared=None, locked=None):
+    """线宽和颜色照 4K 实际画面画的左栏：先画 4 倍大，缩到客户区尺寸，再像实际运行那样统一到 1080p。
+
+    锁和圆圈只有 1.3 像素宽，选中框上沿是微光加一条细线；未选中的行也有自己的上沿细线。"""
+    column = np.full((4320, 1000, 3), 12, np.uint8)
+    cleared = range(selected) if cleared is None else cleared
+    locked = range(selected+1, len(ROWS)) if locked is None else locked
+    gray = (129, 129, 129)
+    for i, y in enumerate(4*row for row in ROWS):
+        ring = 410, y+6
+        if i not in locked:
+            column[y-164:y+148, 280:] = 33
+            cv2.circle(column, ring, 61, (62, 62, 62), 3)
+        if i in cleared:
+            cv2.polylines(column, [np.array([(368, y), (400, y+32), (452, y-36)])], False, (60, 190, 140), 24)
+        if i in locked:
+            cv2.circle(column, ring, 61, (4, 3, 3), -1)
+            cv2.circle(column, ring, 61, (135, 160, 169), 3)
+            cv2.rectangle(column, (384, y-3), (436, y+32), gray, 3)
+            cv2.ellipse(column, (410, y-4), (15, 19), 0, 180, 360, gray, 3)
+            cv2.circle(column, (410, y+18), 5, gray, -1)
+        if i == selected or i == selected-1:
+            column[y-184:y-164, 320:920] = np.linspace((47, 59, 62), (99, 141, 152), 20)[:, None]
+            column[y-164:y-162, 320:920] = (0, 174, 255)
+            column[y-162:y-160, 320:920] = (31, 95, 142)
+        if i == selected:
+            column[y+158:y+173, 288:992] = (138, 204, 217)
+    w, h = size
+    frame = np.zeros((h, w, 3), np.uint8)
+    small = cv2.resize(column, (round(250*w/1920), h), interpolation=cv2.INTER_AREA)
+    frame[:, :small.shape[1]] = small
+    return normalize_frame(frame)
 
 
 class VineProgressTests(unittest.TestCase):
@@ -63,3 +102,22 @@ class VineProgressTests(unittest.TestCase):
         self.assertFalse(next_stage_ready(frame))
         for bad in (None, np.zeros((720,1280,3),np.uint8), original[:,:,0], original.astype(float)):
             self.assertFalse(next_stage_ready(bad))
+
+    def test_thin_lines_read_the_same_at_every_window_size(self):
+        for size in SIZES:
+            for selected in (1, 3, 7):
+                with self.subTest(size=size, selected=selected):
+                    frame = thin_page(size, selected)
+                    states = ('已通关',)*selected + ('无勾锁',) + ('锁定',)*(7-selected)
+                    self.assertEqual(stage_evidence(frame), f'选中={(selected+1,)}，关卡状态={states}')
+                    self.assertTrue(next_stage_ready(frame))
+
+    def test_thin_lines_still_stop_on_wrong_states_at_every_window_size(self):
+        for size in SIZES:
+            with self.subTest(size=size):
+                done = thin_page(size, 2, cleared=(0, 1, 2), locked=range(4, 8))
+                self.assertFalse(next_stage_ready(done))
+                self.assertEqual(next_stage_selection(done), (180, ROWS[3]))
+                self.assertFalse(next_stage_ready(thin_page(size, 2, locked=range(2, 8))))
+                self.assertFalse(next_stage_ready(thin_page(size, 2, locked=(4, 5, 6, 7))))
+                self.assertFalse(next_stage_ready(thin_page(size, 5, cleared=(0, 1, 3, 4))))

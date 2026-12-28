@@ -19,8 +19,8 @@ def options(config):
             config.get('末关额外次数', 0))
 
 
-def levels(frame):
-    """只认连续解锁的亮卡、明确的星数和唯一选中亮边。"""
+def levels(frame, *, require_selected=True):
+    """读连续亮卡和明确星数；仅需要时才要求左栏选中亮边。"""
     stars, selected = [], []
     for i in range(len(STAGES)):
         y = round(270 + 106.67*i)
@@ -32,8 +32,8 @@ def levels(frame):
         stars.append(sum(int(n > 90) for n in counts))
         if (frame[y-42:y-2, 50:58, 1] > 230).sum() >= 40:
             selected.append(i)
-    if len(selected) == 1:
-        return stars, selected[0]
+    if len(selected) == 1 or not require_selected:
+        return stars, selected[0] if len(selected) == 1 else None
 
 
 def business(frame, task, find, mode, cleared=None):
@@ -93,14 +93,23 @@ def business(frame, task, find, mode, cleared=None):
 
 
 def end_step(frame, task, phase):
-    """仅在本次已发送暂停后检查相应控件。绝不点击重置、放弃、补充或通用确认。"""
+    """按发送 Esc 前的页面区分暂停、结束关卡和退出工坊。绝不点击重置、放弃、补充或通用确认。"""
     if phase == 'pause':
         if _read(frame, task, 102, 948, 280, 1022) == ('退出经营',):
             return {'page': 'leave', 'click': (191, 985), 'label': '退出经营'}
+    elif phase == 'workshop':
+        # 同名的「结束经营」关卡弹窗是取消/确认，不能在此复用。
+        if ('结束经营' in _read(frame, task, 810, 368, 1110, 458)
+                and _read(frame, task, 700, 482, 1220, 582) in (('是否退出咖啡工坊?',), ('是否退出咖啡工坊',))
+                and _read(frame, task, 697, 604, 879, 676) == ('返回',)
+                and _read(frame, task, 1040, 604, 1222, 676) == ('退出',)):
+            return {'page': 'workshop_exit', 'click': (1131, 640), 'label': '退出咖啡工坊'}
     elif phase == 'leave':
         text = _read(frame, task, 550, 300, 1370, 595)
-        if (text and text[0] == '结束经营'
-                and not any(t in ''.join(text) for t in ('放弃', '消耗', '购买', '补充', '重置', '失去'))
+        joined = ''.join(text)
+        # 实机截图的标题区还带有一行装饰花纹，OCR 会把它当成首个杂字；不能要求标题恰好是第 0 项。
+        if ('结束经营' in text and '是否结束当前的日常营业关卡' in joined
+                and not any(t in joined for t in ('放弃', '消耗', '购买', '补充', '重置', '失去'))
                 and _read(frame, task, 697, 604, 879, 676) == ('取消',)
                 and _read(frame, task, 1040, 604, 1222, 676) in (('确认',), ('确定',))):
             return {'page': 'end', 'click': (1131, 640), 'label': '确认结束经营'}

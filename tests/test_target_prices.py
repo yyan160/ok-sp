@@ -8,7 +8,8 @@ from src.daily import observe
 class TrainingTargetTests(TestCase):
     def test_target_price_requires_scoped_crop(self):
         def box(text, x, y):
-            return SimpleNamespace(name=text, x=x-5, y=y-5, width=10, height=10)
+            return SimpleNamespace(name=text, x=x-5, y=y-5, width=10, height=10,
+                                   center=lambda: (x, y), copy=lambda name: box(name, x, y))
         boxes = [box('历练',135,78), box('培养还需获取资源',649,316), box('日常筹备',350,424),
                  box('重案回顾',350,813), box('资金筹集',657,450), box('前往',1524,450),
                  box('实战锻炼',654,645), box('前往',1524,645), box('230',1372,450), box('230',1372,645)]

@@ -1,0 +1,70 @@
+name: 任务卡
+description: 可以认领的开发任务（由维护者开卡，或先经维护者同意）
+title: "[任务] "
+labels: ["任务"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        一张卡只写一件能独立验收的事。认领方法见 [CONTRIBUTING.md](https://github.com/Xicheng-Z/ok-sp/blob/main/CONTRIBUTING.md#认领任务)。
+        所有玩法都可以随 PR 提交相关识别模板，数量不限，无需单独申请。请脱敏并同步清单与校验。
+        不要贴整帧游戏截图、录屏、日志、账号名、UID 或个人配置；需要证据时写本地路径或描述。
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 优先级
+      description: 与 AGENTS.md 的优先级一致
+      options:
+        - P0 自动战斗、自动历练、一键日常
+        - P1 咖啡工坊、地产派遣
+        - P2 红藤秘弈策略及其他扩展
+    validations:
+      required: true
+  - type: textarea
+    id: goal
+    attributes:
+      label: 目标
+      description: 要完成什么，玩家能看到什么变化
+    validations:
+      required: true
+  - type: textarea
+    id: boundary
+    attributes:
+      label: 文件边界
+      description: 列出文件、关键函数与复用入口。改共享接口时说明判断归属、受影响调用方和分工，参考 docs/architecture.md。
+      placeholder: |
+        - src/daily_flow/modules/xxx.py
+        - tests/test_xxx.py
+    validations:
+      required: true
+  - type: textarea
+    id: materials
+    attributes:
+      label: 已有资料与缺口
+      description: 可用的截图、录像、界面配置、词条等（写资料库目录或描述），以及还缺什么
+  - type: dropdown
+    id: evidence
+    attributes:
+      label: 验收所需的证据等级
+      description: 按键意图、图标变暗、过场或模拟回执都不能证明实机成功
+      options:
+        - 代码已实现
+        - 合成测试
+        - 录像回放
+        - 离屏界面测试
+        - 实机操作
+        - 到账证据
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收标准
+      description: 什么情况下算完成；未知、冲突或遮挡时应如何停手
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: 难度、依赖与备注
+      description: 依赖哪些卡或接口；可多人做时注明

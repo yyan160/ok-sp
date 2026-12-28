@@ -1,68 +1,27 @@
-"""唯一输入入口与单飞窗口租约。"""
-from threading import Lock
-from time import monotonic
+"""输入与动作核验入口。窗口租约仍可从本模块导入。"""
+import logging
 from typing import Any, Callable, Protocol, Sequence
 
+from src.daily_flow.reconnect import monotonic
 from src.daily_flow.contracts import ActionPlan, ActionReceipt
 from src.daily_flow.journal import ActionJournal
+from src.daily_flow.window_lease import (LeaseBusy, WindowLease, WindowLeaseManager,
+                                         acquire_window_lease, default_lease_manager)
+from src.daily_flow import click_policy
 
 
-class LeaseBusy(RuntimeError):
-    pass
+def refused(message: str, error: type = RuntimeError) -> Exception:
+    """截图方式切换后，旧输入被拒绝时抛出的异常。
 
-
-class WindowLeaseManager:
-    """进程内非阻塞单飞租约；多个任务同时运行也只有一个能操作窗口。"""
-
-    def __init__(self):
-        self._lock = Lock()
-        self._owner = None
-
-    def acquire(self) -> 'WindowLease':
-        if not self._lock.acquire(blocking=False):
-            raise LeaseBusy('已有任务正在操作游戏窗口，本次未执行。')
-        owner = object()
-        self._owner = owner
-        return WindowLease(self, owner)
-
-    def _release(self, owner) -> None:
-        if self._owner is owner:
-            self._owner = None
-            self._lock.release()
-
-
-class WindowLease:
-    def __init__(self, manager: WindowLeaseManager, owner):
-        self._manager = manager
-        self._owner = owner
-        self._active = True
-
-    def assert_valid(self) -> None:
-        if not self._active:
-            raise RuntimeError('窗口操作租约已失效，禁止输入。')
-
-    def release(self) -> None:
-        if self._active:
-            self._active = False
-            self._manager._release(self._owner)
-
-    def __enter__(self) -> 'WindowLease':
-        self.assert_valid()
-        return self
-
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        self.release()
-
-
-_DEFAULT_LEASE_MANAGER = WindowLeaseManager()
-
-
-def default_lease_manager() -> WindowLeaseManager:
-    return _DEFAULT_LEASE_MANAGER
-
-
-def acquire_window_lease(manager: WindowLeaseManager | None = None) -> WindowLease:
-    return (manager or default_lease_manager()).acquire()
+    常驻任务（TriggerTask）改用 OK 的停止异常：框架只结束这一次运行。用普通异常的话，框架会关掉它的开关并保存。
+    """
+    from ok import og
+    executor = getattr(og, 'executor', None)
+    triggers = getattr(executor, 'trigger_tasks', None)
+    if isinstance(triggers, list) and executor.current_task in triggers:
+        from ok.task.exceptions import TaskDisabledException
+        return TaskDisabledException()
+    return error(message)
 
 
 def check_task_runtime(task: Any) -> None:
@@ -107,9 +66,36 @@ class ActionGateway:
         self.journal = journal
         self.deadline: float | None = None
         self.clock = monotonic
+        self._closes: tuple[str | None, tuple[str, ...]] = None, ()  # 本次写下的记录和它声明的关闭动作
 
     def expired(self) -> bool:
         return self.deadline is not None and self.clock() >= self.deadline
+
+    def _warn(self, text: str) -> None:
+        # 日志失败不能覆盖原异常。
+        try:
+            log = getattr(self.task, 'log_warning', None)
+            if callable(log):
+                log(text, screenshot=False)
+            else:
+                logging.getLogger(__name__).warning(text)
+        except Exception:
+            pass
+
+    def _withdraw_unsent(self, token: str) -> None:
+        """撤销本次未发出的记录。失败时只写脱敏警告，不记 token、路径或记录正文。"""
+        withdraw = getattr(self.journal, 'withdraw_unsent', None)
+        if not callable(withdraw):
+            return
+        try:
+            if withdraw(token):
+                return
+            reason = '校验不符'
+        except OSError as error:
+            reason = f'存储异常（{type(error).__name__}）'
+        except Exception as error:
+            reason = f'撤销异常（{type(error).__name__}）'
+        self._warn(f'本次未发出的待核记录未撤销：{reason}，已保留，请人工核对。')
 
     def dispatch(self, plan: ActionPlan, lease: WindowLease, *, driver: InputDriver,
                  observe_fresh: Callable[[], tuple[Any, Sequence[Any]]],
@@ -122,10 +108,13 @@ class ActionGateway:
             else:
                 if (not continuation_token or plan.mutating or driver_managed_pending
                         or plan.expected_page != 'reward_overlay'
-                        or plan.target_key != 'reward_close_overlay'):
+                        or plan.target_key not in (self._closes[1] if continuation_token == self._closes[0]
+                                                   else ActionPlan.closes)):
                     raise RuntimeError('非法待核验续步')
                 self.journal.check_overlay_close(continuation_token, plan.module_id)
 
+        if not all(key in ActionPlan.closes or click_policy.fixed_area(key) for key in plan.closes):
+            raise RuntimeError('关闭动作没有固定的点击范围，未发送。')
         lease.assert_valid()
         check_task_runtime(self.task)
         check_pending()
@@ -150,10 +139,17 @@ class ActionGateway:
             self.journal.reserve_overlay_close(continuation_token, plan.module_id)
         elif plan.mutating and not driver_managed_pending:
             token = self.journal.begin(plan)
-        lease.assert_valid()
-        check_task_runtime(self.task)
-        if self.expired() or self.clock() >= action_deadline:
-            raise RuntimeError('动作超时，禁止新的输入。')
+            self._closes = token, plan.closes
+        try:
+            lease.assert_valid()
+            check_task_runtime(self.task)
+            if self.expired() or self.clock() >= action_deadline:
+                raise RuntimeError('动作超时，禁止新的输入。')
+        except BaseException:
+            # 尚未进入驱动：只撤销本次写入的记录，撤销不成就保留并警告；原异常照常抛出。
+            if token:
+                self._withdraw_unsent(token)
+            raise
         try:
             driver.send(plan.target_key, boxes)
         except Exception as error:

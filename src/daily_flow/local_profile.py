@@ -55,7 +55,7 @@ def load_local_profiles(path=None):
             raise ValueError('本地测试配置无法读取') from error
     if data == {'layout': PC}:
         return {key: Profile(execution_scope=PC, close_point=(960, 998))
-                for key in ('signin', 'mail', 'roam', 'detective')}
+                for key in ('signin', 'mail', 'reputation', 'achievement', 'roam', 'detective')}
     if not isinstance(data, dict) or set(data) - {'signin', 'mail'}:
         raise ValueError('本地测试配置包含未知字段')
     profiles = {}

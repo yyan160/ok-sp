@@ -28,7 +28,7 @@ class ActivityCases(unittest.TestCase):
             for point in ((1315,988),(740,947)):
                 self.assertFalse(point_allowed('vine',page,point))
         self.assertFalse(point_allowed('coffee','beans',(1295,989)))
-        self.assertFalse(point_allowed('riding','setup',(1220,989)))
+        self.assertFalse(point_allowed('riding', 'setup', (1500, 960)))  # 旧按钮中心也不能点
         self.assertTrue(point_allowed('vine', 'hand', (1353, 965)))  # 第九张
         self.assertTrue(point_allowed('vine', 'hand', (569, 938)))
         self.assertFalse(point_allowed('vine', 'hand', (1353, 692)))
@@ -83,7 +83,27 @@ class ActivityCases(unittest.TestCase):
                                info_set=Mock(), sleep=Mock(), vine_retry=options or {})
         if clock is not None:
             task.sleep.side_effect = lambda seconds: setattr(clock, 'now', clock.now+seconds)
-        player = SimpleNamespace(step=Mock(side_effect=views))
+        player = SimpleNamespace(chapter=(1,8) if mode == 'vine' else None, receipts=0)
+        script = iter(views) if not callable(views) else None
+        awaiting, shown = [], [None]
+
+        def submitted(key, point, *args):
+            # 记录出牌或弃牌提交（按钮 y=692）时的计数，不记录画面。
+            if key == 'activity_hand' and point[1] == 692 and shown[0]:
+                counter = 'plays' if shown[0].get('action') == 'play' else 'discards'
+                awaiting[:] = [(counter, shown[0].get(counter))]
+        native.click_client.side_effect = submitted
+
+        def step(*args):
+            state = views(*args) if script is None else next(script)
+            if state.get('page') == 'hand':
+                if awaiting and type(awaiting[0][1]) is int and state.get(awaiting[0][0]) == awaiting[0][1] - 1:
+                    # 与真实 vine.Player 一致：提交后对应次数减一的手牌页才表示回执已确认，每手只加一次（#146）。
+                    awaiting.clear()
+                    player.receipts += 1
+                shown[0] = state
+            return state
+        player.step = step
         with acquire_window_lease() as lease:
             result = run_activity(task, native, lease, SimpleNamespace(assert_clear=Mock()),
                                   mode, lambda: player, ())
@@ -283,8 +303,13 @@ class ActivityCases(unittest.TestCase):
                 clock = SimpleNamespace(now=0.)
                 with patch('src.daily_flow.activities.monotonic', side_effect=lambda: clock.now):
                     native, result = self.simulate([before]*2+[unread]*250, 'vine', clock=clock)
-                self.assertGreaterEqual(clock.now, 18)
-                self.assertLess(clock.now, 22)
+                # 牌桌已出现时，手牌未读全仍等 30 秒，旧手牌未扣次数仍等 18 秒。
+                if unread is before:
+                    self.assertGreaterEqual(clock.now, 18)
+                    self.assertLess(clock.now, 22)
+                else:
+                    self.assertGreaterEqual(clock.now, 30)
+                    self.assertLess(clock.now, 30.5)
                 self.assertIn('停止', result)
                 native.click_client.assert_called_once()
 
@@ -306,14 +331,35 @@ class ActivityCases(unittest.TestCase):
                 self.assertEqual([call.args[1] for call in native.click_client.call_args_list],
                                  [point, (581,965)])
 
-    def test_vine_stale_hand_cannot_extend_unknown_animation_deadline(self):
+    def test_vine_stale_hand_lost_near_18s_keeps_deadline_from_submit(self):
         before = dict(page='hand', action='play', label='出牌', click=(1117,692), plays=4)
         clock = SimpleNamespace(now=0.)
         # 接近 18 秒时，仍完整的旧手切换成控件全消失的动画页。
-        views = [before]*2+[before]*205+[dict(page='unknown')]*150
+        views = [before]*2+[before]*205+[dict(page='unknown')]*400
         with patch('src.daily_flow.activities.monotonic', side_effect=lambda: clock.now):
             native, result = self.simulate(views, 'vine', clock=clock)
         self.assertIn('画面未恢复', result)
-        self.assertGreaterEqual(clock.now, 18)
-        self.assertLess(clock.now, 18.3)
+        # 旧手牌在临近 18 秒时才消失也不重置期限，仍按提交后 90 秒封顶。
+        self.assertGreaterEqual(clock.now, 90)
+        self.assertLess(clock.now, 90.3)
         native.click_client.assert_called_once()
+
+
+
+class CoffeeNextKeyTest(unittest.TestCase):
+    def test_unmarked_coffee_beans_space_is_rejected(self):
+        cases = ActivityCases()
+        state = {"page": "beans", "label": "下一步", "keys": ("space",), "seconds": .05}
+        native, result = cases.simulate([state], "coffee")
+        self.assertIn("按键与活动不匹配", result)
+        native.activity_keys.assert_not_called()
+
+    def test_marked_next_key_space_is_allowed_and_click_not_used(self):
+        cases = ActivityCases()
+        state = {"page": "beans", "label": "下一步", "keys": ("space",), "seconds": .05,
+                 "next_key": True}
+        native, result = cases.simulate([state, {"page": "stuck", "label": "结束"}], "coffee")
+        self.assertEqual(native.activity_keys.call_count, 1)
+        self.assertEqual(native.activity_keys.call_args.args[0], ("space",))
+        self.assertEqual(native.activity_keys.call_args.args[1], .05)
+        native.click_client.assert_not_called()

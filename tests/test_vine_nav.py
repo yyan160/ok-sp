@@ -49,6 +49,25 @@ class VineNavigationTest(unittest.TestCase):
     def test_ready_delegates_challenge(self):
         page = dict(vine_title=(159, 63), vine_rose=(372, 392), vine_challenge=(1681, 940))
         self.assertEqual(self.read(page), ('ready', None))
-        for key in page:
+        self.assertEqual(self.read(dict(page, vine_rose=None)), ('ready', None))
+        for key in ('vine_title', 'vine_challenge'):
             self.assertIsNone(self.read(dict(page, **{key: None})))
         self.assertEqual(set(vine_nav.AREAS), {'travel'})
+
+    def test_location_ocr_fallback_for_downsampled_map(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        markers = dict(map=(1457, 62), location=None, pin=(148, 270), travel=(1618, 988))
+        self.frame[980:995, 1574:1654] = 240
+        task = SimpleNamespace(ocr=lambda **kwargs: [])
+
+        def hit(name, x, y, r, b, threshold=.9):
+            return markers.get(name.removeprefix('vine_nav_'))
+
+        with patch('src.daily_flow.ocr.read_region_words', return_value=('爵区莫戈街临河区',)) as read:
+            self.assertEqual(vine_nav.step(self.frame, task, hit), ('travel', (1618, 988)))
+        # 真实 2K 窗口：地区行下面的装饰小字（y 152～157）会多读出一个「L08」，整行就对不上，不能读进去。
+        self.assertLess(read.call_args.args[-1], 152)
+        for words in ((), ('其他街区',)):
+            with patch('src.daily_flow.ocr.read_region_words', return_value=words):
+                self.assertIsNone(vine_nav.step(self.frame, task, hit))

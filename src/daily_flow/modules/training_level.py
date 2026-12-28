@@ -12,13 +12,14 @@ def level_point(level):
     return 210, 145 + 81*(level-1)
 
 
-def _read_row(frame, hit, y):
+def _read_row(frame, hit, y, named=None):
     def mark(name, left, right, margin, threshold):
         return hit('training_level_'+name, left, y-margin, right, y+margin, threshold=threshold)
 
     tier = mark('tier', 184, 271, 22, .80)
     inverse = not tier and mark('tier_inverse', 184, 271, 22, .87)
-    if not (tier or inverse) or abs((tier or inverse)[1]-y) > 5:
+    place = tier or inverse
+    if place and abs(place[1]-y) > 5:
         return None
     selected = mark('selected', 12, 68, 36, .86)
     row = mark('row', 21, 64, 36, .87)
@@ -31,6 +32,9 @@ def _read_row(frame, hit, y):
             return None
         selected = edge
     if bool(row) == bool(selected) or abs((row or selected)[1]-y) > 4:
+        return None
+    # 选中行是白字压白底。副本名较长时「阶」落在纹理上，实机只有 0.788 分。这时要把整行读成「副本名·几阶」才算。
+    if not place and not (selected and named and named()):
         return None
     lock = mark('lock', 306, 355, 24, .86)
     # 忽略右上角「新」。同时验证左侧序号、名称亮字、行底色以及右侧锁孔区域。
@@ -66,12 +70,13 @@ def _read_row(frame, hit, y):
     return 'unlocked'
 
 
-def read_levels(frame, hit):
+def read_levels(frame, hit, named=None):
+    """named(第几档) 读那一行的字，和副本名、阶数完全一致才返回真。只在选中行的「阶」没认出时才读。"""
     if frame is None or len(frame.shape) != 3 or frame.shape[:2] != (1080, 1920) or frame.shape[2] < 3:
         return None
     selected, first_locked = None, 7
     for level in range(1, 7):
-        state = _read_row(frame, hit, level_point(level)[1])
+        state = _read_row(frame, hit, level_point(level)[1], named and (lambda: named(level)))
         if state is None:
             return None
         if state in ('selected', 'selected_locked'):

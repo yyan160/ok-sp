@@ -4,13 +4,7 @@ from ok import BaseTask, og
 from ok.ui.qt.kit import icon
 
 from src.estate import EstateSession, GUIDE, UNKNOWN, ESTATE, pair
-from src.estate_reader import inspect
-
-
-def read_estate(task, frame, threshold):
-    return inspect(frame, task.executor.feature_set,
-                   lambda img: task.ocr(frame=img, threshold=threshold),
-                   lambda line: task.executor.ocr_lib('default').ocr(line, det=False)[0])
+from src.estate_reader import read_estate
 
 
 class EstateTask(BaseTask):

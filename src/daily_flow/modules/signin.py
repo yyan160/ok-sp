@@ -1,55 +1,10 @@
-"""Chinese opening sign-in (01–07); existing read-only parser unchanged."""
-from dataclasses import replace
-from src.signin import OPENING_CELLS, REWARD_OVERLAY
-from src.daily_flow.modules.reward_ui import SIGN, Snapshot, Target
+"""活动签到入口。"""
+from src.daily_flow.modules.signin_reader import (
+    replace, OPENING_CELLS, REWARD_OVERLAY,
+    parse_sign, RECHECKS, RECHECK_GAP, PATIENCE, ENTRY_TEMPLATE, readable, template_loaded, recheck, unread_note,
+)
+from src.daily_flow.modules.reward_types import SIGN, Snapshot, Target, READY, DONE, WAIT
 from src.daily_flow.modules.reward_cycle import RewardModule
-
-READY, DONE, WAIT = '待领取', '已领取', '待签到'
-
-
-def parse_sign(words, base, icons=None):
-    def scoped(label, x0, x1, y0, y1):
-        return [w for w in words if w.text == label and x0 < w.x < x1 and y0 < w.y < y1]
-    if (any(w.text in REWARD_OVERLAY for w in words) or
-            len(scoped('城中大事', 0, .24, 0, .14)) != 1 or
-            len(scoped('开幕签到', .88, .96, .15, .20)) != 1):
-        return Snapshot()
-    digits = [w for w in words if w.text in tuple(f'{i:02}' for i in range(1, 8))
-              and .50 < w.y < .63 and .26 < w.x < .98]
-    foot = [w for w in words if w.text in (READY, DONE, WAIT, '明日可领')
-            and .82 < w.y < .93 and .26 < w.x < .98]
-    if len(digits) != 7 or len(foot) != 7:
-        return Snapshot()
-    digits.sort(key=lambda w: w.x)
-    states = []
-    for i, (d, x) in enumerate(zip(digits, OPENING_CELLS), 1):
-        if d.text != f'{i:02}' or abs(d.x-x) > .035:
-            return Snapshot()
-        labels = [w.text for w in foot if abs(w.x-x) <= .038]
-        if len(labels) != 1 or labels[0] not in (READY, DONE, WAIT):
-            return Snapshot()
-        # Tomorrow label is separate from footer; cannot be claimed.
-        tomorrow = [w for w in words if w.text == '明日可领' and abs(w.x-x) <= .038]
-        if tomorrow and labels[0] != WAIT:
-            return Snapshot()
-        states.append(labels[0])
-    if states.count(READY) > 1:
-        return Snapshot()
-    # Exactly ordered progression; no claim from a non-contiguous day.
-    phase = 0
-    for state in states:
-        next_phase = {DONE: 0, READY: 1, WAIT: 2}[state]
-        if next_phase < phase:
-            return Snapshot()
-        phase = next_phase
-    targets = list(base.targets)
-    if READY in states:
-        day = states.index(READY)+1
-        # A unique local icon match must be inside the corresponding card.
-        point = (icons or {}).get(day)
-        if point and abs(point[0]/1920 - OPENING_CELLS[day-1]) <= .038 and .63 < point[1]/1080 < .80:
-            targets.append(Target('signin_claim', point))
-    return replace(base, page=SIGN, payload=tuple(states), targets=tuple(targets))
 
 
 class SignInModule(RewardModule):

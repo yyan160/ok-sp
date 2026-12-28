@@ -50,6 +50,12 @@ class RoamClaimTest(unittest.TestCase):
         self.assertTrue(RoamModule.verified(initial, single))
         self.assertFalse(RoamModule.verified(initial, wrong))
 
+    def test_line_left_of_the_points_is_not_part_of_the_number(self):
+        for text, claims in (('-+20', [('登录游戏', 20, (1543, 364))]), ('-20', None), ('--+20', None)):
+            rows = line('登录游戏', '1/1', 20, 364, '领取')
+            rows[2] = Word(text, rows[2].x, rows[2].y)
+            self.assertEqual(_claims(self.frame, rows, self.hit), claims, text)
+
     def test_uncertain_button_or_progress_has_no_target(self):
         for words in (line('登录游戏', '0/1', 20, 364),
                       line('登录游戏', '1/1', 20, 364, '前往'),

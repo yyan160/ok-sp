@@ -30,20 +30,47 @@ def load_entry():
         'ok.ui.qt.kit': SimpleNamespace(icon=lambda name: name),
         'ok.task.exceptions': SimpleNamespace(TaskDisabledException=TaskDisabledException),
     }
-    with patch.dict('sys.modules', doubles):
+    # patch.dict 结束时会移走这期间新导入的模块，而 numpy 不能在同一进程里再加载一次，所以先导入好。
+    import src.daily_flow.modules.combat  # noqa: F401
+    with patch.dict('sys.modules', doubles) as modules:
+        modules.pop('src.tasks.BaseSPTask', None)
         spec.loader.exec_module(module)
     return module
 
 
 class CombatEntryTests(unittest.TestCase):
+    def test_main_page_reads_one_frame_and_rejects_overlays(self):
+        from src.daily_flow.modules import pc_ui
+        from src.daily_flow.modules.reward_ui import HOME, MENU, OVERLAY, Snapshot
+
+        task = load_entry().CombatTask()
+        task.executor = SimpleNamespace(feature_set=object())
+        frame = object()
+        with patch.object(pc_ui, 'read_pc', return_value=Snapshot(MENU)) as read:
+            self.assertEqual(task.main_page(frame, 'detective'), MENU)
+            read.assert_called_once_with(frame, task, task.executor.feature_set, 'detective')
+            task.frame = object()
+            self.assertTrue(task.in_menu())
+            read.assert_called_with(task.frame, task, task.executor.feature_set, 'roam')
+            read.return_value = Snapshot(HOME)
+            self.assertTrue(task.in_world(frame))
+            read.assert_called_with(frame, task, task.executor.feature_set, 'roam')
+            task.frame = None
+            self.assertFalse(task.in_world())
+            for view in (Snapshot(OVERLAY), Snapshot()):
+                read.return_value = view
+                self.assertIsNone(task.main_page(frame))
+
     def test_simple_attack_default_and_exit_modes_refused_before_lease(self):
-        from src.daily_flow.modules.combat import ATTACK, LOCK_ONCE, OPTIONAL
+        from src.daily_flow.modules.combat import ATTACK, LOCK_ONCE, OPTIONAL, SINGLE
         module = load_entry()
         for source in ('native', 'task', 'config'):
             with self.subTest(source=source):
                 task = module.CombatTask()
-                self.assertIs(task.default_config[ATTACK], True)
-                for key in (LOCK_ONCE, '大招 Q', '技能 E', *OPTIONAL.values()):
+                # #142：普攻、格挡、闪避默认开启；开场锁敌、无计时战斗和 Q/E 默认关闭。
+                for key in (ATTACK, *OPTIONAL.values()):
+                    self.assertIs(task.default_config[key], True)
+                for key in (LOCK_ONCE, SINGLE, '大招 Q', '技能 E'):
                     self.assertIs(task.default_config[key], False)
                 if source == 'native':
                     task.executor.exit_after_task = True
@@ -73,7 +100,7 @@ class CombatEntryTests(unittest.TestCase):
         lease.__exit__ = Mock(return_value=False)
         with (patch.object(module, 'acquire_window_lease', return_value=lease),
               patch.object(module.battle_mode, 'ensure_simple'),
-              patch.object(module, 'ActionJournal', return_value=SimpleNamespace(assert_clear=Mock())), patch.object(module, 'run_combat', side_effect=run),
+              patch.object(module, 'ActionJournal', return_value=SimpleNamespace(assert_clear=Mock())), patch.object(module, 'run_combat', autospec=True, side_effect=run),
               self.assertRaises(TaskDisabledException)):
             task.run()
         self.assertEqual([], native.hwnd_window.visible_monitors)

@@ -1,23 +1,14 @@
-# silverpalace-auto/rollout.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244
+# silverpalace-auto/rollout.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244，本地补充低位 A（参照 7cd3ef67f7c02a5281394c2884bd3b68eac5b937）
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """Shared deterministic multi-play search, independent of simulator and GUI."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from itertools import combinations
 import random
 
 from . import advise
 from . import strategy
-
-
-def order(card):
-    return -advise.RANKS.index(card[0]), card[1]
-
-
-def unseen(cards, st):
-    known = set(cards) | set(st.get('seen', []))
-    return [r+s for r in advise.RANKS if not (st.get('no_face') and r in 'JQK')
-            for s in 'MRSF' if r+s not in known]
+from .strategy import order, unseen
 
 
 def groups(hand, alliance):
@@ -34,14 +25,14 @@ def proposals(hand, owned):
     # Cheap follow-up policy. Score representative hands with the real evaluator.
     ranks, suits = groups(hand, '同盟' in owned)
     yield hand[:1]
-    yield hand[:5]
+    yield hand[:4] if advise.five_alike(hand[:5]) else hand[:5]
     pairs = []
     for group in ranks.values():
         if len(group) >= 2:
             pairs.append(group)
             yield tuple(group[:2])
             if len(group) > 2:
-                yield tuple(group)
+                yield tuple(group[:4])   # 重复牌可使同点数超过四张
     for a,b in combinations(pairs,2):
         yield tuple(a[:2]+b[:2])
         if len(a)>=3:
@@ -49,13 +40,19 @@ def proposals(hand, owned):
         if len(b)>=3:
             yield tuple(a[:2]+b[:3])
     for group in suits.values():
-        if len(group)>=5:
+        if len(group)>=5 and not advise.five_alike(group[:5]):
             yield tuple(group[:5])
     high = [v[0] for v in ranks.values()]
     for start in range(len(high)-4):
         run = high[start:start+5]
         if advise.RANKS.index(run[0][0])-advise.RANKS.index(run[-1][0]) <= (8 if '跳跃' in owned else 4):
             yield tuple(run)
+    # 手牌按点数从大到小排，低位顺子要把最前的 A 和末尾四种点数合起来。
+    if 'A' in ranks and len(high) >= 5:
+        low = [-1] + [advise.RANKS.index(c[0]) for c in reversed(high[-4:])]
+        step = 2 if '跳跃' in owned else 1
+        if all(b-a <= step for a,b in zip(low, low[1:])):
+            yield (high[0], *high[-4:])
 
 
 def gain(result):
@@ -81,7 +78,14 @@ def candidates(cards, st, base, choices):
             add('play', alt['位置'], alt)
     if st['disc']:
         def keep(group):
-            add('discard', [i for i,c in reversed(list(enumerate(cards,1))) if c not in group][:5], best)
+            left = Counter(group)
+            drop = []
+            for i,c in reversed(list(enumerate(cards,1))):
+                if left[c] > 0:
+                    left[c] -= 1      # 逐张保留：同牌面的另一张仍可弃
+                else:
+                    drop.append(i)
+            add('discard', drop[:5], best)
         keep(best['计分牌'])
         ranks, suits = groups(cards, '同盟' in strategy.names(st))
         keep([c for v in ranks.values() if len(v)>=2 for c in v])
@@ -112,7 +116,8 @@ def kicker_moves(cards, st, choices, base):
     def potential(move):
         left = [c for i,c in enumerate(cards,1) if i not in move['位置']]
         ranks, suits = groups(left, '同盟' in owned)
-        run = max(sum(r in ranks for r in advise.RANKS[i:i+5]) for i in range(9))
+        runs = ('A2345', *(advise.RANKS[i:i+5] for i in range(9)))
+        run = max(sum(r in ranks for r in window) for window in runs)
         suit = max(map(len,suits.values()),default=0)
         pairs = sum(len(group)-1 for group in ranks.values())
         return (int(run>=4)+int(suit>=4), pairs, max(run,suit), sum(map(advise.val,left)))
@@ -129,10 +134,7 @@ def kicker_moves(cards, st, choices, base):
     return result
 
 
-def evaluator(cards, st, need):
-    """Return a pure round evaluator shared by search and offline comparisons."""
-    owned = strategy.names(st)
-
+def _scorer(st):
     @lru_cache(None)
     def state(last, pairs, fives):
         ks = [dict(k) for k in st['knowers']]
@@ -145,6 +147,64 @@ def evaluator(cards, st, need):
     def score(combo, last, disc, pairs, fives):
         b = advise.evaluate(combo, state(last,pairs,fives), discards=disc)
         return b['分数'], tuple(b['计分牌']), gain(b)
+
+    return score
+
+
+def last_stand(cards, st, need):
+    """最后一战：先比较用余牌拿分、补牌后能留给末手的分数。"""
+    owned = strategy.names(st)
+    if st['plays'] == 1 or '最后一战' not in owned or '辐射' in owned:
+        return None
+    choices = advise.solve(cards, st, discards=st['disc'])
+    best = choices[0]
+    if best['分数'] >= need:
+        return strategy.plan(cards, st, need, choices=choices)
+    if st['plays'] == 2:
+        finish = strategy.two_play_finish(choices, st, need, best)
+        if finish:
+            return 'play', finish['位置'], finish
+    pool = unseen(cards, st)
+    if strategy.available(pool, st) < 5:
+        return None
+
+    # 比较直接打、保留计分牌、留同族和留对子或三张同点。每种留法都用真实牌位。
+    ranks, suits = groups(cards, '同盟' in owned)
+    holds = [set(), set(advise.scoring_slots(best))]
+    holds.append({i for i,c in enumerate(cards,1) if len(ranks[c[0]]) >= 2})
+    for group in [*suits.values(), *ranks.values()]:
+        if len(group) >= 3:
+            holds.append({i for i,c in enumerate(cards,1) if c in group})
+    moves = {}
+    for hold in holds:
+        free = (c for c in choices if hold.isdisjoint(c['位置']))
+        move = max(free, key=lambda c: (c['分数'], len(c['位置'])), default=None)
+        if move:
+            moves[tuple(move['位置'])] = move
+
+    # 各方案共用同一批补牌，只算本手和留到最后的一手，中间还有出牌机会时逐手重算。
+    score = _scorer(st)
+    rng = random.Random(''.join(cards))
+    draws = [rng.sample(pool, 5) for _ in range(32)]
+
+    def value(move):
+        rest = advise.without(cards, move['出牌'])
+        boost = gain(move)
+        totals = []
+        for draw in draws:
+            hand = tuple(sorted(rest + draw[:len(move['位置'])], key=order))
+            last = max(score(c, True, st['disc'], *boost)[0] for c in proposals(hand, owned))
+            totals.append(move['分数'] + last)
+        return sum(t >= need for t in totals), sum(min(need, t) for t in totals)
+
+    chosen = max(moves.values(), key=value)
+    return 'play', chosen['位置'], chosen
+
+
+def evaluator(cards, st, need):
+    """Return a pure round evaluator shared by search and offline comparisons."""
+    owned = strategy.names(st)
+    score = _scorer(st)
 
     def rollout(action, deck):
         kind, idx, b = action
@@ -164,19 +224,21 @@ def evaluator(cards, st, need):
             else:
                 disc -= 1
             end = offset+len(picked)
-            hand = tuple(sorted([c for c in hand if c not in picked]+deck[offset:end], key=order))
+            hand = tuple(sorted(advise.without(hand, picked)+deck[offset:end], key=order))
             offset = end
+            if not hand:
+                return need - left
             (points, used, boost), combo = max(
                 ((score(x, plays == 1, disc, pairs, fives), x) for x in proposals(hand, owned)),
                 key=lambda item: item[0][0])
             if points >= left:
                 return need - left + points
-            if disc and (plays==1 or points*plays < left*.85):
+            if disc and offset < len(deck) and (plays==1 or points*plays < left*.85):
                 kind = 'discard'
                 _, suits = groups(hand,'同盟' in owned)
                 suit = max(suits.values(),key=len)
                 keep = suit if len(suit)==4 and len(used)<4 else used
-                picked = tuple(c for c in reversed(hand) if c not in keep)[:5]
+                picked = tuple(reversed(advise.without(hand, keep)))[:5]
             else:
                 kind, picked = 'play', combo  # non-scoring cards leave too
 
@@ -186,7 +248,7 @@ def evaluator(cards, st, need):
 def search(cards, st, need, base, actions, stats):
     pool = unseen(cards, st)
     rng = random.Random('|'.join(cards)+f"/{need}/{st['disc']}/{st['plays']}")
-    if len(pool) < 5*(st['plays']+st['disc']-1):
+    if strategy.available(pool, st) < 5*(st['plays']+st['disc']-1):
         return base
     rollout = evaluator(cards, st, need)
     wins = [0]*len(actions)

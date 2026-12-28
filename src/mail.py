@@ -1,8 +1,7 @@
 """Mailbox indicators only; never retain a subject or the message body."""
 from dataclasses import replace
-from types import SimpleNamespace
 
-from src.daily import DONE, READY, UNKNOWN, Item, Observation
+from src.daily_observation import DONE, READY, UNKNOWN, Item, Observation
 
 MAIL = '邮件'
 READ, UNREAD = '已读', '未读'
@@ -53,8 +52,7 @@ def read_mail_crops(frame, read):
         for box in read(frame[y0:y1, x0:x1].copy()) or ():
             if (0 <= box.x <= x1-x0-box.width and 0 <= box.y <= y1-y0-box.height
                     and box.width > 0 and box.height > 0):
-                yield SimpleNamespace(name=box.name, x=box.x+x0, y=box.y+y0,
-                                      width=box.width, height=box.height)
+                yield box.copy(x_offset=x0, y_offset=y0)
 
 
 def _button(marks, region, ready, done=None):

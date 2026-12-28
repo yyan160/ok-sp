@@ -1,7 +1,8 @@
 """Evidence-backed, read-only training and settlement summaries."""
 import re
 
-from src.daily import TRAIN, UNKNOWN, Item, Observation, _ratio
+from src.daily_observation import (RATIO, TRAIN, UNKNOWN, Item, Observation, parse_balance, parse_ratio as _ratio,
+                                   words_from_boxes)
 
 SETTLE = '历练结算'
 CATEGORIES = {'日常筹备', '潜质探索', '行装整顿', '手法积累', '重案回顾'}
@@ -25,10 +26,10 @@ def blocked(words):
 
 def _near_ratio(anchor, word):
     return (anchor.x < word.x < anchor.x+.22 and abs(word.y-anchor.y) < .025
-            and _ratio(word.text.rstrip('+')) is not None)
+            and RATIO.fullmatch(word.text.rstrip('+')) is not None)
 
 
-def _number_after(words, label):
+def _number_after(words, label, parse=_ratio):
     """Return a single explicitly scoped ratio; duplicate labels/values fail."""
     labels = [w for w in words if w.text.startswith(label)]
     if len(labels) != 1:
@@ -37,18 +38,19 @@ def _number_after(words, label):
     rest = anchor.text[len(label):].lstrip(':').rstrip('+')
     nearby = [p.text.rstrip('+') for p in words if _near_ratio(anchor, p)]
     if rest:
-        return _ratio(rest) if not nearby else None
-    return _ratio(nearby[0]) if len(nearby) == 1 else None
+        return parse(rest) if not nearby else None
+    return parse(nearby[0]) if len(nearby) == 1 else None
 
 
 def _energy(words, reserved):
+    def parse(text):
+        return parse_balance(text, digits=4)
+
     right = [w for w in words if w.x > .74 and w.y < .14 and w not in reserved]
     if any(w.text.startswith('精力') for w in right):
-        value = _number_after(right, '精力')
-    else:
-        readings = [v for w in right if (v := _ratio(w.text.rstrip('+'))) is not None]
-        value = readings[0] if len(readings) == 1 else None
-    return value if value and value[1] == 240 else None
+        return _number_after(right, '精力', parse)
+    readings = [parse(w.text.removesuffix('+')) for w in right if '/' in w.text]
+    return readings[0] if len(readings) == 1 else None
 
 
 def _row_owner(word, rows):
@@ -67,17 +69,15 @@ def _target_page(words):
 
 def refine_target_prices(frame, boxes, read):
     # 12 月 16 日录像 80 秒。全屏 OCR 有时把精力图标和 30 一起读成 230。
-    from src.daily import words_from_boxes
     if frame.shape[:2] != (1080, 1920) or not any('培养' in (b.name or '') for b in boxes):
         return boxes
     words = list(words_from_boxes(boxes, 1920, 1080))
     if not _target_page(words) or not any(w.text == TRAIN and w.x < .24 and w.y < .14 for w in words):
         return boxes
     import cv2
-    from copy import copy
     revised = list(boxes)
     for i, box in enumerate(boxes):
-        x, y = box.x + box.width/2, round(box.y + box.height/2)
+        x, y = box.center()
         if not (1340 < x < 1410 and 380 < y < 775 and re.fullmatch(r'[1-9]\d{2}', box.name or '')):
             continue
         if not any(w.text == '前往' and .76 < w.x < .83 and abs(1080*w.y-y) < 15 for w in words):
@@ -85,8 +85,7 @@ def refine_target_prices(frame, boxes, read):
         crop = cv2.resize(frame[y-18:y+18, 1367:1410], None, fx=3, fy=3)
         digits = [b.name or '' for b in read(crop) or ()]
         if len(digits) == 1 and re.fullmatch(r'[1-9]\d', digits[0]) and box.name.endswith(digits[0]):
-            revised[i] = copy(box)
-            revised[i].name = digits[0]
+            revised[i] = box.copy(name=digits[0])
     return revised
 
 

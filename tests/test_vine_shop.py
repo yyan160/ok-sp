@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from src.daily_flow.journal import ActionJournal
+from src.daily_flow.modules.vine_plan import Strategy
+from src.daily_flow.vine_engine import es_value
 
 
 class VineShopTest(unittest.TestCase):
@@ -21,6 +23,9 @@ class VineShopTest(unittest.TestCase):
         self.lease = SimpleNamespace(assert_valid=Mock())
         self.frame = SimpleNamespace(shape=(1080,1920,3))
         self.marks = {'vine_shop','vine_refresh','vine_next','vine_shop_ledger'}
+        self.enterContext(patch.object(vine_shop, '_lit', new=lambda *a: True))
+        self.enterContext(patch.object(vine_shop, 'stock', new=lambda *a: None))
+        self.banner = ()
         self.balance = 30
         self.price = ('3','购买')
         self.label = ('同心拉格','提升同族等级,+15传闻+3可信度')
@@ -52,10 +57,11 @@ class VineShopTest(unittest.TestCase):
         return {('vine_shop_flush',582,492):(740,542), ('vine_shop_cost3',786,672):(823,697),
                 ('vine_shop_buy',851,672):(894,697)}.get((name,x,y))
 
-    def run_shop(self, *events):
+    def run_shop(self, *events, **kwargs):
         stream = iter(events)
         def read():
-            self.phase, value = next(stream, ('empty', 27))
+            # 剧本结束后余额看不清，不能凭空补一笔扣到 27 的回执。
+            self.phase, value = next(stream, ('empty', None))
             self.task.ocr.return_value = ([SimpleNamespace(name=self.refusal)]
                                           if self.phase in ('notice','toast') else [])
             if self.static_refusal:
@@ -65,7 +71,64 @@ class VineShopTest(unittest.TestCase):
             else:
                 self.balance = value
             return self.frame, self.hit
-        return self.shop.handle_shop(self.task,self.native,self.lease,self.journal,read,lambda:None)
+        return self.shop.handle_shop(self.task,self.native,self.lease,self.journal,read,lambda:None, **kwargs)
+
+    def test_incomplete_banner_adds_one_upgrade_to_known_values(self):
+        for banner in ((), ('同族4级','95','15'), ('同族5级','110','18')):
+            with self.subTest(banner=banner):
+                strategy = Strategy()
+                strategy.latest_levels = {'同族': (65, 9)}
+                frames = [('banner', banner)] if banner else []
+                updated = self.run_shop(('offer',30),('offer',30), *frames,
+                                        ('empty',27),('empty',27), strategy=strategy)
+                self.assertEqual(updated, {'同族': (80, 12)})
+                self.assertEqual(strategy.latest_levels, updated)
+
+    def test_complete_banner_corrects_an_earlier_estimate(self):
+        strategy = Strategy()
+        saved = []
+        updated = self.run_shop(('offer',30),('offer',30),('empty',27),('empty',27),
+                                ('offer',27),('offer',27),('banner',('同族4级','95','15')),
+                                ('banner',('同族5级','110','18')),('empty',24),('empty',24),
+                                strategy=strategy, on_verified=lambda: saved.append(dict(strategy.latest_levels)))
+        self.assertEqual(saved, [{'同族': (65, 9)}, {'同族': (110, 18)}])
+        self.assertEqual(updated, {'同族': (110, 18)})
+        self.assertEqual(strategy.latest_levels, updated)
+        self.assertEqual(self.native.click_client.call_count, 2)
+
+    def test_next_lager_valuation_includes_missed_upgrade(self):
+        strategy = Strategy()
+        self.run_shop(('offer',30),('offer',30),('empty',27),('empty',27), strategy=strategy)
+        state = dict(knowers=[], slots=5, levels=strategy.latest_levels)
+        shop = es_value.ValueShop(state, strategy.money, 8, es_value.TARGETS)
+        _, _, _, after, _, _ = next(shop.candidates([dict(name='同心拉格', price=3)]))
+        self.assertEqual(after['levels']['同族'], [80, 12])
+
+    def test_without_strategy_keeps_both_upgrades_when_second_banner_is_missing(self):
+        updated = self.run_shop(('offer',6),('offer',6),('banner',('同族3级','80','12')),
+                                ('banner',('同族4级','95','15')),('offer',3),('offer',3),
+                                ('offer',3),('offer',3),('empty',0),('empty',0))
+        self.assertEqual(updated, {'同族': (110, 18)})
+        self.assertEqual(self.native.click_client.call_count, 2)
+
+    def test_without_strategy_uses_previous_visit_and_returns_only_this_visit(self):
+        levels = {'同族': (65, 9), '成对': (45, 4)}
+        updated = self.run_shop(('offer',3),('offer',3),('empty',0),('empty',0), levels=levels)
+        self.assertEqual(updated, {'同族': (80, 12)})
+        self.assertEqual(levels, {'同族': (80, 12), '成对': (45, 4)})
+
+    def test_missed_banner_needs_matching_lager_name_kind_and_delta(self):
+        self.price = ('4','购买')
+        for name, kind, delta, expected in (
+                ('烟熏拉格', '三二互证', (25, 3), {'三二互证': (85, 9)}),
+                ('双料拉格', '双发', (20, 2), {'双发': (60, 4)}),
+                ('未知拉格', '双发', (20, 2), {}),
+                ('双料拉格', '双发', (20, 3), {}),
+                ('双料拉格', '三方', (20, 2), {})):
+            with self.subTest(name=name, kind=kind, delta=delta):
+                self.extra_offers.return_value = (self.shop.Offer(kind, delta, 3, (0,222), (894,697), name=name),)
+                updated = self.run_shop(('offer',3),('offer',3),('empty',0),('empty',0))
+                self.assertEqual(updated, expected)
 
     def test_verified_upgrade_single_submission(self):
         def click(key, point, guard):
@@ -103,6 +166,13 @@ class VineShopTest(unittest.TestCase):
             self.run_shop(('offer',30),('offer',30))
         self.native.click_client.assert_called_once()
 
+    def test_slow_banner_then_two_empty_frames_confirm_one_purchase(self):
+        frames = [('banner', ('同族1级', '50', '6'))] * 110
+        updated = self.run_shop(('offer',30), ('offer',30), *frames, ('empty',27), ('empty',27))
+        self.assertEqual(updated, {'同族': (65, 9)})
+        self.native.click_client.assert_called_once()
+        self.assertFalse(self.journal.has_pending())
+
     def test_animation_without_expected_clue_delta_is_not_success(self):
         with self.assertRaisesRegex(RuntimeError, '不重试'):
             self.run_shop(('offer',27),('offer',27),('banner',('同族1级','50','6')),
@@ -120,8 +190,11 @@ class VineShopTest(unittest.TestCase):
     def test_refused_cap_waits_for_same_shop_without_debit_and_skips(self):
         # 通用文案合成测试，不代表已从实机确认提示原文。
         self.refusal = '购买次数已达上限，无法购买'
+        strategy = Strategy()
+        strategy.latest_levels = {'同族': (65, 9)}
         self.assertEqual(self.run_shop(('offer',30),('offer',30),('notice',30),
-                                       ('offer',30),('offer',30)), {})
+                                       ('offer',30),('offer',30), strategy=strategy), {})
+        self.assertEqual(strategy.latest_levels, {'同族': (65, 9)})
         self.native.click_client.assert_called_once()
         self.assertFalse(self.journal.has_pending())
         self.task.info_set.assert_any_call('本局升级', '同族 已达上限或不可购买，继续其他商品')
@@ -148,7 +221,7 @@ class VineShopTest(unittest.TestCase):
         self.assertTrue(self.journal.has_pending())
         self.native.click_client.assert_called_once()
 
-    def test_unchanged_balance_without_explicit_refusal_is_not_receipt(self):
+    def test_unchanged_balance_with_unreadable_stock_is_not_receipt(self):
         with self.assertRaisesRegex(RuntimeError, '不重试'):
             self.run_shop(('offer',30),('offer',30),*([('offer',30)]*60))
         self.assertTrue(self.journal.has_pending())
@@ -185,6 +258,20 @@ class VineShopTest(unittest.TestCase):
         self.assertEqual(self.native.click_client.call_count, 2)
         self.assertFalse(self.journal.has_pending())
 
+    def test_complete_upgrade_with_unaffordable_copy_in_same_slot(self):
+        def offers(frame, task, hit, clues, **kw):
+            if clues >= 3 and self.phase == 'offer':
+                return (self.shop.Offer('同族', (15, 3), clues, (0, 222), (894, 697),
+                                        name=self.label[0], description=self.label[1]),)
+            return ()
+
+        self.extra_offers.side_effect = offers
+        result = self.run_shop(('offer', 4), ('offer', 4), ('banner', ('同族1级', '50', '6')),
+                               ('banner', ('同族2级', '65', '9')), *([('offer', 1)]*7))
+        self.assertEqual(result, {'同族': (65, 9)})
+        self.native.click_client.assert_called_once()
+        self.assertFalse(self.journal.has_pending())
+
     def test_missed_banner_and_temporary_empty_scan_continue_to_next_purchase(self):
         # 第一格从 24 扣到 21，升级动画漏读。随后几帧按钮抖动、商品暂时漏识别。
         def extra(frame, task, hit, clues, **kwargs):
@@ -203,14 +290,16 @@ class VineShopTest(unittest.TestCase):
                                ('empty',21),('second',21),('empty',21),('second',21),('hover',21),
                                ('banner',('三方1级','40','3')),('banner',('三方2级','60','5')),
                                ('empty',18),('empty',18))
-        self.assertEqual(levels, {'三方':(60,5)})
+        self.assertEqual(levels, {'同族':(65,9), '三方':(60,5)})
         self.assertFalse(self.journal.has_pending())
         self.assertEqual([c.args[1] for c in self.native.click_client.call_args_list],
                          [(894,697), (1434,697)])
 
     def test_missing_animation_does_not_allow_wrong_debit_or_one_empty_frame(self):
+        strategy = Strategy()
         with self.assertRaisesRegex(RuntimeError, '不重试'):
-            self.run_shop(('offer',24),('offer',24),('empty',21),*([('empty',20)]*59))
+            self.run_shop(('offer',24),('offer',24),('empty',21),*([('empty',20)]*59), strategy=strategy)
+        self.assertEqual(strategy.latest_levels, {})
         self.assertTrue(self.journal.has_pending())
         self.native.click_client.assert_called_once()
 
@@ -304,6 +393,39 @@ class VineShopTest(unittest.TestCase):
         self.assertEqual(self.task.vine_hand_count, 9)
         self.assertFalse(self.journal.has_pending())
 
+    def test_empty_slot_uses_4k_threshold(self):
+        seen = {}
+
+        def hit(name, x, y, r, b, threshold=.9):
+            seen[name] = threshold
+            if name == 'vine_notice':
+                return None
+            if name in self.marks:
+                return (1, 1)
+            if self.phase == 'empty' and name == 'vine_shop_empty' and (x, y) in ((592, 522), (1132, 522)):
+                return (x + 100, 623) if threshold <= .78 else None
+            if name == 'vine_shop_buy' and self.phase == 'empty':
+                return None
+            return {('vine_shop_flush', 582, 492): (740, 542), ('vine_shop_cost3', 786, 672): (823, 697),
+                    ('vine_shop_buy', 851, 672): (894, 697)}.get((name, x, y))
+
+        self.phase = 'offer'
+        self.assertTrue(self.shop._shop(self.frame, hit))
+        self.assertFalse(self.shop._shop(self.frame, lambda name, *a, **kw: None if name == 'vine_shop' else hit(name, *a, **kw)))
+
+        offer = self.shop.Offer('同族', (15, 3), 30, (0, 222), (894, 697), name='同心拉格')
+        stream = iter([('empty', 27), ('empty', 27)])
+
+        def read():
+            self.phase, self.balance = next(stream)
+            return self.frame, hit
+
+        bought, updated = self.shop._buy_one(self.task, self.native, self.lease, self.journal, read, lambda: None, offer, set())
+        self.assertTrue(bought)
+        self.assertEqual(updated, {'同族': (65, 9)})
+        self.assertEqual(seen.get('vine_shop_empty'), .78)
+        self.native.click_client.assert_called_once()
+
 
 class VineShopPendingScopeTest(unittest.TestCase):
     def test_old_shop_record_unblocks_other_modules_but_never_replays_same_shop(self):
@@ -318,6 +440,7 @@ class VineShopPendingScopeTest(unittest.TestCase):
             p=root/'pending.json'
             a=ActionJournal(p,root/'estate.txt')
             record={'module_id':'vine','action_id':'shop_upgrade','target_key':'vine_upgrade',
+                    'expected_effect':'升级','created_at':'2026-12-19T20:00:00+08:00',
                     'expected_page':'shop','token':'vine:shop_upgrade:123','uncertain':'结果未知'}
             p.write_text(json.dumps(record),encoding='utf8')
             self.assertFalse(a.has_pending())
@@ -330,7 +453,7 @@ class VineShopPendingScopeTest(unittest.TestCase):
             t=a.begin(ActionPlan('training','training_reward','double','training_confirm','精力',mutating=True))
             self.assertTrue(a.has_pending())
             a.confirm(t,'settled')
-            self.assertTrue(shop.archive_vine_shop_after_new_game())
+            self.assertTrue(shop.archive_vine_shop_after_new_game(shop.vine_shop_record_id()))
             self.assertFalse(shop.has_pending())
             archived=list((root/'vine-shop-history').glob('*.json'))
             self.assertEqual(len(archived),1)
@@ -346,6 +469,6 @@ class VineShopPendingScopeTest(unittest.TestCase):
             a=ActionJournal(p,Path(td)/'estate.txt')
             a.begin(ActionPlan('vine','reward','result','vine_claim','行程',mutating=True))
             self.assertTrue(a.has_pending())
-            self.assertFalse(a.vine_shop().has_pending())
+            self.assertTrue(a.vine_shop().has_pending())
             p.write_text('{',encoding='utf8')
             self.assertTrue(a.has_pending())

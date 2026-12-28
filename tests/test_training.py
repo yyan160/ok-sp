@@ -27,6 +27,16 @@ class TrainingTest(unittest.TestCase):
         self.assertNotIn('精力 · ', conflicted.report())
         self.assertNotIn(LIMIT+' · ', conflicted.report())
 
+    def test_energy_can_exceed_the_displayed_cap_but_counts_cannot(self):
+        for words in ((('精力401/350', .82, .06),), (('精力', .76, .06), ('401/350', .82, .06)),
+                      (('401/350+', .82, .06),)):
+            result = check(*LESSONS, *words, (LIMIT+'4/3', .38, .17))
+            self.assertEqual([(i.name, i.value) for i in result.items], [('精力', '401/350')])
+
+    def test_a_ratio_by_the_reward_limit_is_not_overflow_energy(self):
+        result = check(*LESSONS, (LIMIT, .66, .10), ('401/350', .765, .10))
+        self.assertNotIn('401/350', result.report())
+
     def test_rows_own_controls_and_do_not_hardcode_price(self):
         words = [('实战锻炼', .34, .30), ('动机分析', .34, .42), ('资金筹集', .34, .54),
                  ('40', .77, .30), ('前往', .88, .30),

@@ -1,37 +1,14 @@
 """共享视觉快照和受窗口约束的日常键鼠适配器。"""
 from dataclasses import dataclass
-from math import isfinite
 
 from src.daily import Word, words_from_boxes
+from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.actions import check_task_runtime, input_enabled
 from src.daily_flow.template_match import Feature, unique_hit, valid_point
-
-HOME, MENU, EVENTS, SIGN, MAIL, OVERLAY, UNKNOWN = (
-    'reward_home', 'reward_menu', 'reward_events', 'reward_sign',
-    'reward_mail', 'reward_overlay', 'reward_unknown')
-ESC = 'reward_esc'
-CLOSE = 'reward_close_overlay'
-LOCKED = 'locked'
-OBSERVE_SIGNIN = 'signin_observe'
-SINGLE_CLAIM_MANUAL_DISMISS = 'signin_single_claim_manual_dismiss'
-FULL = 'full'
-PC = 'cn_pc_16'
-ROAM = 'reward_roam'
-
-@dataclass(frozen=True)
-class Target:
-    key: str
-    point: tuple[int, int] | None  # normalized 1920x1080; None = ESC only
-
-@dataclass(frozen=True)
-class Snapshot:
-    page: str = UNKNOWN
-    targets: tuple[Target, ...] = ()
-    payload: tuple = ()
-
-    def target(self, key):
-        hits = [t for t in self.targets if t.key == key]
-        return hits[0] if len(hits) == 1 else None
+from src.daily_flow.modules.reward_types import (
+    HOME, MENU, EVENTS, SIGN, MAIL, OVERLAY, UNKNOWN, ESC, CLOSE, LOCKED, OBSERVE_SIGNIN,
+    SINGLE_CLAIM_MANUAL_DISMISS, FULL, PC, ROAM, Snapshot, Target,
+)
 
 # No actual template images are supplied. Every required feature must be
 # registered locally in the existing OK FeatureSet before a real run.
@@ -156,24 +133,20 @@ class NativeRewardDriver:
 
 
 class NativeReader:
-    def __init__(self, task, driver, profile, mode):
-        from src.daily_flow.frame_gate import FrameGate
+    def __init__(self, task, driver, profile, mode, *, page_reader=None):
         self.task, self.driver, self.profile, self.mode = task, driver, profile, mode
         self.gate = FrameGate()
-        self.stamp = None
+        self.gate.stamp_error = '无独立新帧证据'
+        self.frame = None
+        self.read_page = page_reader(mode) if page_reader else None
 
-    def __call__(self):
+    def __call__(self, *, exit_page=None):
         self.driver.guard()
         native = self.driver.native
         native.check()
-        frame = self.task.next_frame()
-        # A real path needs a reviewed source timestamp, not an object-only fallback.
-        stamp = getattr(self.task.executor, '_last_frame_time', None)
-        if (not isinstance(stamp, (int, float)) or not isfinite(stamp) or stamp <= 0
-                or (self.stamp is not None and stamp <= self.stamp)):
-            raise RuntimeError('无独立新帧证据')
-        frame = self.gate.accept(frame, self.task.executor, client_size=native.size)
-        self.stamp = stamp
+        # 待核验时直接向框架取帧，避免任务取帧时自动点击「模式切换」弹窗。
+        capture = self.task.executor.next_frame if exit_page else self.task.next_frame
+        self.frame = frame = read_frame(self.gate, self.task, native, self.driver.guard, capture=capture)
         from src.resolution import supported_size
         if (frame.shape[:2] != (1080,1920) or not supported_size(native.size) or
                 abs(frame.shape[1]/frame.shape[0] - 16/9) >= .045 or
@@ -183,13 +156,17 @@ class NativeReader:
         features = self.task.executor.feature_set
         if self.profile.execution_scope == PC:
             from src.daily_flow.modules.pc_ui import read_pc
-            result = read_pc(frame, self.task, features, self.mode)
+            if exit_page:
+                from src.daily_flow.mode_prompt import dialog_buttons
+                if dialog_buttons(frame):
+                    return Snapshot()
+            result = read_pc(frame, self.task, features, self.mode, read_page=self.read_page, exit_page=exit_page)
             self.driver.guard()
             native.check()
             return result
         snapshot, hit = classify(frame, features, self.profile, self.mode)
         if self.mode == 'signin' and snapshot.page == SIGN:
-            from src.daily_flow.modules.signin import parse_sign
+            from src.daily_flow.modules.signin_reader import parse_sign
             boxes = self.task.ocr(frame=frame, threshold=.75, log=False, screenshot=False)
             words = tuple(words_from_boxes(boxes, frame.shape[1], frame.shape[0]))
             icons = {day: unique_hit(frame, features, spec)
@@ -197,7 +174,7 @@ class NativeReader:
                      if f'signin:day{day:02}' in self.profile.verified_steps}
             snapshot = parse_sign(words, snapshot, icons)
         elif self.mode == 'mail' and snapshot.page == MAIL:
-            from src.daily_flow.modules.mail import read_mail_snapshot
+            from src.daily_flow.modules.mail_reader import read_mail_snapshot
             snapshot = read_mail_snapshot(frame, self.task, features, snapshot, hit, self.profile)
         self.driver.guard()
         native.check()

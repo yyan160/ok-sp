@@ -1,4 +1,4 @@
-# silverpalace-auto/score.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244
+# silverpalace-auto/score.py @ cb9afc49b2a3a82a46810cbf821d21b014a68244，低位 A 移植自 7cd3ef67f7c02a5281394c2884bd3b68eac5b937
 # Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 """SilverPalace recording-based hand solver. Python 3.10+, no dependencies."""
 from collections import Counter
@@ -16,7 +16,7 @@ def classify(cards):
     counts=Counter(c[0] for c in cards)
     v=[RANKS.index(c[0]) for c in cards]
     flush=len(cards)==5 and len({c[1] for c in cards})==1
-    straight=len(cards)==5 and len(counts)==5 and max(v)-min(v)==4
+    straight=len(cards)==5 and len(counts)==5 and (max(v)-min(v)==4 or set(v)=={0,1,2,3,12})
     kind=sorted(counts.values(),reverse=True)
     if straight and flush:return '族中秘闻'
     if kind[0]==4:return '四家族'

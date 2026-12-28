@@ -19,13 +19,13 @@ class VineRewardTest(unittest.TestCase):
         self.task = SimpleNamespace(config={'领取次数': 1}, sleep=Mock())
         self.native, self.guard = Mock(), Mock()
         self.lease = SimpleNamespace(assert_valid=Mock())
-        self.before = Reward('ready', '竞秘失败', 240, (1306, 988))
-        self.after = Reward('paid', '竞秘失败', 235)
+        self.before = Reward('ready', '竞秘失败', 240, 300, (1306, 988))
+        self.after = Reward('paid', '竞秘失败', 235, 300)
 
     def attempt(self, *samples, budget=5):
         reads = iter(samples)
         return claim_once(self.task, self.native, self.lease, self.journal,
-                          lambda: next(reads, None), self.guard, budget)
+                          lambda **_: next(reads, None), self.guard, budget)
 
     def test_exact_permission_limit_and_button(self):
         with patch.dict(self.task.config, {'自动领取红藤奖励': True, '本轮空闲行程上限': 5}, clear=True):
@@ -68,6 +68,14 @@ class VineRewardTest(unittest.TestCase):
             self.attempt(*([self.before]*3))
         self.native.click_client.assert_called_once()
 
+    def test_cap_must_match_even_when_the_debit_is_right(self):
+        before = replace(self.before, energy=401, cap=350)
+        after = replace(self.after, energy=396, cap=350)
+        self.assertEqual(self.attempt(before, before, before, after, after), 5)
+        with self.assertRaisesRegex(RuntimeError, '结果不明'):
+            self.attempt(before, before, before, replace(after, cap=300), after, after)
+        self.assertTrue(self.journal.has_pending())
+
     def test_wrong_balance_is_not_a_receipt(self):
         with self.assertRaisesRegex(RuntimeError, '结果不明'):
             self.attempt(*([self.before]*3), replace(self.after, energy=240))
@@ -86,10 +94,10 @@ class VineRewardTest(unittest.TestCase):
                    'vine_cost', 'vine_exit', 'vine_again'}
         def hit(name, *args, **kwargs):
             return (1306,988) if name in anchors else None
-        with patch('src.daily_flow.modules.vine_reward._energy', return_value=240) as energy, \
+        with patch('src.daily_flow.modules.vine_reward._energy', return_value=(240, 300)) as energy, \
                 patch('src.daily_flow.ocr.read_region_words') as read:
             def view(title='竞秘失败', fee='消耗:5', amount='5000'):
-                read.side_effect = [(title,), (fee,), ('领取奖励',), (amount,)]
+                read.side_effect = [(title,), *([()] if title == '竞秘胜利' else []), (fee,), ('领取奖励',), (amount,), ()]
                 return read_reward(frame, self.task, hit)
             self.assertEqual(view(),self.before)
             self.assertIsNone(view(fee='消耗:15'))
@@ -101,6 +109,6 @@ class VineRewardTest(unittest.TestCase):
             anchors.update(('vine_failed','vine_exit_free','vine_reward_coin'))
             self.assertIsNone(view())
             anchors.difference_update(('vine_cost','vine_exit','vine_reward_claim','vine_reward_preview','vine_again'))
-            energy.return_value=235
+            energy.return_value=(235, 300)
             read.side_effect=[('竞秘失败',),('获得道具',),('5000',)]
             self.assertEqual(read_reward(frame,self.task,hit),self.after)

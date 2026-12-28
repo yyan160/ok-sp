@@ -71,6 +71,31 @@ class TrainingLevelTests(unittest.TestCase):
         self.frame[288:327, 44:98] = 0
         self.assertIsNone(read_levels(self.frame, self.hit))
 
+    def test_faint_tier_on_the_selected_row_needs_its_whole_name(self):
+        """选中行白字压白底，「阶」差一点没认出：整行读得一字不差才算，别的行和锁档都不靠它放行。"""
+        asked = []
+
+        def named(level):
+            asked.append(level)
+            return answer
+        self.layout(3, 3)
+        answer = True
+        self.assertEqual(read_levels(self.frame, self.hit, named), (3, 3))
+        self.assertEqual(asked, [])                         # 认得出「阶」就不读字
+        del self.marks[3, 'tier']
+        self.assertIsNone(read_levels(self.frame, self.hit))
+        self.assertEqual(read_levels(self.frame, self.hit, named), (3, 3))
+        self.assertEqual(asked, [3])
+        answer = False
+        self.assertIsNone(read_levels(self.frame, self.hit, named))
+        answer = True
+        self.marks[3, 'lock_selected'] = (330, 309)         # 预览锁着的档
+        self.assertIsNone(read_levels(self.frame, self.hit, named))
+        for other in (2, 5):                                # 没选中的和锁着的行照旧要认出「阶」
+            self.layout(3, 3)
+            del self.marks[other, 'tier']
+            self.assertIsNone(read_levels(self.frame, self.hit, named))
+
     def test_fixed_edge_does_not_promote_ordinary_row(self):
         self.layout(3,3)
         self.marks[4, 'edge'] = (30, 389)

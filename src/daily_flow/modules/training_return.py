@@ -1,9 +1,9 @@
 """历练开战前的有界返回。只取消图钉提示或退出已确认的页面。"""
-from time import monotonic
+from src.daily_flow.reconnect import monotonic
 from src.resolution import supported_size
 
 from src.daily_flow.key_runtime import check_key_runtime
-from src.daily_flow.frame_gate import FrameGate
+from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.modules import training_nav, training_run, training_targets
 from src.daily_flow.template_match import Feature, unique_hit
 
@@ -11,6 +11,28 @@ NEEDS = ('training_return_cancel', 'training_return_enemy', 'training_return_pre
 _END = {'menu', 'world'}
 _AFTER = {'pin': _END | {'map', 'list'}, 'map': _END | {'list'},
           'detail': _END | {'map', 'list'}, 'list': _END, 'menu': {'world'}}
+
+
+def _title_score(frame, template):
+    """不同窗口大小下字距差一两个像素。图标、待办、事项、历、练各自对齐，取最低分。"""
+    import cv2
+
+    def smooth(image):
+        return cv2.GaussianBlur(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), (0, 0), 1.5)
+
+    title = smooth(template)
+    # 模板左上角在 (47, 38)，各块只在原位前后 4 像素内找。
+    area = smooth(frame[34:99, 43:192])
+    parts = ((0, 0, 61, 57), (61, 0, 102, 24), (102, 0, 141, 24),
+             (61, 24, 90, 57), (90, 24, 121, 57))
+    return min(cv2.matchTemplate(area[y:b+8, x:r+8], title[y:b, x:r], cv2.TM_CCOEFF_NORMED).max()
+               for x, y, r, b in parts)
+
+
+def _list_title(frame, features, hit):
+    name = 'sp_auto_todo_training'
+    return (features.feature_exists(name) and _title_score(frame, features.feature_dict[name].mat) >= .90
+            or hit('todo_training', 26, 24, 222, 110))
 
 
 def recognize(frame, task, features, hit):
@@ -48,7 +70,7 @@ def recognize(frame, task, features, hit):
             return 'detail', None
         return None
     if hit('training_heading', 560, 182, 784, 290):
-        if (hit('todo_training', 26, 24, 222, 110)
+        if (_list_title(frame, features, hit)
                 and frame[225:255, 540:600, :3].mean() > 135):
             return 'list', None
         return None
@@ -58,7 +80,8 @@ def recognize(frame, task, features, hit):
     return (page, None) if page in _END else None
 
 
-def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=False):
+def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=False, settings=None):
+    """settings：独立队列传入自己的设置核对（变化时抛出），代替按一键日常下拉框核对目标。"""
     gate = FrameGate()
     deadline = monotonic() + 8
     features = task.executor.feature_set
@@ -71,7 +94,9 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
         native.check()  # 包括 F10、窗口身份、前台及 WGC 目标检查
         if monotonic() >= deadline or gateway.expired():
             raise RuntimeError('历练返回超时')
-        if training_run.training_options.selected(task.config,daily=True) != target or not training_run.authorized(task):
+        if settings is not None:
+            settings()
+        elif training_run.training_options.selected(task.config,daily=True) != target or not training_run.authorized(task):
             raise RuntimeError('历练目标或授权已变化')
         if (not supported_size(native.size) or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
@@ -79,7 +104,7 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
 
     def sample():
         guard()
-        frame = gate.accept(task.next_frame(), task.executor, client_size=native.size)
+        frame = read_frame(gate, task, native, guard)
         if frame.shape[:2] != (1080, 1920):
             raise RuntimeError('历练返回时画面尺寸变化')
 
@@ -95,11 +120,15 @@ def back(task, native, lease, gateway, target, *, keep_menu=False, home_only=Fal
     previous = None
     for _ in range(48):
         current = sample()
-        if current and current == previous and current[0] in allowed:
+        if not gate.resumed and current and current == previous and current[0] in allowed:
             page, point = current
             if page == 'world' or (page == 'menu' and keep_menu):
                 return page
-            if sample() != current:
+            fresh = sample()
+            if gate.resumed:
+                previous = fresh
+                continue
+            if fresh != current:
                 return None
             if page == 'pin':
                 native.click_client('training_cancel', point, guard)

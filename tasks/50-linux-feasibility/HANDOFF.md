@@ -1,0 +1,24 @@
+# 交接
+
+- 记录时间：2026-12-20
+- 分支与核对过的提交：docs/linux-feasibility，基于 main 0bd9822
+- 一行状态：调研完成，待维护者审查；Windows 上新增用例待复跑。
+- 下一步具体动作：维护者在 Windows x64、Python 3.12 运行 `py -3.12 -m unittest discover -s tests -v`，确认 `tests/test_platform_imports.py` 3 条用例通过；确认 docs/linux-feasibility.md「下一步任务」第 1 项（官方支持与授权）。
+- 阻塞或待维护者决定：
+  - 游戏能否在 Linux/Wine/Proton 运行、设备校验与反作弊是否允许，均为未知，需官方说明。
+  - 是否向 ok-script 上游反馈 `ok/ui/qt/shell/run_bar.py` 顶层 `windll`（本卡未发外部消息）。
+  - 收窄 `src/windows.py`、`src/estate_live.py` 顶层导入属公共接口变动，需另开卡。
+- 已做改动：
+  - docs/linux-feasibility.md：分项结论、ok-script 导入边界、复跑环境、跳过分组、requirements 结果、最小验证方案和下一步任务。
+  - tests/test_platform_imports.py：子进程中屏蔽 pywin32/psutil/pynput/OK/Qt 等后导入 main 与全部 src 模块，除 `NEEDS_PLATFORM` 外须能导入。
+  - CONTRIBUTING.md：在原 WSL 说明后补两句。
+- 已核实结论与证据路径：见 docs/linux-feasibility.md。要点：识别与 OCR（onnxocr + openvino CPU）在 WSL 可跑；窗口、截图、输入守卫、F10、打包只有 Windows 实现；ok-script 3.0.26 无 Linux 截图/窗口后端，主窗口导入即失败。
+- 跑过的检查与结果（WSL2，Ubuntu 26.04.1，CPython 3.12.16）：
+  - numpy 2.5.5 + opencv-python-headless 5.1.0.95：Ran 817，OK，skipped 69。
+  - 再装 ok-script 3.0.26 等（按版本约束，无哈希）：Ran 817，OK，skipped 68。
+  - `python -S -m unittest tests.test_resolution tests.test_daily_plan`：Ran 15，OK，skipped 2。
+  - 反证：临时在 `src/daily_flow/frame_gate.py` 顶层加 `import psutil`，新测试 2 条失败；已还原。
+  - requirements.txt 逐包下载：39 哈希一致，15 哈希不一致（仅锁 win_amd64），2 无 Linux 包（pywin32、ok-opencv-minimal）。
+- 待验证的假设：Windows 上 `test_platform_imports` 结果与 Linux 一致（src 内没有按平台分支的顶层导入，未在 Windows 实测）。
+- 值得保留的失败尝试：`--only-binary=:all:` 装 ok-script 在 Linux 失败于 pynput 依赖 evdev（仅源码包）。
+- 等待的实机反馈：无；Linux 实机需先有官方许可。

@@ -1,0 +1,162 @@
+name: PR tests
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 版本 PR 号
+        type: string
+        required: true
+      base:
+        description: 准备时的主线提交
+        type: string
+        required: true
+      prepared:
+        description: 准备用时（秒）
+        type: number
+        required: true
+      queued:
+        description: 提交检查的时间（Unix 秒）
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ok-sp-pr-tests-${{ github.event.pull_request.number || inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  parts:
+    name: Windows 离线测试（第 ${{ matrix.part }} 组）
+    if: github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v'))
+    runs-on: windows-2022
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        # 按文件名末尾分组。第 4 组分担较慢的 n、p 结尾用例，和 release.yml 保持一致。
+        include:
+          - part: 1
+            pattern: 'test*[!o-z][de].py'
+          - part: 2
+            pattern: 'test*[o-z][de].py'
+          - part: 3
+            pattern: 'test*t.py'
+          - part: 4
+            pattern: 'test*[nps].py'
+          - part: 5
+            pattern: 'test*[!denpst].py'
+    outputs:
+      started: ${{ steps.start.outputs.time }}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - name: 记录检查开始时间
+        id: start
+        if: matrix.part == 1 && github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: echo "time=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          persist-credentials: false
+      - name: Record tested versions
+        # 只读记录本次检查覆盖的提交（#119），写入检查摘要；取不到的写「未确认」。各组都核对，只由第一组写摘要。
+        shell: bash
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          PART: ${{ matrix.part }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || inputs.base }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -u
+          remote='origin'
+          na='未确认'
+          show() { if [ -n "${1:-}" ]; then printf '`%s`' "$1"; else printf '%s' "$na"; fi; }
+          checked=$(git rev-parse --verify --quiet HEAD 2>/dev/null || true)
+          parents=''
+          if [ -n "$checked" ]; then
+            # 浅克隆下 rev-list 不显示父提交，直接读提交对象。
+            parents=$(git cat-file -p "$checked" 2>/dev/null | sed -n 's/^parent //p' | tr '\n' ' ' || true)
+          fi
+          set -- $parents
+          p1=${1:-}; p2=${2:-}; extra=${3:-}
+          if [[ $EVENT == workflow_dispatch && ($p1 != "$PR_BASE" || $p2 != "$PR_HEAD" || -n $extra) ]]; then
+            echo '合并结果与准备时的主线或版本分支不符，请核对后重新检查。' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          [ "${PART:-1}" = 1 ] || exit 0
+          same() { if [ -z "$1" ] || [ -z "$2" ]; then echo "$na"; elif [ "$1" = "$2" ]; then echo '一致'; else echo '不一致'; fi; }
+          if [ -n "$p2" ] && [ -z "$extra" ]; then kind='两个父提交的合并提交'; elif [ -n "$checked" ]; then kind="$na（不是双父合并提交）"; else kind=""; fi
+          {
+            echo '## 本次检查覆盖的版本'
+            echo
+            echo '| 项目 | 值 |'
+            echo '| --- | --- |'
+            echo "| 事件 | $(show "$EVENT") $(show "$ACTION")，第 $(show "$RUN_ATTEMPT") 次运行 |"
+            echo "| PR | $(show "$PR_NUMBER") |"
+            echo "| PR head（事件） | $(show "$PR_HEAD") |"
+            echo "| base（事件载荷，可能滞后） | $(show "$PR_BASE") |"
+            echo "| 合并结果的文件树 | $(show "$(git rev-parse HEAD^{tree})") |"
+            echo "| 实际检出提交 | $(show "$checked")${kind:+，$kind} |"
+            echo "| 检出的主线（第一父提交） | $(show "$p1")，与事件 base $(same "$p1" "$PR_BASE") |"
+            echo "| 检出的 PR head（第二父提交） | $(show "$p2")，与事件 head $(same "$p2" "$PR_HEAD") |"
+            echo
+            echo '测试的是 GitHub 生成的合并结果，以两个父提交为准，结论只对这一组合有效。'
+            echo '「Re-run jobs」复用同一合并提交，不代表新主线。本摘要由 PR 自身的工作流生成；PR 改了 .github/workflows/ 时不能据此沿用旧结果。'
+            echo "复测工具必须取自可信的上游主线检出，用 --repo 指向待检查仓库。不要在 PR 检出目录里运行 PR 自带的 tools/pr_recheck.py，那会在本机执行 PR 的代码。"
+            echo
+            echo '请从上游主线的 CONTRIBUTING.md 复制命令并独立核对参数，不要直接复制本摘要；下面仅供对照。PR 改了 .github/workflows/ 时，重新运行生成的新摘要同样不能证明复测有效。'
+            echo
+            echo "主线前进后用下列命令判断是否需要复测。\`${remote}\` 指上游仓库 $(show "${REPO:-}")，远程名不同时一并修改命令中的远程名。fetch 失败时不要继续，否则会用旧引用判断；Windows PowerShell 5.1 不支持 \`&&\`，请分两步运行并确认 fetch 成功："
+            echo
+            echo '```'
+            echo "git -C <待检查仓库> fetch ${remote} +main:refs/remotes/${remote}/main ${p1:-} ${p2:-} \"+pull/${PR_NUMBER:-<PR 号>}/head:refs/remotes/${remote}/pr-${PR_NUMBER:-<PR 号>}\" && python -I <可信主线检出>/tools/pr_recheck.py --repo <待检查仓库> --remote ${remote} --tested-base ${p1:-<第一父提交>} --tested-head ${p2:-<第二父提交>} --head refs/remotes/${remote}/pr-${PR_NUMBER:-<PR 号>}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Check core logic without dependencies
+        if: matrix.part == 1
+        run: python -S -m unittest tests.test_resolution tests.test_daily_plan -v
+      - name: Check architecture without dependencies
+        if: matrix.part == 1
+        run: python -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v
+      - name: Install locked Windows dependencies
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r requirements.txt
+      - name: Run offline tests
+        run: python -X faulthandler -m unittest discover -s tests -p '${{ matrix.pattern }}' -v
+
+  # 沿用原来的检查名，各组都通过才算通过。
+  offline:
+    name: Windows x64 / Python 3.12
+    needs: parts
+    if: always() && (github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: 记录版本检查用时
+        if: github.event_name == 'workflow_dispatch' && needs.parts.outputs.started
+        shell: bash
+        env:
+          PREPARED: ${{ inputs.prepared }}
+          QUEUED: ${{ inputs.queued }}
+          CHECK_START: ${{ needs.parts.outputs.started }}
+        run: |
+          echo "准备 $PREPARED 秒，排队 $((CHECK_START - QUEUED)) 秒，Windows 检查 $(($(date +%s) - CHECK_START)) 秒。" >> "$GITHUB_STEP_SUMMARY"
+      - name: 确认各组全部通过
+        shell: bash
+        run: test "${{ needs.parts.result }}" = success

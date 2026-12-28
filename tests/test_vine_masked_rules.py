@@ -39,12 +39,12 @@ class MaskedRulesTests(unittest.TestCase):
         self.assertEqual(selected,(1,2,3,5,6))
         self.assertEqual(kind,'连环')
 
-    def test_insufficient_visible_unknown_or_duplicate_cards_still_rejected(self):
+    def test_insufficient_visible_or_unknown_cards_still_rejected(self):
         base = ['aR','kR','qR','jR','tR','9G','8Y','7B']
         for cards in (
-                base[:7], base+['6B','5Y'], [MASKED]*4+base[:4],
+                base[:7], base+['6B','5Y','4B','3Y'], [MASKED]*4+base[:4],
                 base[:5]+['?',MASKED,MASKED], base[:5]+[None,MASKED,MASKED],
-                base[:5]+['aR',MASKED,MASKED], base[:5]+['?R',MASKED,MASKED]):
+                base[:5]+['?R',MASKED,MASKED]):
             with self.subTest(cards=cards), self.assertRaises(ValueError):
                 choose(cards,2,4)
         with self.assertRaises(ValueError):

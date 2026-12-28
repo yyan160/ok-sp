@@ -1,104 +1,73 @@
+"""骑着马时右下角多一行「自由观察」，Tab 高一格。画面用仓库内模板合成，不含游戏截图。"""
+from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
 
-try:
-    import numpy as np
-    from src.daily_flow.modules.riding import Player, _arrow, _energy
-except ModuleNotFoundError as error:
-    if error.name not in ('numpy', 'cv2'):
-        raise
-    np = None
+import cv2
+import numpy as np
+
+from src.daily_flow.battle_mode import classify
+from src.daily_flow.key_vision import hud_key
+from src.daily_flow.modules.pc_ui import HOME, read_pc
+from src.daily_flow.template_match import Feature, unique_hit
+from tests.test_training_reward_glow import template
+
+ROW = 42
 
 
-@unittest.skipIf(np is None, '需要 OK 便携包中的视觉库')
+class Features:
+    """只含几张真模板的识别图集，用 OpenCV 直接比。"""
+    def __init__(self, *names):
+        self.feature_dict = {'sp_auto_'+name: NS(mat=template(name)) for name in names}
+
+    def check_size(self, frame):
+        return True
+
+    def feature_exists(self, name):
+        return name in self.feature_dict
+
+    def find_feature(self, frame, name, *, threshold, x, y, to_x, to_y, limit=2, **_):
+        key = self.feature_dict[name].mat
+        h, w = key.shape[:2]
+        left, top = round(x*1920), round(y*1080)
+        scores = cv2.matchTemplate(frame[top:round(to_y*1080), left:round(to_x*1920)], key, cv2.TM_CCOEFF_NORMED)
+        _, best, _, at = cv2.minMaxLoc(scores)
+        if best < threshold:
+            return []
+        px, py = left+at[0], top+at[1]
+        return [NS(x=px, y=py, width=w, height=h, center=lambda: (px+w/2, py+h/2))]
+
+
 class RidingTests(unittest.TestCase):
     def setUp(self):
-        self.frame = np.zeros((1080, 1920, 3), np.uint8)
-        self.player = Player()
+        self.features = Features('hud_h', 'hud_alt', 'hud_tab')
+        self.task = NS(info_set=lambda *_: None, ocr=lambda **_: [], executor=NS(feature_set=self.features))
 
-    def step(self, *seen):
-        def find(name, x, y, r, b, threshold=.90):
-            if name[5:] in seen:
-                return ((x+r)//2, (y+b)//2)
-        return self.player.step(self.frame, None, find)
+    def street(self, tab_y, inner=False):
+        frame = np.full((1080, 1920, 3), 90, np.uint8)
+        for name, x, y in (('hud_h', 322, 41), ('hud_alt', 1812, 90), ('hud_tab', 1822, tab_y)):
+            key = self.features.feature_dict['sp_auto_'+name].mat
+            h, w = key.shape[:2]
+            edge = 4 if inner and name == 'hud_tab' else 0
+            frame[y+edge:y+h-edge, x+edge:x+w-edge] = key[edge:h-edge, edge:w-edge]
+        return frame
 
-    def test_directions_come_from_current_frame(self):
-        y, x = np.indices((107, 480))
-        right = (abs(y-48) < 26) & (abs(x + abs(y-48) - 250) < 3)
-        self.assertEqual(_arrow(right)[1], 1)
-        self.assertEqual(_arrow(right[:, ::-1])[1], -1)
-        self.assertEqual(_arrow(abs(y-48) < 3)[1], 0)
-        for mask, key in ((right, 'd'), (right[:, ::-1], 'a')):
-            self.frame[48:476, :, 2] = np.repeat(np.repeat(mask, 4, axis=0), 4, axis=1)*255
-            move = self.step('laps', 'time', 'hoof', 'shift')
-            self.assertEqual(move['keys'], ('w', key))
-            self.assertLessEqual(move['seconds'], .12)
+    def world(self, frame):
+        def hit(key, x, y, r, b, threshold):
+            return unique_hit(frame, self.features, Feature('sp_auto_'+key, (x/1920, y/1080, r/1920, b/1080)), threshold)
+        page = classify(hit, lambda: hud_key(frame, self.features), None, lambda: hud_key(frame, self.features, 'hud_tab'))
+        return page == ('world', None), read_pc(frame, self.task, self.features, 'mail').page == HOME
 
-    def test_setup_needs_route_and_available_button(self):
-        self.assertEqual(self.step('title', 'first', 'confirm')['page'], 'unknown')
-        self.assertEqual(self.step('title', 'stage', 'select', 'confirm', 'first')['page'], 'setup')
-        self.assertEqual(self.step('title', 'map', 'second', 'confirm')['page'], 'setup')
-        self.assertEqual(self.step('title', 'chosen', 'ready', 'final')['page'], 'unknown')
-        self.frame[927:976, 1575:1647] = 220
-        self.assertEqual(self.step('title', 'chosen', 'ready', 'final')['page'], 'setup')
+    def test_tab_on_foot_and_on_horseback_is_the_street(self):
+        for name, y in (('走路', 1026), ('骑马', 1026-ROW)):
+            for inner in (False, True):
+                with self.subTest(name, inner=inner):
+                    self.assertEqual(self.world(self.street(y, inner)), (True, True))
 
-    def test_interruption_and_stuck_release_input(self):
-        for seen in ((), ('shift', 'time'), ('hoof', 'laps', 'time'), ('finish',)):
-            self.assertNotIn('keys', self.step(*seen))
-        for _ in range(12):
-            last = self.step('laps', 'time', 'hoof', 'shift', 'zero')
-        self.assertEqual(last['page'], 'stuck')
-        self.assertNotIn('keys', last)
+    def test_tab_elsewhere_is_not(self):
+        for y in (1026-2*ROW, 1026-3*ROW, 700):
+            with self.subTest(y=y):
+                self.assertEqual(self.world(self.street(y)), (False, False))
 
-    def energy_bar(self, percent):
-        bar = self.frame[1034:1041, 787:1134]
-        bar[:] = (44, 42, 40)
-        end = round(bar.shape[1]*percent/100)
-        bar[:, :end] = (165, 220, 144)
-        bar[:, 265:end] = (248, 252, 250)
 
-    def test_boost_until_low_then_wait_for_full_bar(self):
-        race = ('laps', 'time', 'hoof', 'shift', 'ms')
-        for percent, boost in ((65, False), (100, True), (74, True), (21, True),
-                               (8, False), (90, False), (100, True), (0, False)):
-            self.energy_bar(percent)
-            result = self.step(*race)
-            self.assertEqual(result['energy'], percent)
-            self.assertEqual('shift' in result['keys'], boost)
-
-    def test_steering_does_not_reset_shift_but_interruption_does(self):
-        race = ('laps', 'time', 'hoof', 'shift', 'ms')
-        self.energy_bar(100)
-        self.assertEqual(self.step(*race)['keys'], ('w', 'shift'))
-        self.energy_bar(60)
-        with patch('src.daily_flow.modules.riding._course', return_value=((36, -1), (0, 0), (-1, -1))):
-            self.assertEqual(self.step(*race)['keys'], ('w', 'a', 'shift'))
-        self.assertNotIn('keys', self.step('finish'))
-        self.assertEqual(self.step(*race)['keys'], ('w',))
-        self.energy_bar(100)
-        self.assertIn('shift', self.step(*race)['keys'])
-        self.assertNotIn('shift', self.step(*race, 'zero')['keys'])
-        self.assertNotIn('shift', self.step(*race[:-1])['keys'])
-
-    def test_obscured_or_plain_white_bar_cannot_boost(self):
-        race = ('laps', 'time', 'hoof', 'shift', 'ms')
-        self.energy_bar(100)
-        self.assertIn('shift', self.step(*race)['keys'])
-        self.frame[1034:1041, 905:965] = 30
-        self.assertIsNone(_energy(self.frame))
-        self.assertNotIn('shift', self.step(*race)['keys'])
-        self.frame[1034:1041, 787:1134] = 250
-        self.assertIsNone(_energy(self.frame))
-        self.assertNotIn('shift', self.step(*race)['keys'])
-
-    def test_result_never_exposes_paid_button_or_guesses_last_stage(self):
-        self.assertEqual(self.step('success', 'best', 'cost', 'again')['page'], 'unknown')
-        reward = self.step('success', 'best', 'cost', 'skip', 'again')
-        self.assertLess(reward['skip'][0], 900)
-        self.assertIsNone(reward['again'])
-        self.assertNotIn('click', reward)
-        final = self.step('success', 'best', 'items', 'exit', 'again')
-        self.assertIsNone(final['last'])
-        self.assertIsNone(final['next'])
-        self.assertTrue(final['won'])
-        self.assertLess(final['exit'][0], final['again'][0])
+if __name__ == '__main__':
+    unittest.main()

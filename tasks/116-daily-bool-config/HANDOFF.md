@@ -1,0 +1,26 @@
+# 交接
+
+- 记录时间：2026-12-21
+- 分支与核对过的提交：fix/daily-bool-config，基于 origin/main `d522055`
+- 一行状态：授权与模块开关只认布尔值，下拉选择单独处理；独立审查无必须修改项，一条建议和三条细节已修；仅合成测试，未实机
+- 下一步具体动作：维护者审查后合并；#117 叠在本分支之上
+- 阻塞或待维护者决定：
+  - 某个模块开关格式无效时，本实现整轮拒绝（不只跳过该项），理由是 AGENTS.md「未知、冲突时停止输入」。如希望只跳过该项、其余照常，可再改
+  - 下拉选择类配置按 ok-script `resolve_config_type` 的规则识别（`type` 为 drop_down，或只写 `options` 且默认值不是列表），值在选项中即启用（含历练「不刷」，build_modules 不会为它构建历练）；没有下拉定义时字符串一律无效
+  - 无效配置的逐项结果沿用 NOT_AUTHORIZED，任务页显示「已跳过（未授权）」，说明文字写明「设置无效」；单独文案需改 `report.py`（不在卡面边界）
+  - 授权为 False 且某开关也无效时，只按「未授权」报告，不另提无效开关
+- 已做改动：
+  - `_enabled` 返回 True / False / None（无效）。未出现的键仍视为开启；下拉键只接受选项中的字符串；其余只接受 bool
+  - 审查后：配置无效整轮拒绝时，已有待核验记录照常置 `report.pending` 并附提示，与 #117 一致
+  - Codex P2 后：拒绝路径严格只读，不调用 `has_pending` / `pending_message`（二者会把 daily-pending.json 中的旧咖啡、红藤记录改名迁移）。改用 `list_pending_records` 只读列出，并按迁移规则判断记录迁移后是否仍阻止一键日常：日常、地产、保护记录和损坏记录置 pending；咖啡、红藤记录（含将被迁移的）只附说明，不置 pending，与正常运行迁移后的判断一致
+  - 授权为 False 时与 main 相同，在查待核验记录之前返回，不迁移
+  - `run`：授权非 True/False 时整轮 `not_authorized`，提示「自动执行授权设置无效」；授权为 True 但有无效开关时，同样整轮 `not_authorized`，提示列出项目名。两者都在查待核验记录和取租约之前
+- 已核实结论与证据路径：
+  - ok-script 3.0.26 `ok/util/config.py` `verify_config`：载入时值类型与默认值不同（`isinstance(current, type(default))`）即重置为默认值，不在 `default_config` 中的键被丢弃。开关默认值是 bool，界面 `SwitchEditor` 写入 `toggled(bool)`，所以原生界面只会写出真正的 bool
+  - `自动执行授权` 不在一键日常的 `default_config` 中，原生配置文件里不会保留它；手动入口靠 `run()` 的 `setdefault(True)` 授权
+  - 下拉键 `verify_config` 只检查是 str，不检查是否在选项中（选项校验由 `training_options.selected` 负责）
+  - `ActionGateway` 的 `input_enabled` 原本就用 `is True`，所以 main 上授权为 1 时模块虽被调用，但真实输入会被网关拒绝
+- 跑过的检查与结果：见 PR 说明（回归在 origin/main 上按断言失败、0 错误；定向变异首轮 11 个杀死 10 个，存活的 M1 与修复等价；审查后 5 个全部杀死）
+- 独立审查：用真实 DailyUnifiedTask、verify_config 和 build_modules 核对，原生界面写出的配置行为与 main 相同；旧配置文件在进入调度前已被 verify_config 重置
+- 待验证的假设：无
+- 等待的实机反馈：无需

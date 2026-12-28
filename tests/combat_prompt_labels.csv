@@ -1,0 +1,28 @@
+# combat-shift-parry.mp4（v0.0.33-beta.1 附件，30 fps，2804 帧）逐帧人工标注。
+# 帧号从 0 起，含首尾。肉眼可辨认中央按键图标或动作字样即计入，含淡入淡出帧（含光效下的残影）。
+kind,first,last
+parry,0,47
+parry,381,386
+parry,557,600
+parry,628,651
+parry,674,698
+parry,718,742
+parry,759,778
+parry,998,1003
+parry,1061,1086
+parry,1119,1134
+dodge,1166,1175
+parry,1278,1293
+parry,1319,1330
+parry,1593,1617
+parry,1775,1795
+parry,1861,1876
+parry,1899,1915
+parry,1969,1982
+parry,2106,2120
+parry,2145,2169
+parry,2200,2220
+parry,2259,2279
+dodge,2309,2350
+parry,2564,2582
+parry,2607,2625

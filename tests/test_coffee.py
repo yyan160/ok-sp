@@ -16,9 +16,13 @@ class CoffeeTest(unittest.TestCase):
         self.frame[337:352, 1446:1471] = 220
 
     def step(self, *keys):
+        order_x = {'fruit': 204, 'wine': 204, 'wood': 204,
+                   'small': 304, 'medium': 304, 'large': 304,
+                   'milk': 404, 'water': 404, 'vanilla': 404,
+                   'nut': 404, 'sugar': 404, 'cream': 504}
         def hit(name, x, y, r, b, threshold):
             if name.removeprefix('coffee_') in keys:
-                return ((x+r)//2, (y+b)//2)
+                return (order_x.get(name.removeprefix("coffee_"), (x+r)//2), (y+b)//2)
         return self.player.step(self.frame, None, hit)
 
     def test_enter_requires_two_matching_frames_and_never_retries(self):
@@ -72,6 +76,19 @@ class CoffeeTest(unittest.TestCase):
         self.assertEqual(self.step(*keys, 'fruit')['page'], 'unknown')
         self.frame[211:239, 1535:1563] = 245
         self.assertNotIn('click', self.step(*keys, 'next'))
+
+    def test_gold_ring_counts_as_selected_whether_it_glints_or_not(self):
+        keys = ('beans', 'cups', 'wine', 'medium')
+        mark = self.frame[211:239, 1680:1708]
+        for gold in ((172, 219, 238), (135, 187, 209)):     # 同一个选中环反光亮和暗的时候
+            with self.subTest(gold):
+                mark[:] = 20
+                cv2.circle(mark, (14, 14), 12, gold, 5)
+                cv2.circle(mark, (14, 14), 5, gold, -1)
+                self.assertEqual(self.step(*keys)['label'], '中杯')
+        mark[:] = 20
+        cv2.circle(mark, (14, 14), 12, (70, 100, 108), 2)   # 没选中时只有一圈暗边
+        self.assertEqual(self.step(*keys)['label'], '酒香型')
 
     def test_unclear_ingredient_is_not_empty(self):
         keys = ('extras', 'syrup', 'wine', 'large')

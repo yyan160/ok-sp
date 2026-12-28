@@ -1,0 +1,476 @@
+"""任务列和本次进度。用真的任务设置，手拨时钟，离屏检查交接的两帧。"""
+import ctypes
+import os
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+if os.name == 'nt':
+    ctypes.windll.kernel32.SetErrorMode(0x8007)
+
+from src import look
+from src.look.motion import clock
+from tests.test_look import QT
+
+
+@unittest.skipUnless(QT, '需要 OK 和 Qt')
+class DeskTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from PySide6.QtGui import QPainter
+        from PySide6.QtWidgets import QWidget
+        from ok import og
+        from ok.core.events import communicate
+        from ok.ui.qt.kit import theme
+        from ok.ui.qt.tasks.tasks_page import TasksPage
+        from ok.util.config import Config
+        from src.look import controls, glass, melt, motion
+        from src.tasks.AssistTask import StoryAssist
+        from src.tasks.DailyUnifiedTask import DailyUnifiedTask
+        from src.tasks.HotelTask import HotelTask
+        from src.tasks.TrainingTask import TrainingTask
+
+        self.moves = True
+        for module in (motion, controls, melt):
+            self.enterContext(patch.object(module, 'animations', lambda: self.moves))
+        self.enterContext(patch.object(clock, 'manual', True))
+        self.enterContext(patch.object(Config, 'config_folder', self.enterContext(TemporaryDirectory())))
+        executor = MagicMock(paused=True, current_task=None, exclusive_owner=None, basic_options={})
+        executor.active_trigger_task_count.return_value = 0
+        executor.onetime_task_queue = []
+        for key, value in dict(executor=executor, task_manager=None, app=SimpleNamespace(tr=lambda s: s),
+                               config={'gui_title': 'ok-sp助手'}, device_manager=MagicMock()).items():
+            self.enterContext(patch.object(og, key, value, create=True))
+        tasks = [kind(executor=executor, app=None) for kind in (DailyUnifiedTask, TrainingTask, HotelTask, StoryAssist)]
+        executor.onetime_tasks, executor.trigger_tasks = tasks[:3], tasks[3:]
+        for task in tasks:
+            task.load_config()
+            task._enabled = False
+        self.daily, self.training, self.hotel, self.story = tasks
+
+        class Window(QWidget):
+            def look_paint(self, p):
+                p.fillRect(self.rect(), theme.color('window'))
+                p.drawPixmap(0, 0, glass.sky(self.width(), self.height(), self.devicePixelRatioF(),
+                                             glass.state['set'], glass.dark()))
+
+            def paintEvent(self, _):
+                with QPainter(self) as p:
+                    self.look_paint(p)
+
+        self.enterContext(patch.object(look, '_log'))
+        self.assertTrue(look.install())
+        self.win = Window()
+        self.addCleanup(self.win.deleteLater)
+        self.addCleanup(clock.settle)
+        self.addCleanup(look.uninstall)
+        self.addCleanup(self.win.hide)
+        self.win.resize(1060, 720)
+        self.page = TasksPage(self.win)
+        self.addCleanup(self.assertNotIn, self.page._on_task_event, communicate.task._subscribers)
+        self.addCleanup(self.page.dispose)
+        self.page.setGeometry(self.win.rect())
+        self.desk = self.page.desk
+        self.win.show()
+        self.app.processEvents()
+        clock.settle()
+
+    def pick(self, task):
+        self.desk.list.picked.emit(task)
+        self.assertIs(self.page.selected_task, task)
+        self.assertIs(self.desk.list.chosen, task)
+
+    def click(self, widget, at):
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QMouseEvent
+        for kind, down in (QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton):
+            self.app.sendEvent(widget, QMouseEvent(kind, at, widget.mapToGlobal(at), Qt.LeftButton, down, Qt.NoModifier))
+
+    def tab(self, n):
+        from PySide6.QtCore import QPointF
+        tabs = self.desk.tabs
+        self.click(tabs, QPointF((tabs.edges[n] + tabs.edges[n + 1]) / 2, tabs.height() / 2))
+        self.assertEqual(tabs.current, n)
+
+    def piece(self):
+        job = clock.jobs[0]
+        if next(job, job) is job:
+            clock.drop(job)
+
+    def test_daily_schedule_opens_only_on_daily_page(self):
+        self.pick(self.daily)
+        clock.settle()
+        button = self.desk.schedule
+        self.assertTrue(button.isVisible())
+        self.assertLess(button.geometry().right(), self.desk.reset.x())
+        with patch('src.daily_timer_ui.show_settings') as show:
+            button.click()
+            show.assert_called_once_with(self.desk)
+        self.pick(self.training)
+        self.assertTrue(button.isHidden())
+
+    def test_heading_and_buttons_lead_and_only_the_last_click_builds(self):
+        from src.look import desk
+        d = self.desk
+        old = d.list.a.x
+        with patch.object(desk, 'Field', wraps=desk.Field) as field:
+            self.pick(self.story)
+            self.assertTrue(d.power.isVisible() and d.go.isHidden())
+            self.pick(self.training)
+            self.assertTrue(d.go.isVisible() and d.power.isHidden())
+            self.pick(self.hotel)
+            self.assertEqual(d.title.now, '希尔伯特旅馆')
+            self.assertEqual(d.sub.now, desk.summary(self.hotel))
+            self.assertEqual(len(clock.jobs), 1)
+            self.assertFalse(field.called)
+            clock.step(1 / 60)
+            self.assertNotEqual(d.list.a.x, old)
+            self.assertTrue(.4 < d.title.move.x < 1)
+            self.assertTrue(0 < d.stage.out.x < 1)
+            self.assertGreaterEqual(d.stage.y(), 75)
+            pieces = 0
+            while clock.jobs:
+                count = field.call_count
+                self.assertFalse(d.stage.springs)
+                self.piece()
+                self.assertLessEqual(field.call_count - count, 1)
+                pieces += 1
+            self.assertGreater(pieces, field.call_count + 2)
+            self.assertGreater(field.call_count, 1)
+            self.assertTrue(all(call.args[0] is self.hotel for call in field.call_args_list))
+            self.assertTrue(d.stage.springs)
+        clock.settle()
+        self.assertIs(d.cards.body.task, self.hotel)
+
+    def test_hotel_advanced_groups_match_live_card_and_combat_settings(self):
+        from src.look.desk import groups
+
+        grouped = {name: keys for name, _, keys, _ in groups(self.hotel)}
+        self.assertEqual(grouped['选人和选卡'], ['旅馆目标阵容', '选人后自动登记', '旅馆智能选卡',
+                                                '自动刷新三选一', '伤害类型偏向', '优先牌名'])
+        for key in ('大招 Q', '技能 E', '自动放支援技', '支援技顺序'):
+            self.assertIn(key, grouped['战斗'])
+        actual = [key for keys in grouped.values() for key in keys]
+        self.assertCountEqual(actual, self.hotel.advanced_keys)
+
+    def test_replacing_a_partial_page_and_rolling_back_cancel_work(self):
+        from shiboken6 import isValid
+        d = self.desk
+        self.pick(self.training)
+        while not d.making:
+            self.piece()
+        self.piece()
+        partial = d.making
+        self.pick(self.hotel)
+        self.app.sendPostedEvents(None, 52)
+        self.assertFalse(isValid(partial))
+        clock.settle()
+        self.assertIs(d.cards.body.task, self.hotel)
+        self.pick(self.training)
+        look.uninstall()
+        self.assertFalse(clock.jobs)
+        self.assertTrue(self.page.timer.isActive())
+
+    def test_roam_sheet_shows_only_topup_and_its_enabled_options(self):
+        from src.daily_flow import roam_topup as top
+        self.pick(self.daily)
+        clock.settle()
+        board = self.desk.board
+        board.open(next(t for t in board.tiles if t.key == '城中漫游/足迹'))
+        sheet = self.desk.sheet
+        for enabled in (False, True, False):
+            sheet.fields[0].control.setChecked(enabled)
+            clock.settle()
+            self.assertEqual([f.key for f in sheet.fields], list(top.DEFAULTS) if enabled else [top.ENABLED_KEY])
+            for field in sheet.fields:
+                self.assertEqual((field.name, field.text), (field.key, top.DESCRIPTIONS[field.key]))
+                self.assertTrue(field.parts().get('text'))
+
+    def test_every_manual_task_opens(self):
+        """左边能点的手动任务都点一遍，各自只显示自己的设置。"""
+        from importlib import import_module
+        from src import task_registry as registry
+        self.enterContext(patch.object(clock, 'timer', MagicMock()))        # 手拨时钟时没有真的计时器
+        for item in registry.TASKS.values():
+            if item.kind != registry.MANUAL:
+                continue
+            with self.subTest(item.name):
+                module, name = item.entry
+                task = getattr(import_module(module), name)(executor=self.daily.executor, app=None)
+                task.load_config()
+                task._enabled = False
+                self.pick(task)
+                while clock.jobs:
+                    clock.settle()
+                clock.settle()
+                self.assertEqual(self.desk.daily, name == 'DailyUnifiedTask')
+                if not self.desk.daily:
+                    keys = [f.key for f in self.desk.cards.body.fields]
+                    self.assertTrue(keys)
+                    self.assertLessEqual(set(keys), {*task.config, *task.config_type})
+                    self.assertEqual('允许自动修改小地图锁定' in keys, name in ('StreetHuntTask', 'BountyTask', 'GatherTask'))
+
+    def test_weekly_review_page_shows_its_own_settings(self):
+        from src.daily_flow import consumption_plan as cp
+        from src.daily_flow.modules import weekly_review_runner
+        from src.tasks.WeeklyReviewTask import WeeklyReviewTask
+        task = WeeklyReviewTask(executor=self.daily.executor, app=None)
+        task.load_config()
+        task._enabled = False
+        task.config[cp.WEEK_MODE_KEY] = cp.MODE_COUNT
+        self.pick(task)
+        clock.settle()
+        self.assertEqual(self.desk.words, ['设置', '本次进度'])
+        self.assertLessEqual({cp.WEEK_MODE_KEY, *cp.WEEK_COUNT_KEYS.values(), weekly_review_runner.STAGE_KEY},
+                             {f.key for f in self.desk.cards.body.fields})
+
+    def test_recent_pages_refresh_settings_and_daily_choices(self):
+        d, board = self.desk, self.desk.board
+        self.pick(self.hotel)
+        clock.settle()
+        cards = d.cards
+        field = next(f for f in cards.body.fields if f.key == '旅馆自动选人')
+        self.pick(self.training)
+        clock.settle()
+        self.hotel.config[field.key] = True
+        self.pick(self.hotel)
+        self.assertIs(d.cards, cards)
+        self.assertIn(field, d.cards.body.fields)
+        self.assertTrue(field.control.isChecked())
+        clock.settle()
+        self.daily.config['邮件'] = False
+        self.pick(self.daily)
+        clock.settle()
+        self.assertIs(d.board, board)
+        mail = next(t for t in board.tiles if t.key == '邮件')
+        self.assertEqual(mail.on.x, 0)
+        self.assertIn('已选 5', d.tabs.options)
+
+    def test_daily_hotel_lead_is_the_same_setting(self):
+        board = self.desk.board
+        tile = next(t for t in board.tiles if t.key == '希尔伯特旅馆')
+        for keys in (tile.keys, tile.every):
+            self.assertEqual(keys[keys.index('旅馆自动选人') + 1], '主 C')
+        board.open(tile)
+        field = next(f for f in self.desk.sheet.fields if f.key == '主 C')
+        field.control.picked.emit(field.choices.index('侦探'))
+        self.assertEqual(self.hotel.config['主 C'], '侦探')
+        self.desk.close_sheet(True)
+        self.pick(self.hotel)
+        clock.settle()
+        keys = [f.key for f in self.desk.cards.body.fields]
+        self.assertEqual(keys[keys.index('旅馆自动选人') + 1], '主 C')
+
+    def test_daily_training_goal_in_quick_and_full_settings(self):
+        from src.daily_flow import consumption_plan as cp
+        from src.look import desk
+        self.daily.config['自动历练'] = True
+        tile = next(t for t in self.desk.board.tiles if t.key == '自动历练')
+        self.assertIn('按培养目标', tile.words())
+        self.assertIs(self.daily.config[cp.ONLY], True)
+        for keys in (tile.keys, tile.every):
+            self.assertIn(cp.GOAL, desk.shown(self.daily, keys))
+            self.assertIn(cp.ONLY, desk.shown(self.daily, keys))
+        self.daily.config[cp.GOAL] = False
+        for keys in (tile.keys, tile.every):
+            self.assertNotIn(cp.ONLY, desk.shown(self.daily, keys))
+        self.assertIs(self.daily.config[cp.ALLOW], False)
+
+    def test_cached_settings_add_or_remove_only_the_dependent_row(self):
+        d = self.desk
+        self.pick(self.training)
+        clock.settle()
+        body = d.cards.body
+        kept = body.fields[0]
+        for on in (False, True):
+            self.pick(self.hotel)
+            clock.settle()
+            self.training.config['按培养目标选副本'] = on
+            self.pick(self.training)
+            clock.settle()
+            self.assertIs(d.cards.body, body)
+            self.assertIs(body.fields[0], kept)
+            self.assertEqual('仅显示当前危情等级所需材料' in [f.key for f in body.fields], on)
+
+    def test_scrolling_or_editing_discards_the_old_picture(self):
+        d = self.desk
+        self.pick(self.training)
+        clock.settle()
+        self.assertIsNotNone(d.stage.last)
+        d.cards.verticalScrollBar().setValue(24)
+        self.assertIsNone(d.stage.last)
+        self.pick(self.hotel)
+        clock.settle()
+        self.assertIsNotNone(d.stage.last)
+        next(f for f in d.cards.body.fields if f.key == '旅馆自动选人').control.click()
+        self.assertIsNone(d.stage.last)
+
+    def test_only_a_few_pages_without_running_timers_are_kept(self):
+        from PySide6.QtCore import QTimer
+        d = self.desk
+        timer = QTimer(d.board, interval=10000)
+        timer.start()
+        self.pick(self.training)
+        clock.settle()
+        self.assertNotIn(self.daily, d.cache)
+        for task in (self.hotel, self.story, self.daily, self.training):
+            self.pick(task)
+            clock.settle()
+            self.assertLessEqual(len(d.cache), 3)
+            self.assertTrue(all(v.isHidden() for v in d.cache.values()))
+
+    def progress(self):
+        self.desk.task.info['结果'] = '已完成'
+        self.desk.refresh()
+        clock.settle()
+
+    def check_turn(self, n):
+        from PySide6.QtCore import QPoint, QRect
+        d, stage = self.desk, self.desk.stage
+        thumb = d.tabs.a.x
+        self.tab(n)
+        self.assertTrue(stage.isVisible())
+        self.assertGreater(stage.y(), d.tabs.geometry().bottom())
+        self.assertTrue(d.tabs.ink.drops)
+        clock.step(1 / 60)
+        self.assertNotEqual(d.tabs.a.x, thumb)
+        self.assertNotEqual(d.tabs.a.x, d.tabs.a.to)
+        clock.toil(float('inf'))
+        self.assertTrue(stage.springs)
+        area = QRect(stage.mapTo(self.win, QPoint()), stage.size())
+        last = None
+        for _ in range(60):
+            clock.step(1 / 60)
+            frame = self.win.grab(area).toImage()
+            if stage.isHidden():
+                self.assertEqual(last, frame)
+                break
+            last = frame
+        else:
+            self.fail('一秒后还没有交还页面')
+        clock.settle()
+
+    def test_progress_keeps_the_tabs_live_and_hands_over_the_exact_last_frame(self):
+        from ok.ui.qt.common.config import cfg
+        from ok.ui.qt.kit import theme
+        from src.look import glass, style
+        self.enterContext(patch.object(cfg, 'save'))
+        self.enterContext(patch.object(cfg, 'theme_mode', cfg.theme_mode))
+        self.enterContext(patch.dict(glass.state, saved=None))
+        self.addCleanup(theme.set_theme, theme.mode)
+        for name, color, dark in glass.SETS:
+            with self.subTest(name=name):
+                style.choose(color, dark)
+                self.pick(self.daily)
+                clock.settle()
+                self.progress()
+                for n in (2, 1, 2, 0):
+                    self.check_turn(n)
+                self.pick(self.hotel)
+                clock.settle()
+                self.progress()
+                for n in (1, 0):
+                    self.check_turn(n)
+
+    def test_quick_turns_and_a_click_on_a_returning_tile(self):
+        d = self.desk
+        self.progress()
+        for n in (2, 0, 2, 1):
+            self.tab(n)
+            clock.toil(float('inf'))
+            for _ in range(4):
+                clock.step(1 / 60)
+            self.assertTrue(d.stage.isVisible())
+            self.assertEqual(d.info.isVisible(), n == 2)
+        board = d.board
+        self.assertTrue(board.only)
+        self.assertEqual(board.count.x, 1)
+        for t in board.tiles:
+            self.assertEqual(t.o.x, int(board.picked(t)))
+            if board.picked(t):
+                self.assertEqual((t.x.x, t.y.x), t.slot)
+        tile = next(t for t in board.tiles if t.key == '邮件')
+        self.click(board, tile.rect().center())
+        self.assertFalse(board.picked(tile))
+        self.assertTrue(d.stage.isHidden())
+        clock.settle()
+        self.assertEqual(tile.o.x, 0)
+        self.assertEqual(d.tabs.current, 1)
+
+    def test_settings_can_turn_back_mid_frame_and_accept_an_edit(self):
+        d = self.desk
+        self.pick(self.hotel)
+        clock.settle()
+        self.progress()
+        self.tab(1)
+        for n in (0, 1, 0):
+            clock.toil(float('inf'))
+            for _ in range(4):
+                clock.step(1 / 60)
+            before = d.stage.grab().toImage()
+            self.tab(n)
+            self.assertEqual(before, d.stage.grab().toImage())
+        field = next(f for f in d.cards.body.fields if f.key == '旅馆自动选人')
+        field.control.click()
+        self.assertTrue(self.hotel.config[field.key])
+        self.assertTrue(d.stage.isHidden())
+        clock.settle()
+        self.assertTrue(d.cards.isVisible() and d.info.isHidden())
+
+    def test_progress_can_appear_and_disappear_during_a_turn(self):
+        d = self.desk
+        self.pick(self.hotel)
+        clock.toil(float('inf'))
+        self.assertTrue(d.stage.isVisible())
+        d.task.info['结果'] = '已完成'
+        d.refresh()
+        self.assertTrue(d.stage.isHidden())
+        self.assertTrue(d.tabs.isVisible())
+        self.tab(1)
+        d.task.info.clear()
+        d.refresh()
+        clock.settle()
+        self.assertTrue(d.tabs.isHidden() and d.info.isHidden() and d.cards.isVisible())
+        self.assertEqual(d.cards.y(), 88)
+        self.assertFalse(clock.jobs)
+
+    def test_without_animations_the_target_is_ready_in_the_click(self):
+        d = self.desk
+        self.moves = False
+        for task, tabs in ((self.training, (1, 0)), (self.daily, (2, 1, 2, 0))):
+            self.pick(task)
+            self.assertTrue((d.board or d.cards).isVisible())
+            self.progress()
+            for n in tabs:
+                self.tab(n)
+                self.assertTrue(d.stage.isHidden())
+                self.assertFalse(clock.jobs or clock.moving)
+                self.assertEqual(d.info.isVisible(), n == len(d.words) - 1)
+
+    def test_trigger_task_help_button_is_not_covered_by_power_toggle(self):
+        from src.tasks.AssistTask import AxisTask
+        d = self.desk
+        axis_task = AxisTask(executor=self.daily.executor, app=None)
+        axis_task.load_config()
+        axis_task._enabled = False
+        d.show_task(axis_task, True)
+        clock.settle()
+        self.app.processEvents()
+        self.assertTrue(d.power.isVisible() and d.help.isVisible())
+        self.assertFalse(d.power.geometry().intersects(d.help.geometry()))
+        self.assertLess(d.help.geometry().right(), d.power.geometry().left())
+        self.assertLessEqual(d.room, d.help.x())
+        self.assertIs(d.right.childAt(d.help.geometry().center()), d.help)
+        d.help.click()
+        clock.settle()
+        self.assertIsNotNone(d.note)
+        self.assertTrue(d.note.isVisible())
+        self.assertIn('有倒计时的战斗', d.note.text.text())
+        d.note.close_popover()
+        clock.settle()

@@ -1,7 +1,9 @@
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
-from src.estate import CITY, DONE, EMPTY, ESTATE, HOME, MENU, READY, UNKNOWN, EstateSession, View
+from src.estate import CITY, DONE, EMPTY, ESTATE, HOME, MENU, READY, TODO, UNKNOWN, EstateSession, View, amount_stable
 
 
 class EstateTests(unittest.TestCase):
@@ -47,6 +49,85 @@ class EstateTests(unittest.TestCase):
         self.assertEqual(self.feed(replace(self.paid, cooldown=301)).page, UNKNOWN)
         self.assertFalse(replace(self.first, amount=(None, 0)).ready)
         self.assertFalse(replace(self.first, amount=(0, 0), red=True).ready)
+
+    def test_natural_amount_growth_stabilizes_ready_and_cooldown(self):
+        # 2026-12-28 实机高倍率/慢 OCR 样本（约 211/分钟，1.38-2.13s/帧）
+        f1 = View(ESTATE, (10339, 394), (211, 8), (44160, 801894), True, None, (50000, 30000), 6, False, False)
+        f2 = replace(f1, amount=(10344, 394))
+        self.assertEqual(self.s.feed(f1, 10.5).page, UNKNOWN)
+        res = self.s.feed(f2, 12.63)
+        self.assertEqual(res.page, ESTATE)
+        self.assertEqual(res.items[0].state, READY)
+        self.assertEqual(self.s.before, f2)
+        self.assertTrue(amount_stable(replace(f1, amount=(10385, 394)), replace(f1, amount=(10393, 394)), 1.38))
+
+        # 冷却中自然增长稳定为 TODO，精确模式清零后涨字仍绝不误判 DONE
+        s_cd = EstateSession()
+        c1 = View(ESTATE, (214, 12), (211, 8), (44160, 801894), False, 240, (50000, 30000), 6, False, False)
+        c2 = replace(c1, amount=(221, 12), cooldown=238)
+        self.assertEqual(s_cd.feed(c1, 1.0).page, UNKNOWN)
+        self.assertEqual(s_cd.feed(c2, 3.0).items[0].state, TODO)
+
+        s_exact = EstateSession()
+        b1 = View(ESTATE, (100, 20), (211, 8), (1000, 500), True, None, (50000, 30000), 6, False, False)
+        p1 = replace(b1, amount=(0, 0), balance=(1100, 520), available=False, cooldown=299)
+        p2 = replace(p1, amount=(3, 0), cooldown=298)
+        s_exact.feed(b1, 1.0)
+        s_exact.feed(b1, 1.5)
+        s_exact.feed(p1, 2.5)
+        self.assertNotEqual(s_exact.feed(p2, 3.5).items[0].state, DONE)
+        self.assertFalse(s_exact.verified)
+
+    def test_abnormal_amount_changes_remain_unstable(self):
+        base = View(ESTATE, (10344, 394), (211, 8), (44160, 801894), True, None, (50000, 30000), 6, False, False)
+        cases = (
+            ('收益回退', base, replace(base, amount=(10340, 394)), 2.0),
+            ('超速率跳变', base, replace(base, amount=(10844, 394)), 2.0),
+            ('零速率栏增长', replace(base, rate=(211, 0)), replace(base, rate=(211, 0), amount=(10349, 395)), 2.0),
+            ('全零速率增长', replace(base, rate=(0, 0)), replace(base, rate=(0, 0), amount=(10345, 394)), 2.0),
+            ('金额缺失', replace(base, amount=(10344, None)), replace(base, amount=(10349, None)), 2.0),
+            ('零时长增长', base, replace(base, amount=(10345, 394)), 0.0),
+            ('负时长增长', base, replace(base, amount=(10345, 394)), -0.1),
+            ('超长间隔', base, replace(base, amount=(10350, 394)), 13.0),
+            ('NaN 时长', base, replace(base, amount=(10345, 394)), float('nan')),
+        )
+        for label, prev, cur, dt in cases:
+            with self.subTest(label=label):
+                self.assertFalse(amount_stable(prev, cur, dt))
+        # (0, 0) 与可领帧不得配对稳定
+        s = EstateSession()
+        s.feed(replace(base, amount=(0, 0)), 1.0)
+        self.assertEqual(s.feed(replace(base, amount=(3, 0)), 2.0).page, UNKNOWN)
+
+    def test_shared_reader_uses_callers_frame_threshold_and_single_line_ocr(self):
+        try:
+            from src import estate_reader
+        except ModuleNotFoundError as error:
+            if error.name not in ('numpy', 'cv2', 'ok'):
+                raise
+            self.skipTest(f'需要本机 OK 识别环境：{error.name}')
+
+        # 不让 Mock 保留整帧画面。不同哨兵区分原帧、区域与单行。
+        frame, crop, line, features = object(), object(), object(), object()
+        ocr = Mock(return_value=['地产'])
+        engine = Mock()
+        engine.ocr.return_value = ([('300', .96)], None)
+        executor = SimpleNamespace(feature_set=features, ocr_lib=Mock(return_value=engine))
+        task = SimpleNamespace(executor=executor, ocr=ocr)
+        result = View(ESTATE), [], ['模板命中']
+
+        def inspect(got, templates, read, recognize):
+            self.assertIs(got, frame)
+            self.assertIs(templates, features)
+            self.assertEqual(read(crop), ['地产'])
+            self.assertEqual(recognize(line), [('300', .96)])
+            return result
+
+        with patch.object(estate_reader, 'inspect', inspect):
+            self.assertIs(estate_reader.read_estate(task, frame, .83), result)
+        ocr.assert_called_once_with(frame=crop, threshold=.83)
+        executor.ocr_lib.assert_called_once_with('default')
+        engine.ocr.assert_called_once_with(line, det=False)
 
     def test_moving_income_arrows_are_not_receipt_animation(self):
         try:

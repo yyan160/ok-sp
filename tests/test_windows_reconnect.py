@@ -97,15 +97,27 @@ class ReconnectTests(unittest.TestCase):
         self.assertEqual(self.now, 0.)
 
     def test_stable_foreground_still_rejects_cursor_drift_or_occlusion(self):
+        from src.daily_flow.window_retry import INTERRUPTIONS, WindowTemporarilyBlocked
         self.simulate_focus(lambda: 20)
         driver = live.LiveInput(self.capture, refresh=True)
         driver.point = (100, 100)
         with patch.object(live.win32gui, 'ClientToScreen', return_value=(300, 300)), \
              patch.object(live.win32gui, 'GetCursorPos', side_effect=[(299, 300), (300, 300)]), \
              patch.object(live.win32gui, 'WindowFromPoint', return_value=7):
-            for _ in range(2):
-                with self.assertRaisesRegex(RuntimeError, '光标偏移或目标被遮挡'):
-                    driver.clickable()
+            # 光标被移动：主动停止，不可恢复。
+            INTERRUPTIONS.clear()
+            with self.assertRaisesRegex(RuntimeError, '光标偏移') as caught:
+                driver.clickable()
+            self.assertNotIsInstance(caught.exception, WindowTemporarilyBlocked)
+            self.assertIsNotNone(INTERRUPTIONS.hard_stop)
+            self.assertFalse(INTERRUPTIONS.resumable())
+            # 光标在位但目标被其他窗口挡住：可恢复，并记下被挡位置。
+            INTERRUPTIONS.clear()
+            with self.assertRaisesRegex(WindowTemporarilyBlocked, '目标被遮挡'):
+                driver.clickable()
+            self.assertTrue(INTERRUPTIONS.resumable())
+            self.assertEqual(INTERRUPTIONS.blocked_point, (100, 100))
+        INTERRUPTIONS.clear()
         self.activate.assert_not_called()
 
     def test_reconnect_only_before_first_module(self):
@@ -139,3 +151,86 @@ class ReconnectTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             live.refresh_binding(self.capture)
         self.assertEqual(live._selected,self.old)
+
+    def test_lazy_binding_requires_refresh_and_rejects_without(self):
+        with patch.object(live, '_selected', None):
+            live.refresh_binding(self.capture)
+            self.assertEqual(live._selected, self.current)
+        with patch.object(live, '_selected', None):
+            with self.assertRaisesRegex(RuntimeError, '尚未绑定'):
+                live.LiveInput(self.capture, refresh=False)
+
+    def test_new_input_refreshes_missing_capture_and_writes_back(self):
+        adapter = windows.地产前台键鼠(None, None)
+        fresh = SimpleNamespace(hwnd_window=self.win, capture_hwnd=20)
+        with patch.object(og, 'executor', SimpleNamespace(is_executor_thread=lambda: True)), \
+             patch.object(windows, 'ensure_capture', return_value=fresh) as ensure, \
+             patch.object(live, 'LiveInput') as create:
+            adapter.on_run()
+            adapter.foreground_input()
+        ensure.assert_called_once_with()
+        create.assert_called_once_with(fresh, refresh=True)
+        self.assertIs(adapter.capture, fresh)
+        self.assertIs(adapter.hwnd_window, self.win)
+
+    def test_maybe_auto_connect_refreshes_only_when_idle_and_clears_stale_hwnd(self):
+        dm = SimpleNamespace(
+            hwnd_window=SimpleNamespace(exists=True, hwnd=20),
+            capture_method=None,
+            refresh=Mock(),
+            config={'selected_hwnd': 12345},
+        )
+        with patch.object(og, 'device_manager', dm), patch.object(og, 'exit_event', None, create=True), \
+             patch.object(windows, '_capture_ready', return_value=False), \
+             patch.object(windows, '_task_running', return_value=True), \
+             patch.object(windows, '_auto_last_request', 0.), \
+             patch.object(windows.win32gui, 'IsWindow', return_value=False):
+            windows._maybe_auto_connect()
+            dm.refresh.assert_not_called()
+            self.assertEqual(dm.config['selected_hwnd'], 12345)
+        with patch.object(og, 'device_manager', dm), patch.object(og, 'exit_event', None, create=True), \
+             patch.object(windows, '_capture_ready', return_value=False), \
+             patch.object(windows, '_task_running', return_value=False), \
+             patch.object(windows, '_auto_last_request', 0.), \
+             patch.object(windows.win32gui, 'IsWindow', return_value=False):
+            windows._maybe_auto_connect()
+            dm.refresh.assert_called_once_with()
+            self.assertEqual(dm.config['selected_hwnd'], 0)
+
+    def test_auto_connect_runs_while_triggers_only_watch(self):
+        """模糊保持和实时辅助一直轮转，不算有任务；普通任务、正在操作和正在启动时不刷新。"""
+        from src.daily_flow.actions import acquire_window_lease
+        dm = SimpleNamespace(hwnd_window=SimpleNamespace(exists=True, hwnd=20), capture_method=None,
+                             refresh=Mock(), config={'selected_hwnd': 0})
+        pump, task = SimpleNamespace(enabled=True), SimpleNamespace(enabled=False)
+        executor = SimpleNamespace(current_task=pump, current_job=None, onetime_tasks=[task], trigger_tasks=[pump])
+        controller = SimpleNamespace(starting=False)
+        with patch.object(og, 'device_manager', dm), patch.object(og, 'exit_event', None, create=True), \
+             patch.object(og, 'executor', executor), patch.object(og, 'app', SimpleNamespace(start_controller=controller)), \
+             patch.object(windows, '_capture_ready', return_value=False), patch.object(windows, '_auto_last_request', 0.):
+            controller.starting = True
+            windows._maybe_auto_connect()
+            controller.starting, task.enabled = False, True
+            windows._maybe_auto_connect()
+            task.enabled = False
+            with acquire_window_lease():
+                windows._maybe_auto_connect()
+            dm.refresh.assert_not_called()
+            windows._maybe_auto_connect()
+            dm.refresh.assert_called_once_with()
+
+    def test_maybe_auto_connect_repairs_none_selected_hwnd_to_zero(self):
+        dm = SimpleNamespace(
+            hwnd_window=SimpleNamespace(exists=True, hwnd=20),
+            capture_method=None,
+            refresh=Mock(),
+            config={'selected_hwnd': None},
+        )
+        with patch.object(og, 'device_manager', dm), patch.object(og, 'exit_event', None, create=True), \
+             patch.object(windows, '_capture_ready', return_value=False), \
+             patch.object(windows, '_task_running', return_value=False), \
+             patch.object(windows, '_auto_last_request', 0.), \
+             patch.object(windows.win32gui, 'IsWindow', return_value=True):
+            windows._maybe_auto_connect()
+            dm.refresh.assert_called_once_with()
+            self.assertEqual(dm.config['selected_hwnd'], 0)

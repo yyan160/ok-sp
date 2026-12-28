@@ -1,0 +1,24 @@
+# 交接
+
+- 记录时间：2026-12-20
+- 分支与核对过的提交：test/wsl-discovery，基于 main 196235a
+- 一行状态：已完成，待维护者在 Windows 上复跑并审查。
+- 下一步具体动作：维护者在 Windows x64、Python 3.12 运行 `py -3.12 -m unittest discover -s tests -v`，确认下列 3 条用例为 ok 而非 skipped。
+- 阻塞或待维护者决定（AI 默认做法，待确认）：
+  - 跳过条件用 `sys.platform == 'win32'`，不用 try/except ImportError；Windows 上导入失败仍照常报错。
+  - 地产输入用例和启动绑定用例在非 Windows 上直接跳过，没有为 pywin32/psutil/OK 写多模块替身。
+  - 红藤默认开关用例在非 Windows 且找不到 `ok` 时，用例内用 `patch.dict(sys.modules)` 临时提供 `ok.BaseTask` 和 `ok.ui.qt.kit.icon` 替身；替身写在该测试文件里，没有抽成公共模块。
+  - WSL 复跑说明写在 CONTRIBUTING.md「提交 PR」一节。
+- 已做改动：
+  - tests/test_architecture_interfaces.py：estate_input/estate_live 只在 Windows 导入；仅 `test_estate_only_driver_keeps_lock_before_click` 按原因跳过，纯逻辑用例在 WSL 运行。
+  - tests/test_windows_startup_binding.py：整类在非 Windows 跳过。唯一用例要打补丁到 `windows.win32gui`、`win32process` 和 `ok.util.win32_window`，并走 `main.main()` 的 Windows 窗口绑定，全部依赖 Windows。
+  - tests/test_coffee_pending_isolation.py：`test_vine_task_defaults_keep_paid_and_sale_disabled_and_wired` 原因是缺 `ok`（OK 运行库，依赖 pywin32），现用作用域替身在 WSL 运行。
+  - CONTRIBUTING.md：补 WSL 复跑说明。
+- 已核实结论与证据路径：基线 3 个错误为 test_architecture_interfaces、test_windows_startup_binding 导入失败（win32gui、psutil），以及红藤默认开关用例缺 `ok`。
+- 跑过的检查与结果（WSL2，Python 3.12.16，NumPy 2.5.5，OpenCV 5.1.0 headless）：
+  - 基线：Ran 672，通过 602，失败 0，错误 3，跳过 67。
+  - 改动版：Ran 673，通过 604，失败 0，错误 0，跳过 69（新增 2 条带原因跳过）。
+  - 反证：临时把生产代码中红藤卖卡默认值改为 True，WSL 上该用例 FAIL；已还原。
+- 待验证的假设：Windows 上 3 个文件的导入和执行路径与改动前一致（未在 Windows 实测）。
+- 值得保留的失败尝试：无。
+- 等待的实机反馈：无，只需 Windows 单元测试复跑。

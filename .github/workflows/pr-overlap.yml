@@ -1,0 +1,46 @@
+name: PR overlap
+
+# 只提示（#253）：列出与同一目标分支其他开放 PR 的共同文件。只读，不检出、不运行 PR 的代码。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# 同一 PR 只保留最新一次。只改标题或正文的 edited 不做检查，单独成组，以免取消正在进行的检查。
+concurrency:
+  group: ok-sp-pr-overlap-${{ github.event.pull_request.number }}-${{ (github.event.action == 'edited' && !github.event.changes.base) && github.run_id || 'check' }}
+  cancel-in-progress: true
+
+jobs:
+  overlap:
+    name: 文件重叠提示（不阻止合并）
+    if: github.event.action != 'edited' || github.event.changes.base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # 脚本取自目标分支的最新提交，不取 PR 的合并结果。事件中的 base.sha 可能滞后，不用它。
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: refs/heads/${{ github.event.pull_request.base.ref }}
+          persist-credentials: false
+          sparse-checkout: tools/pr_overlap.py
+          sparse-checkout-cone-mode: false
+      - name: List overlapping files
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -f tools/pr_overlap.py ]; then
+            exec python3 -I -B tools/pr_overlap.py
+          fi
+          {
+            echo '## PR 文件重叠提示'
+            echo
+            echo '**未检查。** 目标分支还没有 tools/pr_overlap.py。'
+            echo
+            echo '这不代表没有重叠，也不影响合并。脚本合入目标分支后，新的 PR 事件会自动检查。'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo '::warning::目标分支还没有检查脚本，本次未检查'

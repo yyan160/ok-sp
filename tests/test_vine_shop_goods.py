@@ -1,10 +1,51 @@
 """桌边商品价格、库存上限和九张手牌准入，不发送游戏输入。"""
+from pathlib import Path
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 import numpy as np
 
 from src.daily_flow.modules import vine_shop_goods as goods
+
+
+class ShopBoundaryTests(unittest.TestCase):
+    def test_reading_the_table_and_goods_does_not_load_transactions(self):
+        code = """
+import sys
+import numpy as np
+from src.daily_flow.modules import vine, vine_shop_goods as goods
+
+frame = np.zeros((1080, 1920, 3), np.uint8)
+def hit(name, *args, **kwargs):
+    if name in ('vine_refresh', 'vine_shop', 'vine_next', 'vine_shop_ledger'):
+        return (10, 20)
+
+assert vine.shop_page(frame, hit) == (10, 20)
+assert goods.read_offers(frame, None, hit, 5) == ()
+for name in ('vine_shop', 'vine_sale'):
+    assert 'src.daily_flow.modules.' + name not in sys.modules, name
+"""
+        subprocess.run([sys.executable, '-B', '-c', code], cwd=Path(__file__).resolve().parents[1], check=True)
+
+    def test_transaction_entry_reuses_the_reader_and_keeps_its_extra_checks(self):
+        from src.daily_flow.modules import vine_shop
+        self.assertIs(vine_shop.Offer, goods.Offer)
+        self.assertIs(vine_shop.shop_page, goods.shop_page)
+        self.assertIs(vine_shop._shop, goods.shop_ready)
+        visible = {'vine_refresh', 'vine_shop', 'vine_next'}
+
+        def hit(name, *args, **kwargs):
+            if name in visible:
+                return (10, 20)
+
+        self.assertEqual(goods.shop_page(None, hit), (10, 20))
+        self.assertFalse(goods.shop_ready(None, hit))
+        visible.add('vine_shop_ledger')
+        self.assertTrue(goods.shop_ready(None, hit))
+        visible.add('vine_notice')
+        self.assertFalse(goods.shop_ready(None, hit))
 
 
 class GoodsTests(unittest.TestCase):
@@ -14,7 +55,7 @@ class GoodsTests(unittest.TestCase):
         self.stock = {'white': '知情者3/5', 'red': '火漆印章1/2'}
         self.slots = {}
         self.notices = {}
-        self.enterContext(patch('src.daily_flow.modules.vine_shop._shop', return_value=True))
+        self.enterContext(patch.object(goods, 'shop_ready', return_value=True))
         self.enterContext(patch.object(goods, '_read', side_effect=self.read))
 
     def add(self, slot, category, name, text, price):
@@ -44,6 +85,34 @@ class GoodsTests(unittest.TestCase):
 
     def offers(self, clues=20, **kwargs):
         return goods.read_offers(self.frame, self.task, self.hit, clues, **kwargs)
+
+    def test_correct_only_known_white_names_with_their_own_effect(self):
+        pair = '普通打出的传闻包含成对类型+50传闻狡猾:可信度+10'
+        rose = '普通蔷薇花色传闻计分时+3可信度'
+        self.add((0, 0), 'white', '李生之冠', pair, 6)
+        self.add((540, 0), 'white', '血薔之冠', rose, 5)
+        self.add((0, 222), 'white', '李生之冠', rose, 6)
+        self.add((540, 222), 'white', '血薔之冠', pair, 5)
+        self.assertEqual([(o.name, o.kind, o.description) for o in self.offers()],
+                         [('孪生之冠', '孪生之冠', pair), ('血蔷之冠', '血蔷之冠', rose)])
+        self.add((0, 0), 'white', '李生之冠', pair.replace('+50', '+5'), 6)
+        self.add((540, 0), 'white', '血薔之冠', rose, 19)
+        self.assertEqual(self.offers(), ())
+
+    def test_income_knower_needs_the_exact_income_effect(self):
+        self.add((0, 0), 'white', '白银生长', '普通回合结束时获得4则秘密线索。', 5)
+        self.add((540, 0), 'white', '白银生长', '回合结束时获得5则秘密线索。', 5)
+        self.add((0, 222), 'white', '其他商品', '回合结束时获得4则秘密线索。', 5)
+        self.assertEqual([(o.name, o.slot) for o in self.offers()], [('白银生长', (0, 0))])
+
+    def test_two_digit_prices_are_read_whole(self):
+        """带强化的知情者卖 10、11 条线索。买得起才算，读不成 1 到 18 的不算。"""
+        text = '普通蔷薇花色传闻计分时+3可信度愉悦:可信度x1.5'
+        for price, clues, bought in ((10, 10, True), (11, 20, True), (18, 18, True), (10, 9, False),
+                                     (0, 20, False), (19, 30, False), (100, 200, False), ('1O', 20, False)):
+            with self.subTest(price=price, clues=clues):
+                self.add((0, 0), 'white', '血蔷之冠', text, price)
+                self.assertEqual([(o.name, o.price) for o in self.offers(clues)], [('血蔷之冠', price)] if bought else [])
 
     def test_full_inventory_skips_white_and_red_but_keeps_yellow(self):
         self.stock.update(white='知情者5/5', red='火漆印章2/2')

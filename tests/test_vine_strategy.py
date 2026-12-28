@@ -5,6 +5,12 @@ from src.daily_flow.modules.vine_rules import choose, score
 
 
 class VineStrategyTests(unittest.TestCase):
+    def test_low_ace_draw_and_open_ends(self):
+        for hand, drop in (('aY kR 9B 8G 7Y 4G 3B 2R', (1, 2, 3, 4)),
+                           ('qY jR 9B 8G 5Y 4G 3B 2R', (0, 1, 2, 3))):
+            with self.subTest(hand=hand):
+                self.assertEqual(choose(hand.split(), 1, 1, 225)[:2], ('discard', drop))
+
     def test_keep_triple_when_each_remaining_play_needs_more(self):
         hand = 'aR aY aG jR 9Y 7Y 4B 2G'.split()
         self.assertEqual(choose(hand, 3, 4, 1500), ('discard', (3, 4, 5, 6, 7), '三方', 219))

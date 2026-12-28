@@ -1,124 +1,43 @@
-"""只处理漫游页可见的满进度任务和亮起的足迹礼盒。"""
-from src.daily import DONE, READY, TIERS, TODO, Word, _list_tasks, words_from_boxes
-from src.daily_flow.modules.reward_ui import ROAM, Snapshot, Target
-from src.daily_flow.modules.pc_ui import TODO_TRAINING, _red, page
+"""城中漫游和足迹领奖入口。"""
+from collections import deque
+from datetime import datetime, timezone
+import re
+
+from src.daily_flow.checkpoint_identity import account_mark, local_cycle
+from src.daily_flow.journal import archive_checked_record
+from src.daily_flow.mode_prompt import dialog_buttons
+from src.daily_flow.ocr import uid
+from src.daily_flow.window_retry import INTERRUPTIONS
+from src.daily_flow.modules.key_watch import KeyWatch, window_back
+from src.daily_flow.modules.reward_types import (
+    ESC, HOME, MENU, OVERLAY, ROAM, UNKNOWN, TODO_TRAINING, Snapshot, Target,
+)
+from src.daily_flow.modules.roam_reader import (
+    DONE, READY, TIERS, TODO, Word, _list_tasks, words_from_boxes, _red, page, roam_paging,
+    _claims, _rows_all_read, _footprint_total, read_roam, _full_receipt, ARRIVED, SWEPT, REASONS,
+    _tiers_legal, _more_below, receipt_evidence, SETTLED_SECONDS, Arrival, JITTER_PX, receipt_same,
+    recheck_reason, ReceiptWatch,
+)
 from src.daily_flow.modules.reward_cycle import RewardModule
 
+UNREAD, UNREAD_TRAINING = 'roam_unread', 'roam_unread_training'  # 只确认了标题
 
-def _claims(frame, rows, hit):
-    # 以实际进度行为基准寻找按钮。模板给出点击位置，OCR 负责名称、进度和足迹。
-    progress = [w for w in rows if w.x < .56 and w.text.startswith('进度')]
-    if not progress:
+
+def _account(journal, frame, task, *, create=False):
+    """画面上的账号摘要。识别引擎出错按没读到处理。停止任务、退出助手、F10 和接管照常抛出。"""
+    try:
+        from ok.task.exceptions import FinishedException, TaskDisabledException
+        stops = FinishedException, TaskDisabledException
+    except ImportError:
+        stops = ()
+    try:
+        return account_mark(journal, uid(frame, task), create=create)
+    except stops:
+        raise
+    except Exception:
+        if INTERRUPTIONS.hard_stop:  # F10 和接管只是普通的 RuntimeError，靠这个标记认
+            raise
         return None
-    claims = []
-    for row in sorted(progress, key=lambda w: w.y):
-        anchor = round(row.y*1080)
-        p = hit('roam_claim', 1470, anchor-76, 1601, anchor-8, threshold=.82)
-        if not p:
-            continue
-        x, y = p
-        if not 342 <= y <= 780 or frame[y-13:y+14, 1488:1503, :3].mean() < 163:
-            return None
-        band = [w for w in rows if abs(w.y-y/1080) < .072]
-        marks = (Word('sp_claim', x/1920, y/1080),)
-        items = list(_list_tasks(band, marks))
-        if len(items) != 1 or items[0].state != READY or '足迹 +' not in items[0].value:
-            return None
-        points = int(items[0].value.split('+')[-1])
-        if points <= 0:
-            return None
-        claims.append((items[0].name, points, p))
-    if len({c[0] for c in claims}) != len(claims):
-        return None
-    # OCR 单独读到的按钮不能提交，也不能把漏匹配的行当成无任务。
-    for w in rows:
-        if w.x > .75 and w.text == '领取' and not any(abs(w.y*1080-p[1]) <= 24 for _, _, p in claims):
-            return None
-    if not claims and (not any(w.x > .75 and w.text in ('前往', '进行中', '已领取') for w in rows)
-                       or hit('roam_claim', 1470, 300, 1601, 823, threshold=.82)):
-        return None
-    return claims
-
-
-def _footprint_total(frame, task):
-    # 与地产数字一样直接识别单行。NPU 固定尺寸的文本检测会漏掉细体 0、20、100。
-    crop = frame[776:855, 315:443, :3]
-    rows = task.executor.ocr_lib('default').ocr(crop, det=False)[0]
-    if not rows or len(rows) != 1:
-        return None
-    text, score = rows[0]
-    if score >= .90 and text.isascii() and text.isdecimal() and len(text) <= 3:
-        return int(text)
-    return None
-
-
-def read_roam(frame, task, hit):
-    import cv2
-
-    def uncertain(reason):
-        task.info_set('漫游复核', reason)
-        return Snapshot()
-
-    def words(x, y, r, b, scale):
-        crop = cv2.resize(frame[y:b, x:r], None, fx=scale, fy=scale)
-        boxes = task.ocr(frame=crop, threshold=.80, log=False, screenshot=False)
-        return [Word(w.text, (x+w.x*(r-x))/1920, (y+w.y*(b-y))/1080)
-                for w in words_from_boxes(boxes, crop.shape[1], crop.shape[0])]
-
-    total = _footprint_total(frame, task)
-    if total is None:
-        return uncertain('足迹总数未读清')
-    rows = words(516, 285, 1645, 866, 1.1)
-    claims = _claims(frame, rows, hit)
-    if claims is None:
-        return uncertain(f'足迹 {total}，任务进度、奖励或按钮未确认')
-
-    ready, done = [], []
-    for level, y in zip(reversed(TIERS), (342, 429, 515, 601, 688)):
-        region = (291, y-34, 365, y+34)
-        dot = _red(frame, 352, y-21)
-        tick = hit('gift_done', *region, threshold=.83)
-        if dot and not tick and level <= total:
-            if (frame[y-19:y+19, 309:347, :3].mean() < 132
-                    or not any(hit(name, *region, threshold=.70)
-                               for name in ('gift', 'gift_bright', 'lit1', 'lit2'))):
-                return uncertain(f'足迹 {total}，{level} 档礼盒亮度或图标未确认')
-            ready.append((level, y))
-        elif tick and not dot and level <= total:
-            done.append(level)
-        elif dot or tick or level <= total or not hit('gift_locked', *region, threshold=.75):
-            return uncertain(f'足迹 {total}，{level} 档状态未确认')
-    targets = ()
-    if claims:
-        targets = (Target('roam_claim', claims[0][2]),)
-    elif ready:
-        targets = (Target('footprint_claim', (328, ready[0][1])),)
-    payload = (total, tuple((n, v) for n, v, _ in claims), tuple(v for v, _ in ready), tuple(done))
-    if len(done) == len(TIERS):
-        # 五档均已勾选时仍可能有任务可领。保留同帧可见行，核对领取后列表的变化。
-        marks = [Word('sp_claim', x/1920, y/1080) for _, _, (x, y) in claims]
-        payload += (tuple(_list_tasks(rows, marks)),)
-    return page(ROAM, targets, payload)
-
-
-def _full_receipt(before, after):
-    if len(before) != 5 or len(after) != 5:
-        return False
-    total, rows, gifts, done, old = before
-    new_total, remaining, new_gifts, new_done, new = after
-    count = len(rows) - len(remaining)
-    if (total != new_total or total < max(TIERS) or gifts or new_gifts
-            or set(done) != set(TIERS) or done != new_done or count <= 0
-            or remaining != rows[count:] or not new):
-        return False
-    removed = {name for name, _ in rows[:count]}
-    if removed <= {item.name for item in new if item.state == DONE}:
-        return True
-    # 无分数增量时，单凭按钮消失不能确认。原列表中紧随已领行的任务必须移到首行。
-    return (len(old) > count and tuple(item.name for item in old[:count]) == tuple(n for n, _ in rows[:count])
-            and all(item.state == READY for item in old[:count])
-            and not any(item.name in removed for item in new)
-            and old[count] == new[0] and new[0].state in (TODO, READY))
 
 
 class RoamModule(RewardModule):
@@ -128,19 +47,162 @@ class RoamModule(RewardModule):
 
     @staticmethod
     def verified(before, after):
-        if before.page != ROAM or after.page != ROAM or any(len(v.payload) not in (4, 5) for v in (before, after)):
+        # 足迹增量等于已消失行合计、目标行已消失、礼盒档位合法；足迹已满时走列表变化分支。
+        # 连同看不到的行一起领取的，还要看足迹是否停稳，见 Arrival。
+        return receipt_evidence(before, after)[0] == ARRIVED
+
+    def claim_effect(self, before, key, task, journal, frame):
+        """礼盒写明档位、领取前的足迹、游戏日和账号摘要。账号读不到照样领，只是没看清结果时要人工核对。"""
+        if key != 'footprint_claim' or frame is None:
+            return super().claim_effect(before, key, task, journal, frame)
+        total, _, gifts, done = before.payload[:4]
+        account = _account(journal, frame, task, create=True)
+        return (f'足迹礼盒 {gifts[0]} 档，足迹 {total}，已领 {"/".join(map(str, done)) or "无"}，'
+                f'游戏日 {local_cycle(datetime.now(timezone.utc)) or "未确认"}，账号 {account or "未读到"}')
+
+    def check_pending(self, task, lease, gateway, record, add_note):
+        """只核对开跑前留下的一笔礼盒领取：重新打开漫游页，看同一天、同一账号的这一档是已领还是仍可领。"""
+        def keep(reason):
+            add_note(f'足迹旧记录没有自动核对：{reason}。记录保留，请人工核对。')
             return False
-        total, rows, gifts, done = before.payload[:4]
-        new_total, new_rows, new_gifts, new_done = after.payload[:4]
-        if rows:
-            if new_total == total:
-                return _full_receipt(before.payload, after.payload)
-            remaining = dict(new_rows)
-            if any(name in remaining and remaining[name] != value for name, value in rows):
-                return False
-            removed = [row for row in rows if row[0] not in remaining]
-            return (rows[0] in removed and total < new_total == total + sum(v for _, v in removed)
-                    and set(done) == set(new_done) and set(gifts) <= set(new_gifts))
-        return (bool(gifts) and not new_rows and total == new_total and gifts[0] in new_done
-                and set(done) <= set(new_done) and set(new_gifts) < set(gifts)
-                and set(new_gifts) | set(new_done) == set(gifts) | set(done))
+
+        journal = gateway.journal
+        match = EFFECT.fullmatch(journal.for_module(self.module_id).pending_effect(record))
+        if not match:
+            return keep('记录里没有可核对的礼盒档位、游戏日或账号')
+        tier, total = int(match['tier']), int(match['total'])
+        done = {int(level) for level in match['done'].split('/')} if match['done'] != '无' else set()
+        if not {tier, *done} <= {level for level in TIERS if level <= total} or tier in done:
+            return keep('记录里的档位和足迹对不上')
+
+        def same_day():
+            now = datetime.now(timezone.utc)
+            created = datetime.fromisoformat(record.created_at)
+            return created <= now and local_cycle(created) == local_cycle(now) == match['day']
+        if not same_day():
+            return keep('不是同一个游戏日，或正处在 04:00 至 05:00')
+
+        review = RoamReview(self.profile)
+        result = review.run(task, lease, gateway)
+        reason = result.note
+        # 只看事实：有没有按过键、有没有还没生效的键、之后有没有在新画面上确认大世界。
+        if INTERRUPTIONS.hard_stop or INTERRUPTIONS.blocked or not review.confirmed:
+            if not self._go_home(task, lease, gateway, review):
+                keep(f'核对中途停止，没有确认回到大世界（{reason}）')
+                raise RuntimeError('核对足迹旧记录时停止')  # 总调度据此不再继续后面的项目
+            return keep(f'没有读清漫游页，{"已退回大世界" if review.touched else "没有按键"}（{reason}）')
+        if review.seen is None:
+            return keep(f'没有读清漫游页（{reason}）')
+        now_total, _, _, now_done = review.seen
+        if any(_account(journal, frame, task) != match['account'] for frame in review.frames):
+            return keep('账号不同或没读清')
+        if not same_day():
+            return keep('核对时换了游戏日')
+        if now_total < total or not done <= set(now_done):
+            return keep('页面上的足迹或档位和记录对不上')
+        claimed = tier in now_done
+        archive_checked_record(
+            record, journal=journal, lease=lease,
+            basis=f'同一账号，游戏日 {match["day"]}，重新打开漫游页，连续两张新画面显示 {tier} 档'
+                  + ('已领取' if claimed else '仍可领取'),
+            note='已核对这一档的状态，不区分是助手还是玩家领的，不计入本轮已核验次数。' if claimed else
+                 '现在仍可领取，按上次没有领到处理。本轮重新读取页面后，按正常流程决定是否领取。')
+        add_note(f'足迹 {tier} 档的旧记录已核对：' + ('已领取。' if claimed else '现在仍可领取，按上次没有领到处理。'))
+        return True
+
+    def _go_home(self, task, lease, gateway, review):
+        """核对没做成时只退出、不再读数。F10、接管、窗口没恢复或认不出页面时返回 False。"""
+        if not window_back(task, lease, gateway):
+            return False
+        if not review.touched:
+            return True  # 什么都没按过，页面还是开跑时那一页
+        leave = RoamLeave(self.profile, review.waiting)
+        leave.run(task, lease, gateway)
+        return leave.confirmed
+
+
+EFFECT = re.compile(r'足迹礼盒 (?P<tier>\d{2,3}) 档，足迹 (?P<total>\d{2,3})，已领 (?P<done>无|\d{2,3}(?:/\d{2,3})*)，'
+                    r'游戏日 (?P<day>cn:\d{4}-\d{2}-\d{2})，账号 (?P<account>[0-9a-f]{24})', re.ASCII)
+
+
+def _effect(source, key):
+    """从 source 页按下 key 后应当看到的页面。"""
+    if key == 'roam_entry':
+        return {ROAM, TODO_TRAINING, UNREAD, UNREAD_TRAINING}
+    if key == 'roam_tab':
+        return {ROAM, UNREAD}
+    return {HOME: {MENU}, MENU: {HOME}}.get(source, {MENU, HOME})
+
+
+class _RoamExit(KeyWatch, RoamModule):
+    """核对和退出共用。最后要确认大世界。"""
+    goal = HOME
+    effect = staticmethod(_effect)
+
+
+class RoamReview(_RoamExit):
+    """只读核对用：打开漫游页，记下连续两张一致的画面，再退回大世界。不领取。"""
+    seen = None
+
+    def __init__(self, profile=None):
+        super().__init__(profile)
+        self.frames = deque(maxlen=2)
+
+    def looked(self, read):
+        if self.seen is None:
+            self.frames.append(read.frame)
+
+    def collect(self, current, counts, goto, move, claim):
+        # 上次停在漫游页时先退出，只认重新打开后的读数。
+        if current.page == TODO_TRAINING:  # 这一页只交付切到漫游的目标，没有 Esc
+            current = goto(current, 'roam_tab', {ROAM})
+        if current.page == ROAM:
+            current = goto(current, ESC, {MENU, HOME})
+        if current.page == HOME:
+            current = goto(current, ESC, {MENU})
+        if not current.target('roam_entry'):
+            return current, '菜单入口未匹配，未点击', True
+        current = goto(current, 'roam_entry', self.resume_pages)
+        if current.page == TODO_TRAINING:
+            current = goto(current, 'roam_tab', {ROAM})
+        self.seen = current.payload[:4]
+        return goto(current, ESC, {MENU, HOME}), '', True
+
+
+class LeaveReader:
+    """只认漫游或历练页签的标题，读数不清也能退出。标题变暗或有弹窗按钮说明上面盖着东西，不认。"""
+    HEADERS = {'roam': (290, 191, 497, 281), 'todo_training': (26, 24, 222, 110)}
+
+    def __init__(self, mode):
+        pass
+
+    @staticmethod
+    def overlay_title(frame, task):
+        return False
+
+    def __call__(self, frame, task, hit, home, menu, label):
+        if home or menu or label:
+            return None
+        for name, area in self.HEADERS.items():
+            if point := hit(name, *area):
+                mark = task.executor.feature_set.feature_dict['sp_auto_' + name].mat
+                (h, w), (x, y) = mark.shape[:2], point
+                shown = frame[max(0, y-h//2):y+h//2, max(0, x-w//2):x+w//2, :3]
+                covered = shown.mean() < mark.mean() * .85 or dialog_buttons(frame)
+                return Snapshot() if covered else page(UNREAD if name == 'roam' else UNREAD_TRAINING)
+        return None
+
+
+class RoamLeave(_RoamExit):
+    """只从已确认的漫游页或主菜单退回大世界，最多按两次 Esc。"""
+    resume_pages = frozenset({UNREAD, UNREAD_TRAINING, MENU})
+    page_reader = LeaveReader
+
+    def simplify(self, view):
+        # 退出只用 Esc。漫游入口认不认得出、位置动没动都不影响。
+        return page(MENU) if view.page == MENU else view
+
+    def collect(self, current, counts, goto, move, claim):
+        if current.page in (UNREAD, UNREAD_TRAINING):
+            current = goto(current, ESC, {MENU, HOME})
+        return current, '', True

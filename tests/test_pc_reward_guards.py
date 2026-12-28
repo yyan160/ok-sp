@@ -13,6 +13,22 @@ except ImportError:
 
 @unittest.skipUnless(np is not None, 'NumPy required for 1920×1080 sample')
 class RewardGuards(unittest.TestCase):
+    def test_mail_with_unread_button_is_not_an_unknown_page(self):
+        """标题认出来了、按钮没看清：报成「邮件页没看清」，这样才退得出去。亮和灰同时认到仍算不明。"""
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        marks = {'mail_anchor', 'mail_footer'}
+
+        def find(_, features, spec, threshold):
+            return (382, 982) if spec.name[8:] in marks else None
+
+        with patch.object(pc_ui, 'unique_hit', find):
+            self.assertEqual(pc_ui.read_pc(frame, None, None, 'mail'), Snapshot(pc_ui.UNREAD, payload=('邮件',)))
+            marks.add('all_text')
+            frame[965:999, 298:326] = 223
+            self.assertEqual(pc_ui.read_pc(frame, None, None, 'mail').payload, ('all_ready',))
+            marks.add('all_dim')
+            self.assertEqual(pc_ui.read_pc(frame, None, None, 'mail'), Snapshot())
+
     def test_single_mail_still_enabled_blocks_all_done(self):
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
         marks = {'mail_anchor', 'mail_footer', 'all_dim'}

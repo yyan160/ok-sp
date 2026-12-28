@@ -58,6 +58,19 @@ def delta(before, after):
     return tuple(b - a for a, b in zip(before.balance, after.balance))
 
 
+def amount_stable(prev: View, view: View, elapsed: float) -> bool:
+    """允许收益在两帧之间按每分钟速率单调自然增长；缺失、下降、零时长或超速率跳变仍视为未稳定。"""
+    if prev.amount == view.amount:
+        return True
+    if (not 0 < elapsed <= 12 or prev.rate != view.rate
+            or any(v is None or v < 0 for v in prev.amount + view.amount + view.rate)
+            or not any(view.rate)):
+        return False
+    window = elapsed + min(elapsed * .75, 1.5)
+    return all(0 <= b - a <= (int((rate * window + 1e-9) // 60) + 1 if rate > 0 else 0)
+               for a, b, rate in zip(prev.amount, view.amount, view.rate))
+
+
 class EstateSession:
     """只保留本轮同一次进入地产后的稳定读数。动画帧不得成为基线。"""
     def __init__(self):
@@ -67,7 +80,7 @@ class EstateSession:
         self.receipt = ''
         self.verified = False
 
-    def feed(self, view, now):
+    def feed(self, view, now, *, real_now=None, track_ready=True):
         prev = self.last
         if view.page in GUIDE or (not self.verified and self.since is not None and now - self.since > 12):
             self.before = self.since = None
@@ -75,22 +88,26 @@ class EstateSession:
             self.receipt = ''
             self.verified = False
         self.last = view
-        elapsed = now - self.last_time if self.last_time is not None else 0
-        self.last_time = now
+        # 保留领取前基线的时限随任务暂停，游戏里的冷却照常递减。
+        real_now = now if real_now is None else real_now
+        elapsed = real_now - self.last_time if self.last_time is not None else 0
+        self.last_time = real_now
         if view.page == UNKNOWN or prev is None or view.page != prev.page:
             return Observation(note='等待页面稳定。')
         if view.page in GUIDE:
             return view.report()
-        if (prev.amount, prev.rate, prev.balance, prev.available, prev.milestone, prev.stage, prev.red,
-                prev.milestone_ready) != (view.amount, view.rate, view.balance, view.available,
+        if (prev.rate, prev.balance, prev.available, prev.milestone, prev.stage, prev.red,
+                prev.milestone_ready) != (view.rate, view.balance, view.available,
                                          view.milestone, view.stage, view.red, view.milestone_ready):
             return Observation(note='金额或面板变化中，等待复读。')
         cd = view.cooldown
         if (prev.cooldown is None) != (cd is None) or (cd is not None and
                 not 0 <= prev.cooldown - cd <= elapsed + 1.5):
             return Observation(note='等待冷却读数稳定。')
+        if prev.ready != view.ready or not amount_stable(prev, view, elapsed):
+            return Observation(note='金额或面板变化中，等待复读。')
         old = self.before
-        if view.ready and None not in view.balance:
+        if track_ready and view.ready and None not in view.balance:
             if old and old.balance != view.balance:
                 change = delta(old, view)
                 if (change == old.milestone and any(change) and old.amount == view.amount

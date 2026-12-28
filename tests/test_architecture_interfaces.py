@@ -1,4 +1,5 @@
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -6,9 +7,13 @@ from types import SimpleNamespace
 
 from src.daily_flow import template_match
 from src.daily_flow.modules import reward_ui, training_reward_vision
-from src.estate_input import EstateInput
-from src.estate_live import LiveInput
 from src.estate_run import BONUS, ESC
+
+# 地产输入层在导入时就需要 pywin32、psutil 和 OK 运行库，只在 Windows 上导入；
+# Windows 上导入失败照常报错，其他系统只跳过下面依赖它的用例。
+if sys.platform == 'win32':
+    from src.estate_input import EstateInput
+    from src.estate_live import LiveInput
 
 
 class ArchitectureInterfacesTest(unittest.TestCase):
@@ -31,22 +36,24 @@ class ArchitectureInterfacesTest(unittest.TestCase):
         self.assertEqual(scene('right'), 'reward_right_edge')
         self.assertEqual(scene('none'), 'reward_world')
 
+    @unittest.skipUnless(sys.platform == 'win32',
+                         '需要 Windows：src.estate_input 导入时依赖 win32gui、psutil 和 OK 运行库')
     def test_estate_only_driver_keeps_lock_before_click(self):
         self.assertFalse(hasattr(LiveInput, 'send'))
         self.assertFalse(hasattr(LiveInput, 'confirmed'))
         with tempfile.TemporaryDirectory() as tmp:
             lock = Path(tmp) / 'pending.txt'
             driver = Mock(spec=EstateInput)
+            driver.journal = None
             driver.point = None
             driver.pending = None
             driver.size = (1920, 1080)
             driver.target = 1
             driver.capture = Mock()
             driver.capture.get_abs_cords.return_value = (110, 400)
-            btn = SimpleNamespace(name=BONUS, x=100, y=390, width=20, height=20)
+            btn = SimpleNamespace(name=BONUS, center=lambda: (110, 400))
             driver.click.side_effect = lambda **kw: self.assertTrue(lock.exists())
             with patch('src.estate_input.LOCK', lock), \
-                 patch('src.estate_input.time.sleep'), \
                  patch('src.estate_input.win32gui.ClientToScreen', return_value=(110, 400)), \
                  patch('src.estate_input.win32gui.WindowFromPoint', return_value=1):
                 EstateInput.send(driver, ESC, ())

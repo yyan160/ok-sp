@@ -1,0 +1,110 @@
+name: 快速发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 正式版本号（如 v0.0.37）
+        required: true
+        type: string
+      create:
+        description: 创建版本 PR（不勾选只预览）
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  preview:
+    if: github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && !inputs.create
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 记录准备开始时间
+        run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 预览更新说明
+        run: |
+          python3 tools/prepare_release.py -- "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "准备预览用了 $(($(date +%s) - START)) 秒。" >> "$GITHUB_STEP_SUMMARY"
+
+  create:
+    if: github.repository == 'Xicheng-Z/ok-sp' && github.ref == 'refs/heads/main' && inputs.create
+    runs-on: ubuntu-24.04
+    concurrency: ok-sp-prepare-release
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: 记录准备开始时间
+        run: echo "START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: refs/heads/main
+          fetch-depth: 0
+      - name: 准备版本并启动 Windows 检查
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          summary=$GITHUB_STEP_SUMMARY
+          python3 tools/prepare_release.py --write -- "$VERSION" >> "$summary"
+          python3 tools/verify_release.py --preflight --version "$VERSION" --channel stable
+          base=$(git rev-parse HEAD)
+          branch="release/$VERSION"
+          remote="refs/remotes/origin/$branch"
+          repo="repos/$GITHUB_REPOSITORY"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          body="$RUNNER_TEMP/notes.md"
+          {
+            echo "请在本 PR 修改 CHANGELOG.md，把合并标题整理成给玩家看的更新说明。"
+            echo "确认当前主线和版本分支的合并结果通过 Windows 检查后，再用 Squash 合并。"
+          } > "$body"
+          cat "$body" >> "$summary"
+
+          pr=$(gh api -X GET "$repo/pulls" -f state=all -f base=main -f head="$GITHUB_REPOSITORY_OWNER:$branch" --jq '.[0] | if .state == "closed" then "closed" else .number // empty end')
+          if [[ $pr == closed ]]; then
+            echo "此版本的 PR 已关闭，请核对原 PR。" >> "$summary"
+            exit 1
+          fi
+          if [[ $(gh api "$repo/git/ref/heads/main" --jq .object.sha) != "$base" ]]; then
+            echo "主线已更新，请重新运行。" >> "$summary"
+            exit 1
+          fi
+          if git show-ref --verify --quiet "$remote"; then
+            # 允许维护者改写更新说明。
+            if ! git merge-base --is-ancestor "$base" "$remote" ||
+               ! git diff --quiet "$remote" -- . ':!CHANGELOG.md'; then
+              echo "已有版本分支与本次准备不符，请核对。没有覆盖原分支。" >> "$summary"
+              exit 1
+            fi
+          else
+            git add src/config.py tools/stable-versions.txt README.md CHANGELOG.md
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "准备 $VERSION 正式版"
+            git push origin "HEAD:refs/heads/$branch"
+          fi
+
+          if [[ -z $pr ]]; then
+            if ! pr=$(gh api "$repo/pulls" -f base=main -f head="$branch" -f title="准备 $VERSION 正式版" -F body=@"$body" --jq .number); then
+              echo "未能创建 PR。请检查仓库 Actions 设置中的 Allow GitHub Actions to create and approve pull requests，开启后重跑，或[手动创建 PR]($url/compare/main...$branch?expand=1)。" >> "$summary"
+              exit 1
+            fi
+          fi
+          queued=$(date +%s)
+          prepared=$((queued - START))
+          echo "[版本 PR #$pr]($url/pull/$pr)，准备用了 $prepared 秒。" >> "$summary"
+          check=$(gh api "$repo/actions/workflows/pr-tests.yml/dispatches" -H 'X-GitHub-Api-Version: 2026-03-10' \
+            -f ref="$branch" -f "inputs[pr]=$pr" -f "inputs[base]=$base" \
+            -f "inputs[prepared]=$prepared" -f "inputs[queued]=$queued" --jq .html_url)
+          echo "[查看 Windows 检查及排队和检查用时]($check)" >> "$summary"

@@ -46,6 +46,25 @@ class ReturnTests(TestCase):
                 patch.object(training_return, 'recognize', side_effect=states):
             return module.run(self.task, lease, self.gateway, keep_menu=keep_menu)
 
+    def test_list_title_with_tighter_spacing(self):
+        import cv2
+        from pathlib import Path
+        path = next((Path(__file__).resolve().parents[1]/'assets/templates').glob('sp_auto_todo_training_*.png'))
+        title = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+        features = NS(feature_exists=lambda name: True, feature_dict={'sp_auto_todo_training': NS(mat=title)})
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[225:255, 540:600] = 200
+        frame[38:95, 47:108] = title[:, :61]
+        frame[38:62, 105:185] = title[:24, 61:]
+        frame[62:95, 107:187] = title[24:, 61:]
+
+        def hit(name, *args):
+            return (664, 239) if name == 'training_heading' else None
+
+        self.assertEqual(training_return.recognize(frame, self.task, features, hit), ('list', None))
+        frame[62:95, 136:167] = 0   # 少一个字就不算
+        self.assertIsNone(training_return.recognize(frame, self.task, features, hit))
+
     def test_pin_cancel_once_and_skip_to_menu(self):
         states = [('pin', (789, 642))]*4 + [('map', None)]*5 + [('list', None)]*3 + [('menu', None)]*2
         result = self.run_daily(states)

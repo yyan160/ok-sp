@@ -1,6 +1,8 @@
+from contextlib import ExitStack
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import shutil
 import sys
 from threading import Event
@@ -27,12 +29,13 @@ class Exiting(Exception):
     pass
 
 
-def load_task():
+def _load_task_module():
     import src
+    from src import tasks
 
     class Base:
         def __init__(self):
-            self.default_config, self.config_type = {}, {}
+            self.default_config, self.config_type, self.config_description = {}, {}, {}  # 与 OK BaseTask 一致
             self.exit_after_task = False
             self.executor = SimpleNamespace(check_enabled=Mock(), exit_event=Event())
             self.info_set, self.sleep = Mock(), Mock()
@@ -46,14 +49,29 @@ def load_task():
     ok.og = SimpleNamespace(my_app=SimpleNamespace(ready=SimpleNamespace(emit=Mock())))
     errors.FinishedException, errors.TaskDisabledException = Exiting, Stopped
     kit.icon = lambda name: name
-    with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}):
+    stubs = {'ok': ok, 'ok.ui.qt.kit': kit, 'ok.task.exceptions': errors}
+    with ExitStack() as cleanup:
+        # 只还原替身涉及的键。整表回滚会留下陈旧的父包属性，产生两份 SharedBudget 类。
+        for key in (*stubs, 'src.tasks.BaseSPTask'):
+            if key in sys.modules:
+                cleanup.callback(sys.modules.__setitem__, key, sys.modules[key])
+            else:
+                cleanup.callback(sys.modules.pop, key, None)
+        cleanup.enter_context(patch.object(tasks, 'BaseSPTask', None, create=True))
+        sys.modules.update(stubs)
+        sys.modules.pop('src.tasks.BaseSPTask', None)
         file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
         spec = importlib.util.spec_from_file_location('test_daily_unified_entry', file)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+    return module, ok.og.my_app.ready.emit
+
+
+def load_task():
+    module, emit = _load_task_module()
     obj = module.DailyUnifiedTask()
     obj.config = dict(obj.default_config)
-    return obj, ok.og.my_app.ready.emit
+    return obj, emit
 
 
 class FakeWindow:
@@ -94,14 +112,16 @@ class FakeExecutor:
         self.exit_event = Event()
 
     def _frame(self):
+        import numpy as np  # 任务取画面时会看一眼有没有弹窗，要给真的画面
         self._last_frame_time += 0.01
-        return SimpleNamespace(shape=(1080, 1920, 3))
+        return np.zeros((1080, 1920, 3), np.uint8)
 
 
 class FakeEstateRun:
     last_income_status_only = None
 
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False, cooldown_only=False):
+        FakeEstateRun.last_cooldown_only = cooldown_only
         FakeEstateRun.last_income_status_only = income_status_only
         self.finished = False
         self.home = False
@@ -112,7 +132,7 @@ class FakeEstateRun:
         self.skipped_cooldown = False
         self.step = 0
 
-    def tick(self, view, now):
+    def tick(self, view, now, *, real_now=None):
         if self.step == 0:
             self.step = 1
             self.pending = INCOME
@@ -131,16 +151,16 @@ class FakeEstateRun:
 
 def income_boxes():
     return [
-        SimpleNamespace(name=CITY, x=380, y=570, width=40, height=20),
-        SimpleNamespace(name='地产', x=470, y=570, width=60, height=20),
-        SimpleNamespace(name=INCOME, x=345, y=106, width=30, height=12),
+        SimpleNamespace(name=CITY, center=lambda: (400, 580)),
+        SimpleNamespace(name='地产', center=lambda: (500, 580)),
+        SimpleNamespace(name=INCOME, center=lambda: (360, 112)),
     ]
 
 
 def configure_estate_only(task):
     task.config.update({
-        '自动执行授权': True, '城市地产': True, '活动签到': False,
-        '城中漫游/足迹': False, '邮件': False, '历练': False, '保存执行报告': False,
+        '自动执行授权': True, '城市地产': True, '活动签到': False, '声望奖励': False, '成就奖励': False,
+        '城中漫游/足迹': False, '邮件': False, '历练': False, '保存执行报告': False, '侦探行令': False,
     })
 
 
@@ -239,6 +259,10 @@ def standard_views():
 
 class DailyUnifiedEstateTests(unittest.TestCase):
     def setUp(self):
+        # 断点默认与用户配置同目录。模拟任务和结果窗口不能读写真实断点或相互带入旧结果。
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch('src.daily_flow.daily_checkpoint_runtime.DEFAULT_CHECKPOINT_PATH',
+                                folder / 'daily-resume.json'))
         # 此处的模拟窗口只包含地产画面。战斗设置路径由独立用例覆盖。
         self.enterContext(patch('src.daily_flow.battle_mode.ensure_simple'))
 
@@ -265,6 +289,7 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         self.assertEqual(driver.sent, [INCOME])
         self.assertEqual(driver.confirmations, [INCOME])
         self.assertIs(FakeEstateRun.last_income_status_only, True)
+        self.assertIs(FakeEstateRun.last_cooldown_only, True)
         observation = emit.call_args.args[1]
         self.assertEqual(len(observation.items), 1)
         self.assertEqual(observation.items[0].name, '城市地产')
@@ -337,7 +362,11 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             gate.accept(object(), executor)
         executor._last_frame_time = 10.1
-        self.assertIs(gate.accept(frame, executor), frame)
+        # #69：同一缓存对象即使读取时间前进也不是独立新帧。
+        with self.assertRaisesRegex(RuntimeError, '重复画面对象'):
+            gate.accept(frame, executor)
+        fresh = object()
+        self.assertIs(gate.accept(fresh, executor), fresh)
         no_stamp = FrameGate()
         fake = object()
         no_stamp.accept(fake, SimpleNamespace())
@@ -350,7 +379,7 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         self.assertIs(gate.accept(frame, client_size=(1280, 720)), frame)
         with self.assertRaisesRegex(RuntimeError, '不一致'):
             FrameGate().accept(frame, client_size=(1920, 1080))
-        with self.assertRaisesRegex(RuntimeError, '不一致'):
+        with self.assertRaisesRegex(RuntimeError, '不是 16:9'):
             FrameGate().accept(SimpleNamespace(shape=(800, 1280, 3)),
                                client_size=(1280, 800))
 
@@ -464,6 +493,121 @@ class DailyUnifiedEstateTests(unittest.TestCase):
         finally:
             lease.release()
         self.assertEqual(driver.sent, [ESC])
+
+    def test_uncertain_claim_keeps_real_pending_and_hides_stale_entry_diagnosis(self):
+        """#400 保护：未到账/证据不足时保留真实待核验记录、不重试领取，且不把入页旧拒绝带入结果诊断。"""
+        before = View('城市地产', (192558, 8462), (144, 24), (720, 399950), True, None, (50000, 30000), 6, False, False)
+        only_cd = replace(before, amount=(192558, 8462), available=False, cooldown=299)
+        flow = EstateRun(0.0, stop_uncertain=True, income_status_only=True)
+        flow.last_reject = ('入页确认', '标题证据缺失', 3, 3, 18.7)
+        flow.expected = '城市地产'
+        flow.tick(before, 0.2)
+        self.assertEqual(flow.tick(before, 0.4), INCOME)
+        flow.dispatched(INCOME, 0.4)
+        flow.tick(only_cd, 1.4)
+        flow.tick(replace(only_cd, cooldown=298), 2.2)
+        flow.tick(replace(only_cd, cooldown=290), 11.0)
+        self.assertEqual(flow.pending, INCOME)
+        self.assertEqual(flow.diagnosis(current_only=True), '')
+        self.assertIn('入页确认最后拒绝', flow.diagnosis(current_only=False))
+
+        task = SimpleNamespace(info_set=Mock(), log_info=Mock())
+        EstateModule._record(task, flow)
+        task.log_info.assert_not_called()
+
+        res = EstateModule()._result(
+            EstateCycleResult(report=flow.report(), home=False, pending=INCOME, actions=1,
+                              mutating_actions=1, verified_actions=0, error='当前可领取结果不明，停止领取，不再提交。'),
+            flow,
+        )
+        self.assertEqual(res.status, ModuleStatus.UNCERTAIN)
+        self.assertNotIn('入页确认最后拒绝', res.note)
+
+    def test_bonus_fresh_read_allows_natural_amount_growth_and_rejects_anomalies(self):
+        boxes_with_bonus = income_boxes() + [SimpleNamespace(name=BONUS, center=lambda: (120, 400))]
+        bonus_ready = View('城市地产', (10339, 394), (211, 8), (44160, 801894), True, None,
+                           (20000, 10000), 6, False, True)
+        bonus_fresh_ok = replace(bonus_ready, amount=(10346, 394))
+        bonus_paid = replace(bonus_fresh_ok, amount=(10352, 394), balance=(64160, 811894),
+                             milestone=(50000, 30000), milestone_ready=False)
+        income_zero = replace(bonus_paid, amount=(0, 0), available=False, cooldown=299)
+        income_zero2 = replace(income_zero, cooldown=298)
+
+        def run_with_step(seq, step=1.8):
+            now = [100.0]
+            clock = lambda: now[0]
+            views = iter(seq)
+
+            def read():
+                now[0] += step
+                return next(views), boxes_with_bonus, []
+
+            driver = FakeDriver()
+            with patch('src.daily_flow.estate_runner.monotonic', clock), \
+                    patch('src.daily_flow.reconnect.wall_time', clock):
+                cycle, _ = shared_cycle(
+                    read,
+                    EstateRun(clock(), stop_uncertain=True, income_status_only=True),
+                    driver, live=True, allowed_actions=ESTATE_ALLOWED_ACTIONS | {BONUS},
+                )
+            return cycle, driver
+
+        # 1) 可领态领取里程碑：点击前复读收益自然涨 7 点应放行，随后继续领完普通收益
+        seq = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            bonus_ready, bonus_ready, bonus_fresh_ok,
+            bonus_paid, bonus_paid, bonus_paid,
+            income_zero, income_zero2, replace(income_zero2, cooldown=296),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        cycle, driver = run_with_step(seq)
+        self.assertEqual(cycle.error, '')
+        self.assertTrue(cycle.home)
+        self.assertEqual(driver.sent, [ESC, CITY, '地产', BONUS, INCOME, ESC, ESC, ESC])
+        self.assertEqual(driver.confirmations, [BONUS, INCOME])
+
+        # 2) 冷却中领取里程碑：冷却递减且收益自然增长也放行
+        cool_bonus = replace(bonus_ready, amount=(214, 12), available=False, cooldown=240)
+        cool_fresh = replace(cool_bonus, amount=(221, 12), cooldown=239)
+        cool_paid = replace(cool_fresh, amount=(228, 12), balance=(64160, 811894),
+                            milestone=(50000, 30000), milestone_ready=False, cooldown=238)
+        cool_paid2 = replace(cool_paid, amount=(235, 12), cooldown=237)
+        seq_cd = [
+            View(HOME), View(HOME), View(HOME),
+            View(MENU), View(MENU), View(MENU),
+            View(CITY), View(CITY), View(CITY),
+            cool_bonus, cool_bonus, cool_fresh,
+            cool_paid, cool_paid2, replace(cool_paid2, amount=(242, 12), cooldown=236),
+            View(CITY), View(CITY), View(CITY),
+            View(MENU), View(MENU), View(MENU),
+            View(HOME), View(HOME),
+        ]
+        cycle_cd, driver_cd = run_with_step(seq_cd)
+        self.assertEqual(cycle_cd.error, '')
+        self.assertTrue(cycle_cd.home)
+        self.assertEqual(driver_cd.sent, [ESC, CITY, '地产', BONUS, ESC, ESC, ESC])
+
+        # 3) 异常变化（余额变动、收益回退、超速率跳涨、里程碑失亮）均阻止点击
+        for label, bad_fresh in (
+            ('余额变化', replace(bonus_ready, balance=(44161, 801894))),
+            ('收益回退', replace(bonus_ready, amount=(10330, 394))),
+            ('超速率跳涨', replace(bonus_ready, amount=(10900, 394))),
+            ('里程碑状态变化', replace(bonus_ready, milestone_ready=False)),
+        ):
+            with self.subTest(label=label):
+                seq_bad = [
+                    View(HOME), View(HOME), View(HOME),
+                    View(MENU), View(MENU), View(MENU),
+                    View(CITY), View(CITY), View(CITY),
+                    bonus_ready, bonus_ready, bad_fresh,
+                ]
+                cycle_bad, driver_bad = run_with_step(seq_bad)
+                self.assertEqual(driver_bad.sent, [ESC, CITY, '地产'])
+                self.assertIn('点击前页面或目标变化', cycle_bad.error)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 """统一自动化协议：只描述证据、计划和结果，不发送输入。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
@@ -30,6 +30,7 @@ class ModuleStatus(str, Enum):
     COMPLETED = 'completed'
     SKIPPED_NO_WORK = 'skipped_no_work'
     SKIPPED_COOLDOWN = 'skipped_cooldown'
+    SKIPPED_PENDING = 'skipped_pending'
     PARTIAL = 'partial'
     UNCONFIRMED = 'unconfirmed'
     NOT_IMPLEMENTED = 'not_implemented'
@@ -49,6 +50,7 @@ class ActionPlan:
     expected_effect: str
     timeout: float = 5.0
     mutating: bool = False
+    closes: tuple[str, ...] = ('reward_close_overlay',)  # 这笔提交后可以用哪些动作关掉奖励弹层，不写进记录文件
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,10 @@ class ModuleResult:
     returned_home: bool | None = None
     note: str = ''
     returned_menu: bool = False
+    # 玩法确认只做了导航，允许按已识别的返回按钮退出。仅供本次交接，不写进报告。
+    navigation_only: bool = field(default=False, kw_only=True)
+    # 做完后留在与下一项共用的页面，写页面名。仅供紧接着的那一项交接，不写进报告。
+    returned_page: str = field(default='', kw_only=True)
 
     def display_name(self) -> str:
         return self.title or self.module_id

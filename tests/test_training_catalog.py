@@ -55,6 +55,20 @@ class CatalogTest(unittest.TestCase):
         self.seen['catalog_gear_price'] = (1625,321)
         self.assertEqual(read(), ('list', (1523,836)))
 
+    def test_price_and_tab_may_be_read_when_templates_miss(self):
+        self.seen.update(gear=(352,618), catalog_active=(270,607), gear_go=(1523,836), catalog_stone=(1463,324))
+
+        def listed(price, tab=(), hit_tab=True):
+            if not hit_tab:
+                self.seen.pop('gear', None)
+            return list_target(_Frame(), self.hit, '滚石的炮火', lambda box: list(tab if box[0] == 267 else price))
+        self.assertEqual(listed([('30', 1625, 321)]), ('list', (1523,836)))
+        for price in ([], [('60', 1625, 321)], [('3', 1625, 321)], [('30', 1610, 321), ('30', 1630, 321)]):
+            self.assertIsNone(listed(price))
+        self.assertEqual(listed([('30', 1625, 321)], [('行装整顿', 352, 618)], False), ('list', (1523,836)))
+        for tab in ([], [('手法积累', 352, 618)], [('行装整', 352, 618)]):
+            self.assertIsNone(listed([('30', 1625, 321)], tab, False))
+
     def test_direct_visible_target_and_shifted_tabs(self):
         self.seen.update(prep_entry=(352,424), target=(656,317),
                          exercise=(656,646), route=(1524,646), catalog_active=(270,316))

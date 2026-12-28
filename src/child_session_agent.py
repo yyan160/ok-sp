@@ -3,25 +3,46 @@
 Runs inside the Windows child session in place of ok/child_session/agent.py.
 The upstream capture, protocol, launcher helpers and pynput backend stay intact.
 This wrapper only adds strict input preflight, held-key ownership, release on
-input error, and a read-only ok_probe command used by the host driver.
+input error, a read-only ok_probe command used by the host driver, exact game-title
+matching, and a stricter replacement for the upstream startup-app cleanup
+(child_session_guard).
 """
 from __future__ import annotations
 
 import ctypes
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 
+# Host imports this as src.child_session_agent; the child also executes it by path.
+if __package__:
+    from .launcher_readonly import (
+        LAUNCHER_EXES, LAUNCHER_TITLE,
+        launcher_edition as _launcher_edition,
+        launcher_edition_conflict as _launcher_edition_conflict,
+        launcher_button_status as _launcher_button_status,
+        launcher_button_center as _launcher_button_center,
+    )
+else:
+    from launcher_readonly import (
+        LAUNCHER_EXES, LAUNCHER_TITLE,
+        launcher_edition as _launcher_edition,
+        launcher_edition_conflict as _launcher_edition_conflict,
+        launcher_button_status as _launcher_button_status,
+        launcher_button_center as _launcher_button_center,
+    )
+
 _SCRIPT = os.path.realpath(os.path.abspath(__file__))
 _PATCHED = False
 F10_VK = 0x79
-LAUNCHER_TITLE = "白银之城"
 LAUNCHER_CLASS = "Qt693QWindowOwnDCIcon"
-LAUNCHER_EXES = {"silverpalacelaunchercn.exe", "launcher.exe"}
 LAUNCHER_START_LABELS = {"开始游戏", "start game"}
+# 与 src.config.GAME_TITLE_RE 相同；agent 不导入 src.config（会加载宿主的识图依赖）。
+GAME_TITLE_RE = re.compile(r"^\s*SilverPalace\s*\Z")
 
 
 def _boot_log(message):
@@ -39,8 +60,9 @@ def _boot_log(message):
 _VK_LIST = (
     0x01, 0x02, 0x04, 0x05, 0x06,
     0x10, 0x11, 0x12, 0x1B, 0x20,
+    0x32, 0x33, 0x34,
     0x41, 0x44, 0x45, 0x46, 0x51, 0x53, 0x57,
-    0x5B, 0x5C, 0x79, 0xA0, 0xA1,
+    0x5B, 0x5C, 0x71, 0x79, 0xA0, 0xA1,
 )
 
 
@@ -212,10 +234,10 @@ def _vks_for(agent, key):
     aliases = {"shift": {16, 160}, "lshift": {16, 160}, "ctrl": {17, 162},
                "alt": {18, 164}, "space": {32}, "esc": {27}, "f": {70},
                "q": {81}, "e": {69}, "w": {87}, "a": {65}, "d": {68}, "s": {83},
-               "left": {37}, "right": {39}, "up": {38}, "down": {40}}
+               "f2": {113}, "left": {37}, "right": {39}, "up": {38}, "down": {40}}
     if name in aliases:
         return set(aliases[name])
-    if len(name) == 1 and name.isalpha():
+    if len(name) == 1 and (name.isalpha() or name in "234"):
         return {ord(name.upper())}
     try:
         ref = agent.input._key(key)
@@ -243,14 +265,16 @@ def _agent_probe(agent, req):
     import win32gui
     import win32process
     hwnd = int(agent.window.hwnd or 0)
-    result = {"agent_pid": os.getpid(), "session": int(agent.session),
+    result = {"agent_pid": os.getpid(), "session": int(agent.session), "window_binding": True,
               "elevated": bool(agent.elevated), "exists": False, "hwnd": hwnd,
               "title": "", "width": 0, "height": 0, "visible": False, "iconic": False,
               "foreground": False, "foreground_hwnd": int(win32gui.GetForegroundWindow() or 0),
               "match_count": 0, "match_hwnds": [], "target_matches_spec": False,
-              "game_class": "", "game_pid": 0, "game_exe": "", "cursor": None,
+              "game_class": "", "game_pid": 0, "game_exe": "", "game_age": None, "cursor": None,
               "cursor_client": None, "cursor_inside": False, "cursor_on_game": False,
-              "point_clear": False, "cursor_at_point": False, "down": []}
+              "point_clear": False, "cursor_at_point": False, "down": [],
+              "watched": list(_VK_LIST),  # 会查哪些键有没有被玩家按着
+              "stopped_before": bool(getattr(agent, "_ok_stop_latch", False))}  # 不含这次核验自己触发的
     for vk in _VK_LIST:
         try:
             if int(win32api.GetAsyncKeyState(vk)) & 0x8000:
@@ -285,9 +309,16 @@ def _agent_probe(agent, req):
         width, height = int(right - left), int(bottom - top)
         _, game_pid = win32process.GetWindowThreadProcessId(hwnd)
         try:
-            game_exe = os.path.basename(psutil.Process(game_pid).exe())
+            game_path = psutil.Process(game_pid).exe()
+            game_exe = os.path.basename(game_path)
+            if os.path.isabs(game_path):
+                result["game_path"] = game_path
         except Exception:
             game_exe = ""
+        try:
+            result["game_age"] = int(time.time() - psutil.Process(game_pid).create_time())
+        except Exception:
+            pass  # 只用来判断是否刚启动
         result.update({"exists": bool(visible and not iconic and width > 0 and height > 0),
                        "visible": visible, "iconic": iconic,
                        "title": win32gui.GetWindowText(hwnd) or "",
@@ -315,11 +346,12 @@ def _agent_probe(agent, req):
     return result
 
 
-def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=None):
-    """Return every visible official launcher window, in EnumWindows order.
+def _visible_launcher_entries(win32gui=None, win32process=None, psutil_module=None):
+    """Return every visible official launcher window with verified full exe path.
 
-    This is read-only and deliberately does not truncate: callers must reject
-    zero or multiple matches rather than picking an arbitrary launcher.
+    Each item is (hwnd, exe_basename_lower, title, exe_path). Unverifiable
+    candidates are returned as (0, "", "", "") sentinels so callers refuse
+    ambiguous or degraded state rather than guessing.
     """
     if win32gui is None:
         import win32gui
@@ -341,30 +373,94 @@ def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=No
         except Exception:
             # Window identity could not be read at all; it might be a second
             # launcher, so report a sentinel instead of silently skipping it.
-            launchers.append((0, "", ""))
+            launchers.append((0, "", "", ""))
             return
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
-            exe = os.path.basename(psutil_module.Process(pid).exe()).casefold()
+            exe_path = str(psutil_module.Process(pid).exe() or "")
+            exe = exe_path.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            if not exe:
+                launchers.append((0, "", "", ""))
+                return
         except Exception:
             # A matching window whose executable cannot be verified must also
             # make the target ambiguous; never fall through to another window.
-            launchers.append((0, "", ""))
+            launchers.append((0, "", "", ""))
             return
         if exe in LAUNCHER_EXES:
-            launchers.append((int(hwnd), exe, title))
+            launchers.append((int(hwnd), exe, title, exe_path))
     win32gui.EnumWindows(collect, None)
     return launchers
 
 
-def _launcher_control_on_sta(invoke=False):
+def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=None):
+    """Return every visible official launcher window, in EnumWindows order.
+
+    This is read-only and deliberately does not truncate: callers must reject
+    zero or multiple matches rather than picking an arbitrary launcher.
+    """
+    return [(hwnd, exe, title) for hwnd, exe, title, _ in _visible_launcher_entries(
+        win32gui, win32process, psutil_module)]
+
+
+_DEFAULT_VISIBLE_LAUNCHER_WINDOWS = _visible_launcher_windows
+
+
+def _click_launcher_button(hwnd, point, *, before_down=None):
+    import win32api
+    import win32con
+    import win32gui
+
+    def check_target():
+        if win32gui.GetForegroundWindow() != hwnd:
+            raise RuntimeError("launcher window is not in front")
+        if _root_window(win32gui.WindowFromPoint(point)) != hwnd:
+            raise RuntimeError("launcher start button is covered")
+        down = _pressed_vks()
+        if F10_VK in down:
+            raise RuntimeError("F10 pressed, launcher click cancelled")
+        if down:
+            raise RuntimeError("manual key/button pressed")
+
+    # 普通桌面的 LauncherPlay 要求窗口已经在前台，不在失焦后抢回窗口。
+    if before_down is None:
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
+        win32gui.BringWindowToTop(hwnd)
+        if win32gui.GetForegroundWindow() != hwnd:
+            win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.35)
+    check_target()
+    win32api.SetCursorPos(point)
+    time.sleep(0.15)
+    if before_down is not None and not before_down():
+        return
+    if tuple(win32gui.GetCursorPos()) != point:
+        raise RuntimeError("cursor did not land on launcher start button")
+    check_target()
+    user32 = ctypes.windll.user32
+    user32.mouse_event(0x0002, 0, 0, 0, 0)
+    try:
+        time.sleep(0.08)
+    finally:
+        user32.mouse_event(0x0004, 0, 0, 0, 0)
+
+
+def _launcher_control_on_sta(invoke=False, expected_edition=None, expected_hwnd=None):
     """Inspect/click the official launcher; runs only on its persistent STA worker."""
     import win32gui
     try:
         # Resolve the window first, while staying on the persistent STA worker.
         # UIAutomation is initialized only after there is exactly one verifiable
         # target; ambiguous or unknown state must never inspect or click a guess.
-        launchers = _visible_launcher_windows(win32gui)
+        if _visible_launcher_windows is _DEFAULT_VISIBLE_LAUNCHER_WINDOWS:
+            launchers = _visible_launcher_entries(win32gui)
+        else:
+            launchers = [
+                (item[0], item[1], item[2], item[3] if len(item) > 3 else "")
+                for item in _visible_launcher_windows(win32gui)
+            ]
         if not launchers:
             return {"ok": False, "launcher_found": False}
         if len(launchers) != 1 or not launchers[0][0]:
@@ -376,7 +472,22 @@ def _launcher_control_on_sta(invoke=False):
                     "invoked": False,
                     "reason": "multiple matching launcher windows are visible"
                     if len(launchers) > 1 else "launcher window identity could not be verified"}
-        hwnd, exe, title = launchers[0]
+        hwnd, exe, title, exe_path = launchers[0]
+        target = exe_path or exe
+        conflict = _launcher_edition_conflict(target, title) or _launcher_edition_conflict(exe, title)
+        edition = None if conflict else _launcher_edition(target, title)
+        if conflict or (expected_edition and edition != expected_edition):
+            reason = ("launcher edition conflict in process path/title" if conflict
+                      else f"launcher edition mismatch: expected {expected_edition}, got {edition or 'unknown'}")
+            return {"ok": False, "launcher_found": True, "hwnd": hwnd,
+                    "launcher_exe": exe, "launcher_path": exe_path, "launcher_title": title,
+                    "wrong_edition": True, "invoked": False,
+                    "reason": reason}
+        if expected_hwnd and hwnd != int(expected_hwnd):
+            return {"ok": False, "launcher_found": True, "hwnd": hwnd,
+                    "launcher_exe": exe, "launcher_path": exe_path, "launcher_title": title,
+                    "invoked": False,
+                    "reason": f"launcher window changed: expected {expected_hwnd}, got {hwnd}"}
         import comtypes.client
         uia_module = comtypes.client.GetModule("UIAutomationCore.dll")
         uia = comtypes.client.CreateObject(
@@ -387,23 +498,13 @@ def _launcher_control_on_sta(invoke=False):
         button = root.FindFirst(uia_module.TreeScope_Descendants, condition)
         if button is None:
             return {"ok": False, "launcher_found": True, "hwnd": hwnd,
-                    "launcher_exe": exe, "launcher_title": title,
+                    "launcher_exe": exe, "launcher_path": exe_path, "launcher_title": title,
                     "invoked": False, "reason": "start button not found"}
-        rect = button.CurrentBoundingRectangle
-        labels = []
-        children = button.FindAll(
-            uia_module.TreeScope_Children, uia.CreateTrueCondition())
-        for index in range(children.Length):
-            try:
-                name = (children.GetElement(index).CurrentName or "").strip()
-                if name:
-                    labels.append(name)
-            except Exception:
-                pass
-        status = " ".join(labels).strip()
+        status, rect = _launcher_button_status(button, uia, uia_module)
         startable = status.casefold() in LAUNCHER_START_LABELS
         result = {"ok": True, "launcher_found": True, "hwnd": hwnd,
-                  "launcher_exe": exe, "launcher_title": title,
+                  "launcher_exe": exe, "launcher_path": exe_path, "launcher_title": title,
+                  "edition_guard": True,
                   "status": status, "startable": startable,
                   "rect": [int(rect.left), int(rect.top),
                            int(rect.right), int(rect.bottom)],
@@ -420,41 +521,10 @@ def _launcher_control_on_sta(invoke=False):
                 return result
         except Exception:
             pass
-        point = ((int(rect.left) + int(rect.right)) // 2,
-                 (int(rect.top) + int(rect.bottom)) // 2)
+        point = _launcher_button_center(rect)
         result["point"] = [point[0], point[1]]
         try:
-            import win32api
-            import win32con
-            if win32gui.IsIconic(hwnd):
-                win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-            win32gui.BringWindowToTop(hwnd)
-            try:
-                win32gui.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
-            time.sleep(0.35)
-            if int(win32gui.GetForegroundWindow() or 0) != hwnd:
-                result["reason"] = "launcher window is not in front"
-                return result
-            if _root_window(win32gui.WindowFromPoint(point)) != hwnd:
-                result["reason"] = "launcher start button is covered"
-                return result
-            if _pressed_vks():
-                result["reason"] = "manual key/button pressed"
-                return result
-            win32api.SetCursorPos(point)
-            time.sleep(0.15)
-            if tuple(win32gui.GetCursorPos()) != point:
-                result["reason"] = "cursor did not land on launcher start button"
-                return result
-            user32 = ctypes.windll.user32
-            user32.mouse_event(0x0002, 0, 0, 0, 0)  # left down
-            try:
-                time.sleep(0.08)
-            finally:
-                user32.mouse_event(0x0004, 0, 0, 0, 0)  # left up
+            _click_launcher_button(hwnd, point)
             result["invoked"] = True
             result["method"] = "guarded_mouse_click"
             return result
@@ -482,12 +552,21 @@ def _launcher_worker_loop():
     pythoncom.CoInitialize()
     try:
         while True:
-            invoke, reply_q = _LAUNCHER_QUEUE.get()
+            item = _LAUNCHER_QUEUE.get()
+            if len(item) == 2:
+                invoke, reply_q = item
+                expected_edition = expected_hwnd = None
+            else:
+                invoke, expected_edition, expected_hwnd, reply_q = item
             if invoke == "close":
                 reply_q.put({"ok": True})
                 return
             try:
-                result = _launcher_control_on_sta(invoke)
+                if expected_edition is None and expected_hwnd is None:
+                    result = _launcher_control_on_sta(invoke)
+                else:
+                    result = _launcher_control_on_sta(
+                        invoke, expected_edition=expected_edition, expected_hwnd=expected_hwnd)
             except Exception as exc:
                 result = {"ok": False, "reason": f"launcher control failed: {exc}"}
             reply_q.put(result)
@@ -498,7 +577,7 @@ def _launcher_worker_loop():
             pass
 
 
-def _launcher_control(invoke=False):
+def _launcher_control(invoke=False, *, expected_edition=None, expected_hwnd=None):
     """Run launcher inspection/click on the persistent STA worker."""
     global _LAUNCHER_THREAD
     invoke = bool(invoke)
@@ -508,11 +587,60 @@ def _launcher_control(invoke=False):
                 target=_launcher_worker_loop, name="OkSpChildLauncherWorker", daemon=True)
             _LAUNCHER_THREAD.start()
     reply_q = queue.Queue(maxsize=1)
-    _LAUNCHER_QUEUE.put((invoke, reply_q))
+    _LAUNCHER_QUEUE.put((invoke, expected_edition, expected_hwnd, reply_q))
     try:
         return reply_q.get(timeout=15.0)
     except queue.Empty:
         return {"ok": False, "reason": "launcher control timed out"}
+
+
+def _guard_trusted_agent(agent):
+    """Return the project exact-name guard only for a trusted live Agent."""
+    try:
+        from src import child_session_guard as guard
+        return guard if guard.trusted_child_session(agent) is not None else None
+    except Exception:
+        return None
+
+
+def _install_guard_on_agent(agent):
+    """Disable upstream cleanup on every wrapped Agent; arm only a trusted one.
+
+    Upstream run() schedules agent.close_startup_apps exactly once before serve().
+    Replacing that target leaves one bounded cleanup thread; after a trust failure
+    it is a no-op, never the unverified upstream loop.
+    """
+    agent.close_startup_apps = lambda: 0
+    guard = _guard_trusted_agent(agent)
+    if guard is None:
+        agent.log("startup app cleanup disabled: child session could not be verified")
+        return
+    try:
+        guard.arm_startup_cleanup(agent)
+    except Exception as exc:
+        agent.log(f"startup app cleanup disabled: {exc}")
+        return
+    agent.close_startup_apps = lambda: guard.run_startup_cleanup(agent)
+
+
+def _install_game_window_title(agent_server):
+    """Require the exact game title besides the upstream exe/class match.
+
+    ok-script's window_spec only forwards string titles, so the compiled title of the
+    unified config reaches the agent as None and upstream would match exe and class only.
+    """
+    Window = agent_server.GameWindow
+    original_matches = Window._matches
+
+    def matches(self, hwnd):
+        if not original_matches(self, hwnd):
+            return False
+        import win32gui
+        try:
+            return GAME_TITLE_RE.search(win32gui.GetWindowText(hwnd) or "") is not None
+        except Exception:
+            return False
+    Window._matches = matches
 
 
 def _install():
@@ -520,6 +648,7 @@ def _install():
     if _PATCHED:
         return
     from ok.child_session import agent_input, agent_server, host
+    _install_game_window_title(agent_server)
     host.agent_script = lambda: _SCRIPT
     # The child-session profile may deny writes; both sides share this locator.
     # configure_child_state() honors OK_SP_CHILD_STATE_DIR; do not overwrite it
@@ -531,10 +660,26 @@ def _install():
     NotInFront = agent_input.NotInFront
     original = {"key_down": Input.key_down, "key_up": Input.key_up,
                 "mouse_down": Input.mouse_down, "mouse_up": Input.mouse_up}
+    # 每条连接由单独的线程处理，不能让另一条命令替换本次要核对的窗口。
+    command = threading.local()
+
+    def check_window(agent, hwnd):
+        import win32gui
+        import win32process
+        try:
+            left, top, right, bottom = win32gui.GetClientRect(hwnd)
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception as exc:
+            agent._ok_stop_latch = True
+            raise NotInFront("not sent: 窗口身份不匹配，未绑定游戏，未发送输入") from exc
+        current = dict(hwnd=hwnd, game_pid=pid, width=right - left, height=bottom - top)
+        if not hwnd or command.window != current:
+            agent._ok_stop_latch = True
+            raise NotInFront("not sent: 窗口、进程或客户区发生变化，已停止输入")
 
     def strict_front(self, hwnd, x=-1, y=-1):
-        if not hwnd:
-            raise NotInFront("not sent: game window not found")
+        # 框架派发会重新取句柄，点击落点后也要再核对一次。
+        check_window(self._probe_agent, hwnd)
         try:
             import win32gui
             if win32gui.IsIconic(hwnd):
@@ -579,6 +724,8 @@ def _install():
                 raise NotInFront("not sent: manual key/button pressed")
         try:
             result = original["key_down"](self, hwnd, key)
+        except NotInFront:
+            raise
         except Exception:
             if agent is not None:
                 try:
@@ -643,11 +790,11 @@ def _install():
                 agent._ok_owned_vk.discard(vk)
 
     def safe_send_key(self, hwnd, key, down_time=0.02):
+        self.key_down(hwnd, key)
         try:
-            self.key_down(hwnd, key)
             time.sleep(max(down_time, 0.02))
         finally:
-            # Releasing never requires foreground; also undo a partially raised press.
+            # 按下被拒绝时不补松，已经按下的键即使失焦也要松开。
             try:
                 self.key_up(hwnd, key)
             except Exception:
@@ -677,8 +824,8 @@ def _install():
         self._ok_owned_vk = set()
         original_init(self, *args, **kwargs)
         self.input._probe_agent = self
+        _install_guard_on_agent(self)
     agent_server.Agent.__init__ = agent_init
-    original_frame = agent_server.Agent.frame
     original_serve = agent_server.Agent.serve
 
     def _get_wgc_worker(self):
@@ -704,6 +851,9 @@ def _install():
         try:
             return original_serve(self)
         finally:
+            if getattr(self, "_ok_guard_state", None) is not None:
+                from src import child_session_guard as guard
+                guard.stop_startup_cleanup(self)
             worker = getattr(self, "_ok_wgc_worker", None)
             if worker is not None:
                 worker.close()
@@ -713,9 +863,15 @@ def _install():
         if cmd == "ok_probe":
             return _agent_probe(self, req), None
         if cmd == "launcher_info":
-            return _launcher_control(invoke=False), None
+            edition = req.get("expected_edition")
+            return (_launcher_control(invoke=False, expected_edition=edition)
+                    if edition is not None else _launcher_control(invoke=False)), None
         if cmd == "launcher_start":
-            return _launcher_control(invoke=True), None
+            edition = req.get("expected_edition")
+            hwnd = req.get("expected_hwnd")
+            if edition is None and hwnd is None:
+                return _launcher_control(invoke=True), None
+            return _launcher_control(invoke=True, expected_edition=edition, expected_hwnd=hwnd), None
         if cmd == "ok_clear_stop":
             # Only a fresh task may clear the latch. If a manual key or F10 is
             # still down, the very next probe/input re-latches it.
@@ -732,6 +888,21 @@ def _install():
             except Exception as exc:
                 self._ok_stop_latch = True
                 return {"error": f"not sent: cannot read key state: {exc}"}, None
+            command.window = req.get("expected_window")
+            try:
+                check_window(self, self.window.hwnd)
+                reply, payload = original_handle(self, cmd, req)
+            except NotInFront as exc:
+                return {"error": str(exc)}, None
+            finally:
+                del command.window
+            # 框架重新取句柄时窗口消失，会在调用输入方法之前直接返回。
+            if reply.get("error") == "game window not found in the child session":
+                self._ok_stop_latch = True
+                return {"error": "not sent: 窗口身份已变化，未发送输入"}, None
+            if reply.get("ok") is True:
+                reply["window_checked"] = True
+            return reply, payload
         return original_handle(self, cmd, req)
     agent_server.Agent.handle = handle
 

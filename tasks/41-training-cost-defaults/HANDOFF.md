@@ -1,0 +1,21 @@
+# 交接
+
+- 记录时间：2026-12-20
+- 分支与核对过的提交：fix/training-cost-defaults（PR #55），在 96a0ce6 之上追加审查修正
+- 一行状态：审查意见已修正，等待维护者复审与 Windows CI。
+- 下一步具体动作：维护者复审后合并。#40 若让独立历练多场，只需扩展 `RunPolicy.read`，`estimate` 会自动跟随。
+- 阻塞或待维护者决定：
+  - OK 首次加载即把全部默认值写入 `configs/<任务名>.json`，无法区分「玩家选了双倍」与「旧默认被保存」。按卡片保留已保存值，老用户的一键日常仍为双倍，授权不变。是否一次性提示由维护者决定。
+  - 实际已扣精力仍只用于每场结算核对，未新增单独数字；预计上限在独立的「历练预计消耗」一栏并注明不是实际扣除。
+  - 预算选项键名「本轮精力预算（0仅单场）」是已保存配置的键，改名会丢失旧设置，故保留；说明文字已改正。
+- 文件边界之外的改动（维护者在 PR #55 认可）：
+  - tests/test_daily_flow_estate.py：`load_task` 替身补齐 OK BaseTask 已有的 `config_description`，使真实一键日常任务可在测试中加载并核对选项说明。
+  - tests/test_reward_signin.py：替身补齐 OK BaseTask 已有的 `info_set`，使真实一键日常任务在 `build_modules` 写入预计消耗时可在测试中加载。
+- 已做改动：
+  - training_run：两处新配置默认单倍；`CostEstimate` 与纯函数 `estimate(config, daily=)` 复用 `RunPolicy.read`/`allows`；倍率、预算选项说明。
+  - TrainingTask.run、DailyUnifiedTask.build_modules 在任何输入前写入「历练预计消耗」（日常一行位于读取目标之前，便于与 PR #52 合并）。
+  - 审查修正：预算说明与 docs/combat.md 原写「填 0 只打一场」，实际默认 3 场时预算 0 会给出原因且不入场。改为「仅当连续挑战上限为 1 场时，预算可填 0。多场需填写总预算」。docs/unified-daily.md 无此旧措辞。
+- 已核实结论：ok-script `Config.verify_config` 只在键缺失、类型不符或校验失败时用默认值；本仓库这些键没有 `validate_config`。
+- 跑过的检查：WSL 全量 `unittest discover -s tests` 通过（70 跳过）。离屏测试核对新措辞，并确认 3 场预算 0 给出原因、1 场预算 0 预计 1 场；该断言在 96a0ce6 的旧说明上失败。真实 OK `Config` 测试由 Windows CI 运行。
+- 待验证的假设：信息栏长文字在 OK 界面中的显示未实机查看。
+- 等待的实机反馈：无必需项。

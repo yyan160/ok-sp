@@ -15,12 +15,12 @@
   <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-3777af">
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-76a9ce">
   <img alt="ok-script 3.0.26" src="https://img.shields.io/badge/ok--script-3.0.26-b56c26">
-  <img alt="v0.0.31 正式版" src="https://img.shields.io/badge/stable-v0.0.31-238636">
+  <img alt="v0.0.41 正式版" src="https://img.shields.io/badge/stable-v0.0.41-238636">
 </p>
 
 <p align="center"><a href="docs/README.en.md">English</a> · <strong>简体中文</strong></p>
 <p align="center">
-  <a href="https://github.com/Xicheng-Z/ok-sp/releases">公开版本下载</a> ·
+  <a href="#下载与更新">下载与更新</a> ·
   <a href="https://github.com/Xicheng-Z/ok-sp/releases/latest">最新正式版</a> ·
   <a href="docs/unified-daily.md">日常使用说明</a> ·
   <a href="TEST-RESULT.txt">测试记录</a> ·
@@ -28,127 +28,127 @@
   <a href="THIRD_PARTY.md">版权与许可</a>
 </p>
 
-> **仅供学习使用，风险自负。** 本项目为非官方工具。请先核实游戏规则与适用授权，模拟操作可能导致账号处罚。
+## 下载与更新
 
-启动时自动连接已打开的游戏窗口。助手通过 WGC 截图、图像模板和本地 OCR 判断页面。点击「一键日常」的「运行任务」后才会使用前台键鼠领取奖励。
+### OK-SP v0.0.41 正式版
 
-## 下载与启动
+[下载 Windows x64 便携包](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.41/ok-sp-win32-Windows-full-v0.0.41.zip) · [安装包与更新说明](https://github.com/Xicheng-Z/ok-sp/releases/tag/v0.0.41)
 
-从 [GitHub 正式版](https://github.com/Xicheng-Z/ok-sp/releases/latest) 选择一个 Windows x64 包。v0.0.28 起，新装和更新都包含 398 张获准分发的识别模板，无需单独下载素材。
+### v0.0.41 网盘下载
 
-**v0.0.31 紧急修复：** 恢复咖啡工坊原来的「理论与实践」流程，简化模式选项。
+| Windows x64 便携版 | 提取码 |
+| --- | :---: |
+| [夸克网盘](https://pan.quark.cn/s/a72bd60ae7fc) | 无需提取码 |
+| [百度网盘](https://pan.baidu.com/s/1O6K2zzE_M__WRVFto-gdsQ) | `6mng` |
+| [迅雷云盘](https://pan.xunlei.com/s/VP9vSi5JQHHYfJvbYsJmyQnSA1?pwd=drjp) | `drjp` |
 
-GitHub 下载较慢时，可使用 [Mirror 酱的 ok-sp 下载页](https://mirrorchyan.com/zh/projects?rid=Xicheng-Z_ok-sp)（下载需要有效 CDK）。GitHub 免费下载照常保留。
+便携包 SHA-256 为 `210b77ab83900db508be5e811583ffed835f4ac49c57b8cb16fb345dcba1e0a5`。
 
-[百度网盘旧版备份：v0.0.30 Windows x64 便携 ZIP](https://pan.baidu.com/s/13rAxI-Pg66VO4VLGfGcZsg)，提取码：`qsrm`。网盘仅供手动下载，不是 v0.0.31 更新包。
+### 启动便携版
 
-| 版本 | 启动与更新 |
-| --- | --- |
-| [图形启动器安装版](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.31/ok-sp-win32-Windows-setup-0.0.31.exe) | 需要像 ok-ww 那样管理版本时选它。在 PyAppify 中选择更新方式、切换版本、启动应用。建议选择自动更新至正式版。需要能访问 GitHub 仓库。 |
-| [HTTP 更新安装版](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.31/ok-sp-win32-Windows-setup-0.0.31-http-update.exe) | 保留原来的安装方式，在助手「关于」页检查更新。 |
-| [便携版](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.31/ok-sp-win32-Windows-full-v0.0.31.zip) | 完整解压后双击顶层 `ok-sp.exe`，通过「关于」页更新。保留完整的 data 目录。 |
+完整解压 ZIP 后，双击与 `data` 文件夹同级的 `ok-sp.exe`。不要在压缩包内运行，也不要单独拖出或重命名 `ok-sp.exe`。
 
-原有 HTTP 安装版和便携版可以继续使用原更新方式。切换到图形启动器时请另选空目录，关闭旧版后再使用新版。不要覆盖个人配置、私有模板和待核验记录。若旧版有领取待核记录，先完成人工核账。
+如果便携版出现「正在安装应用」（可能提示 `Failed to fetch updates for …\repo`），说明启动器没认出便携包。请关闭安装窗口，保留原目录。把整个 ZIP 重新解压到 OneDrive 不同步的本地空文件夹，再从新目录启动。
 
-在任务页可以单独运行[自动战斗和历练](docs/combat.md)以及[咖啡工坊、红藤秘弈、皇家骑术竞技赛](docs/activities.md)。按住 **F10** 可停止当前任务输入。
+原有设置和待核验记录不会自动迁移。换目录前请先在原目录核对待核验的奖励是否到账，避免重复领取。
 
-Windows 子会话为可选功能，默认关闭。用 `ok-sp.exe --child-session` 打开后，在「Child Session」页手动点「Start」。启动和画面捕获已在 Windows 11 子会话验证，标题页自动进入仍待实机验证。详见[子会话运行说明](docs/child-session.md)。
+### 其他下载方式
 
-**v0.0.29 正式版**　启动器通过 Windows UAC 请求管理员权限，修复部分 Windows 10 设备无法启用 WGC 的问题。正常模式保留 7 项任务。红藤秘弈支持连续购物、九张手牌和灰纹牌，能处理教学弹窗和通关统计页。多份奖励需要手动选择。新增分辨率、灰纹牌及 Windows 10 兼容性已做离线验证，仍需实机反馈。
+- [GitHub 最新正式版](https://github.com/Xicheng-Z/ok-sp/releases/latest) 提供免费安装包和便携包。[查看历史版本与更新记录](https://github.com/Xicheng-Z/ok-sp/releases)。
+- [Mirror 酱](https://mirrorchyan.com/zh/projects?rid=Xicheng-Z_ok-sp) 下载需要有效 CDK。
 
-一键日常可选一场直达历练。三个小游戏从大世界、主菜单或现场单独启动。设置「领取次数」后，每次扣减和奖励都核验成功才计数。默认 0 不领奖。红藤每次消耗 5 点空闲行程，失败结算也可能领取。咖啡每次 20 点，白日大道两圈每次 25 点。连续重赛仍需实机验证。
+HTTP 安装版和便携版每次打开助手时会在后台检查一次正式版。发现新版时，主窗口会显示版本号。点「查看更新」可到「关于」看更新内容，点「更新」才会下载。任务运行时请等任务结束再更新。
 
-## 一键日常
+也可以在「关于」手动点「检查更新」。图形启动器版在启动器里更新。
 
-![一键日常任务页，左侧选择自动任务，右侧勾选需要执行的模块](docs/daily-ui.png)
+### 用 OK 脚本管家安装和自动更新
 
-**截图隐私**　保存全屏诊断图和显示任务截图预览时，会遮挡简中 PC 已知的账号名和 UID 区域。原始识别帧不会因此改变。非标准布局、其他位置的昵称及手动导入的原图仍需自行检查。不要上传私人截图、个人配置或日志。
+[OK 脚本管家](https://github.com/ok-oldking/ok-manager/releases/latest)从 **v0.1.57** 起收录本项目，版本在管家「关于」页查看，较旧时先在「关于」→「检查更新」更新管家。
 
-1. 使用简中 PC 客户端，客户区须为无黑边的 16:9。现有实机基准为 1920×1080；1280×720、1600×900、2560×1440、3840×2160 已接入等比例识别与点击映射，仍需玩家实机反馈。只打开一个游戏窗口，关闭弹窗。可从大世界或已打开的主菜单启动一键日常。
-   右上角快捷栏收起或展开都可以。配有本地设置模板时，助手会先检查游戏的操作模式。确认是经典模式时改为简化模式并复核，其他设置保持原样。连续执行签到、邮件、漫游和行令时，退到主菜单即可进入下一项，最后一项完成后返回大世界。
-2. 双击 `ok-sp.exe`，确认 Windows UAC 后以管理员身份启动。无需右键设置。启动和连接不会自动领奖。
-   Windows 10 的 19041 至 20347 版本改为探测 WGC 接口，修复将截图能力误按 20348 的无边框功能门槛禁用的问题。仍须通过原生截图启动和首帧检查，当前已完成模拟版本检查，真实 Windows 10 首帧及游戏操作仍待实机反馈。
-3. 在「任务 → 手动」选择第一项「一键日常」。默认按城市地产、活动签到、邮件、城中漫游及足迹的顺序运行。「侦探行令」默认关闭，勾选后最后执行。需要单测时只保留目标模块。点一次「运行任务」，不要切换窗口或操作键鼠。
-4. 看结果窗或 `reports/daily/`。领取结果不明时保留 `configs/daily-pending.json` 或 `configs/estate-pending.txt` 并停止。先人工核账，确认结果后再退出助手并归档对应记录。不要换目录重复尝试。
+1. 「项目管理」→「添加项目」→「内置项目…」→「白银之城 ok-sp（Xicheng-Z）」。同名的 ok-sp 请按括号里的作者区分，本项目是 Xicheng-Z。
+2. 选来源前先看电脑上有没有 ok-sp：已有时优先选「使用本地已有安装」并选原目录，配置和待核验记录保留在原处。原目录未处理的待核验记录不会随新安装迁移；改用新目录或试用测试版前，先在原目录处理完并确认到账，否则可能重复领取。
+3. 「选择来源」：「从 GitHub 下载」免费；「从 Mirror酱 下载」需要 CDK；已有 ok-sp 时选「使用本地已有安装」。
+4. 展开项目卡片，勾选「运行前自动更新」，再打开「加入队列」开关。
 
-**可选历练**　先选分类，再选副本，例如「日常筹备 → 实战锻炼」。允许消耗精力后每轮打一场，默认单倍 30，可选双倍 60。只去支持直接快速移动的副本，自动选择最高已解锁难度。不能直达或难度不明时尝试安全返回并继续后续日常。20 个普通副本已接入列表识别，只有实战锻炼有完整流程录像。重案回顾暂不自动开战。
+管家只跟随正式版，看不到测试版。用「自定义脚本」添加的 ok-sp 不能自动更新。旧版管家、同名项目、已有本地安装的排查顺序，以及手动试用测试版的方法见[管家安装与更新说明](docs/ok-manager.md)。
 
-没有检测到游戏窗口时，使用 TapTap 国服桌面快捷方式的用户可点「启动游戏（TapTap）」。仅支持已核对的「白银之城.url」，最长等待 120 秒自动连接。登录、验证码和更新由你完成。已有窗口时仍然直接连接。连接成功后需手动运行一次任务。
+## 快速开始
 
-**实机范围**　已核对普通地产收益到账，签到和邮件无待领时能返回。v0.0.16 实机从主菜单进入，漫游一次收取两项任务，足迹从 100 增至 160，随后收取行令纪事经验和行录奖励并返回大世界。足迹礼盒当时已全部领取。里程碑、签到、邮件附件和足迹礼盒实际领取、五项完整串联与新版菜单直达仍待实机验证。
+1. 启动 `ok-sp.exe` 即可打开助手。简中 PC 客户端建议使用无黑边的 16:9 窗口，优先 1920×1080。分辨率不对（如 1920×1200）时，点开始后游戏上方会提醒怎么改；「高级」里的 **分辨率不对时自动改** 开着时，助手会直接改成屏幕放得下的标准尺寸（4K、2K、1080p，小屏幕更小）。
+2. 选择「任务 → 一键日常」，在「全部」里勾选本轮要做的项目，切到「已选」核对顺序，再点右上角的「运行」。游戏未打开时，助手会尝试通过官方启动器启动并连接，启动器位于前台时会点击一次「开始游戏」。需要登录或更新时请手动完成。
+3. 运行时不要遮挡游戏窗口或操作键鼠；按 **F10** 可停止当前任务，排在后面的任务一起取消。点一下也算，没有马上停就按住。想在游戏里看进度，可在「高级」打开 **日志小窗** 或按 **F8**；小窗开着时长按 F10 再松开，可以开启最近用过的任务。
 
-**城中漫游**　待办事项默认打开「历练」时，助手确认页签状态后切回「城中漫游」一次，不会点历练的「前往」。任务和足迹礼盒分开检查。五档已勾选时仍检查可领任务，足迹不增长时需明确看到已领取，或确认原任务移出、后续任务移到首行。回执不明时停止，不重复提交。
+![晴空渐变主题下的一键日常任务页，左侧为任务列表，右侧可勾选日常项目](docs/daily-ui.png)
 
-**侦探行令**　先核对纪事经验，再检查行录当前等级奖励。仅识别已见过的布局，使用黑色「一键收取」领取已有资格的奖励。不会购买等级、解锁付费档或选择奖励。界面转场、奖励栏错位或回执不明时停止相应操作。
+*图为开发版的一键日常页。点击任务卡右侧的箭头可调整设置。想使用图中的背景，在窗口右上角的「外观」里选择「晴空渐变」。*
 
-## 自动地产收益领取
+### 普通桌面自动启动
 
-**自动输入可能导致收益被回收或账号被封禁。** [国际服公平运营声明](https://silverpalace.elementagames.com/en-us/newsDetail?id=161)禁止第三方自动化和模拟输入。仅在运营方明确允许对应操作且符合 [ok-script 许可](https://github.com/ok-oldking/ok-script/blob/master/LICENSE.txt) 时使用。管理员权限不代表游戏授权。不能确认时只做获准的只读检查。
+任务页的手动任务按一键日常、自动重案回顾、自动历练、咖啡工坊、红藤秘弈、希尔伯特旅馆、自动悬赏、自动刷狼人排列，顺序不代表命令行编号。自动战斗、自动剧情和地图快速传送在「实时辅助」分类里，是常驻开关；单场的自动战斗只能从命令行启动。普通桌面 `-t 1` 只启动并登录，原一键日常计划请改用 `-t DailyUnifiedTask`。`-t 3`、`-t 4` 咖啡工坊和红藤秘弈，`-t 6`、`-t 7`、`-t 8` 自动战斗、自动历练和希尔伯特旅馆。独立地产入口和骑术任务已下线，旧版的 `-t 2`、`-t 5`、`--activities -t 3` 及其任务名会停止并提示调整计划任务，地产收益请用一键日常领取。新建计划可直接用任务类名，例如 `-t TrainingTask`。
 
-1. 完整解压，打开获授权的客户端，停在简中主界面或主菜单。优先使用 1920×1080、16:9 无黑边窗口。不要多开客户端或助手。
-2. 双击 `ok-sp.exe` 并确认 Windows UAC。新版启动器默认请求管理员权限。若仍提示权限不一致，请完全退出旧版助手后重新启动。
-3. 程序按实际客户端文件名、窗口类和标题自动绑定。找不到唯一匹配时请打开或还原游戏、关闭多余客户端并点「重试连接」。启动或连接不会触发领取。
-4. 在「任务 → 手动」选中「自动地产收益领取」，点击「运行任务」。该任务固定使用前台模拟键鼠，无需选择输入方式。运行时请勿操作键鼠或遮挡窗口，失焦即停。每次运行只处理一轮，完成后不等待下次刷新。可查看执行结果及 `logs/ok-script.log`。
-5. 若提示结果不明，停止使用自动任务，先人工核对余额与冷却。`configs/estate-pending.txt` 记录本目录未核验的提交。请勿换目录、重装或清除记录来重试。只有人工确认结果后才可在退出助手时归档该文件。
+普通桌面运行 `python main.py -t 1` 时，若当前权限不足，Windows 会先请求管理员授权。确认后，助手会连接已有游戏，或通过官方启动器启动游戏，并尝试登录，不运行日常。分辨率调整沿用图形界面的设置。可搭配 `--combat` 或 `--activities`。带 `-h` 或 `--headless` 时，使用相同的启动流程，不显示主窗口。
 
-复用 [ok-ww 也支持的 OK Pynput 交互](https://github.com/ok-oldking/ok-wuthering-waves/blob/master/config.py)及 WGC。自动连接时固定窗口、进程、创建时间、路径、标题、窗口类与客户区尺寸。在主界面按 Esc，经城中动向进入地产。连续读帧核对金额、标记和唯一按钮，先检查里程碑，再检查普通收益。里程碑要求红点、高亮与两项预览，提交后要求余额增量相符。普通收益要求金额归零、余额增加与领取额相符并出现冷却。实机若两项收益均为正值，一栏与预览相同且另一栏多 1，仅在该栏有正收益速率、速率与阶段及里程碑状态不变、余额稳定、冷却递减时单独报告差额并返回。冷却直接跳过。按页面逐级 Esc 返回。未核验的领取不重试，不购买、不升级、不消耗资源、不领取计划阶段奖励。
+**国际服（实验性）** 在普通桌面上，可通过图形界面或命令行启动简中 PC 客户端，也可连接手动启动的游戏。实测大部分内置任务可正常运行，尚未覆盖全部任务。国际服暂不支持 Windows 子会话。若连接自检提示「游戏的权限级别高于助手」，请退出助手，右键选择「以管理员身份运行」后重试。
 
-[原独立测试窗口与本地素材要求](docs/auto-estate.md)仍保留。其输入只发往本次自建窗口。实机与模拟结果分列在[测试记录](TEST-RESULT.txt)。
+助手优先使用已打开的启动器。若国服和国际服启动器同时可见，请先关闭不使用的那个。图形界面和命令行都使用助手上次连接的游戏路径查找官方启动器。首次使用或更换安装路径后，请先手动打开游戏并连接一次。
 
-## 城市地产专查
+账号认证、验证码和更新需手动完成。启动器在前台且确认「开始游戏」按钮后，助手会尝试点击一次。
 
-在「任务 → 手动」选择「城市地产（只读核验）」。按提示手动翻页，等连续读数稳定。用户自行操作后，程序对比普通收益、两项余额变化与冷却时间。里程碑和计划阶段独立显示。离线截图页可切换到「城市地产专查」。[操作说明与验证边界](docs/estate.md)
+截图连接后，助手会尝试将游戏切到前台。游戏已运行且未识别到标题页时，跳过登录流程。各受支持分辨率的截图统一缩放到 1920×1080 进行识别，标题页会等 3 秒复核再点击。10 秒后仍能确认标题页时最多补点一次。登录期间短暂失焦会暂停并等待原窗口恢复，连续两次确认大世界或主菜单后才开始日常。请保持游戏在前台，加载期间不要操作键鼠。
 
-## 离线快速开始
+## 功能
 
-运行 `ok-sp.exe --tools` →「离线截图…」→「导入截图…」，无需运行游戏。可在原图拖动选区，选择模板类别，保存后重新识别。[查看使用说明和判断依据](docs/offline.md)。
+- **一键日常** 可领取城市地产收益、邮件附件、声望奖励、成就奖励、足迹和侦探行令奖励。还可以添加地产协助和每日送礼，在「日常方案」里保存不同组合。重案回顾和自动历练默认关闭，按需设置消耗计划后再开启。
+- **独立任务**：[自动战斗、历练](docs/combat.md)，以及[咖啡工坊、红藤秘弈](docs/activities.md)，[自动悬赏](docs/bounty.md)。
+- **打轴（实验）**：在左侧「打轴」页编好每个人上场后依次做什么，再到「实时辅助」打开「打轴」。战斗时画面上方会显示现在该按什么、后面几步是什么。打轴默认关闭，和「自动战斗（常驻）」开一个就会关掉另一个。开启后默认只提醒，不替玩家按键，游戏的操作模式用经典、简化都行。「谁来打」选「程序打」时用简化模式（用经典模式也会照着打，但化解和闪避要自己按），有倒计时的战斗由助手照着打，你按切人、技能键或持续手动操作时会让开，松手后从你打到的地方接着打。可以按队伍排一套参考轴再改，也可以把轴复制成文字发给别人。
+- **实验与可选**：[希尔伯特旅馆（实验）](docs/combat.md) 可从大世界任何地方启动，停在别的页面时会先退出来，再自己走到旅馆。旅馆的三个层级都能选，默认「辉煌岁月」。旅馆难度默认选最低，也能直接选难度 I～V。所选难度还没解锁时，改打已解锁的最高难度。「旅馆自动选人」默认关闭。开启后可指定主 C 配队，选「跟随队伍」会保留原队，新队用灰姑娘。自动刷狼人（实验）照「侦破高危人员」的地图一个个巡逻点找街上的伪装者，揭发并打完；默认只抓，设了领取次数才花空闲行程领古董币。打过希尔伯特旅馆后街上可能不再出现可疑的人，从主菜单返回登录界面再进来就会恢复。[Windows 子会话](docs/child-session.md)是可选功能，默认关闭。
+- **抽卡总结**：在左侧「抽卡总结」页点「一键导入」，自动打开游戏里的「破幕记录」逐页读取，看每个卡池离保底还差几抽、每个五星用了多少抽，也可以保存成图片。开始前让游戏停在大世界。导入时不破幕，不花任何东西，记录只存在本机。游戏里只能查到最近半年的记录，导入过的会一直留着。有哪一页没读出来时，前面读到的先留着并标明「没读全」，下次导入再从头补全。[国际服社区实测（#451）](https://github.com/Xicheng-Z/ok-sp/issues/451)：在简中界面、远程桌面和 1280×720 游戏窗口下，已解锁「待办事项」的账号成功读完 5 个卡池。未解锁时可能停在识别主菜单这一步（[#450](https://github.com/Xicheng-Z/ok-sp/issues/450)）。
 
-总览显示当前画面的未完成、待领取、已领取和未知状态。优先模板匹配，OCR 补充。缺少有效证据时保持未知。
+> 本项目为非官方工具，通过截图、模板和本地 OCR 识别画面。自动化可能受游戏规则限制，请先核实使用授权。诊断截图会模糊左下 UID 区域，画面有留边时可能遮挡不全。反馈问题前请检查昵称和账号信息，不要公开个人配置或原始日志。
 
-## 检查已授权的窗口
+## 创意工坊
 
-1. 本地便携包请完整解压到可写的短英文路径，例如 `D:\ok-sp`。先打开获准测试的目标窗口，保持窗口可见且未最小化。
-2. 运行 `ok-sp.exe --tools`，选择「窗口诊断（只读）」。只读工具不占用日常任务列表。
-3. 在「任务 → 手动」选择「截图预览」，点击「运行任务」。核对画面和分辨率。默认仅预览，打开「保存到截图目录」才会主动保存本次预览。
-4. 选择「当前画面 OCR（只读）」并运行。首次加载模型可能需要等待。结果窗口中可选择、复制文字。可修改最低置信度（默认 60%），也可关闭「同时预览截图」。
-5. 在授权范围内手动打开待检查的页面，等画面稳定，再运行「日常页面检查（只读）」。首选简中 16:9 无黑边窗口。任务只看当前帧，按进度、足迹及同一行的按钮核对任务。名称来自 OCR，未列出或未知均请人工复核。不会判断档位到账、整页完成或重置时间。
-6. 要汇总多页，运行「日常巡检（手动翻页）」。默认 60 秒，可设 10 至 180 秒。保持同一账号，按需手动切换页面，每页等到「已确认」出现页名。连续两次读数一致才收录，地产倒计时允许变化。每页只保留最近稳定视图，同页滚动不会累加。换账号或跨日请重新运行。
-7. 从「日志」查看运行情况。首次启动不注册全局热键，按需在框架设置中选择。更换客户端、调整窗口尺寸后请退出助手重新连接。TapTap 启动入口位于等待游戏窗口的对话框。
+在左侧「创意工坊」按名称、作者、标签或分享码查找插件。随包示例可以离线安装。登录后可收藏、订阅和评分。点「分享作品」前往[工坊网站](https://ok-sp-workshop.3131763179.workers.dev/)投稿，点「管理已安装」可从 ZIP 或 GitHub 导入、检查更新或删除插件。
 
-自动地产只使用 WGC。未获取画面时请检查客户端是否可见、权限级别和窗口比例。不要关闭系统或游戏保护功能。
+**插件会以助手的权限执行 Python 代码，请只安装可信来源。** 安装前请查看作者、版本和源码，按提示确认。更新或删除后按提示重启。详见[安装与投稿说明](docs/workshop.md)。
 
-## 从源码启动
+## 反馈与开发
 
-使用 Windows x64、CPython 3.12 x64，源码目录也应使用英文路径。在项目根目录运行以下 PowerShell 命令。
+问题可以发到 [Issues](https://github.com/Xicheng-Z/ok-sp/issues)。
 
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r requirements.txt
-.\.venv\Scripts\python.exe main.py
-```
+[开发约定](AGENTS.md) · [测试记录](TEST-RESULT.txt) · [依赖清单](DEPENDENCIES.md)
 
-诊断其他已授权窗口时可设置 `OK_SP_GAME_EXE`，配合 `OK_SP_WINDOW_CLASS` 和 `OK_SP_WINDOW_TITLE` 限定窗口。此路径仅开放只读任务。移除进程名变量即可恢复自动绑定。源码运行 `python main.py --tools` 可进入本地工具。
+## ❤️ 致谢
 
-## 工程与测试
+### 贡献者
 
-- `main.py` 和 `src/config.py` 延续 v0.0.1 入口，改用 [ok-script 3.0.26](https://pypi.org/project/ok-script/3.0.26/)。截至 2026-12-13，PyPI 稳定版为 3.0.26，3.0.27b2 属于预发布版本。参考[官方模板](https://github.com/ok-oldking/ok-script-app)的 Qt 与 OpenVINO 配置，按本工程需要精简 ADB 依赖。
-- `src/windows.py` 负责自动绑定，仅在自动任务运行时创建有窗口校验的键鼠实例。窗口查询使用 Windows 窗口与进程元数据，在本应用进程内替换 3.0.26 的窗口元数据查询函数，省略上游的命令行查询。升级框架时需复核这处接口。
-- `src/tasks/` 使用 BaseTask、原生参数、调度、日志、截图和 OCR。布局参考 [ok-ap](https://github.com/ok-oldking/ok-ap) 的原生 Qt 任务页。结果窗通过 `src/preview.py` 复用 OK 的 ScreenshotView。
-- OK 原生模板位于 `assets/templates/`，清单见 [templates.sha256](assets/templates.sha256)。只发布清单内获准分发的裁图。其他个人模板和原图不要提交。
-- `i18n/zh_CN/LC_MESSAGES/` 提供 gettext 目录。新增语言时按区域名扩展并用 polib 编译对应 .po 文件。当前自有文案以简体中文为主。
-- 使用 `py -3.12 -m unittest discover -s tests -v` 运行离线单测。实测范围见 [测试记录](TEST-RESULT.txt)。
+<p>
+  <a href="https://github.com/Xicheng-Z"><img src="https://avatars.githubusercontent.com/u/187289357?v=4&amp;s=104" width="52" height="52" alt="@Xicheng-Z" title="Xicheng-Z"></a>
+  <a href="https://github.com/yyan160"><img src="https://avatars.githubusercontent.com/u/22333122?v=4&amp;s=104" width="52" height="52" alt="@yyan160" title="yyan160"></a>
+  <a href="https://github.com/kizensetsu-netizen"><img src="https://avatars.githubusercontent.com/u/364497987?v=4&amp;s=104" width="52" height="52" alt="@kizensetsu-netizen" title="kizensetsu-netizen"></a>
+  <a href="https://github.com/LevelDownRefine"><img src="https://avatars.githubusercontent.com/u/83861062?v=4&amp;s=104" width="52" height="52" alt="@LevelDownRefine" title="LevelDownRefine"></a>
+  <a href="https://github.com/jie200598"><img src="https://avatars.githubusercontent.com/u/247167009?v=4&amp;s=104" width="52" height="52" alt="@jie200598" title="jie200598"></a>
+  <a href="https://github.com/Tofu-22"><img src="https://avatars.githubusercontent.com/u/57919677?v=4&amp;s=104" width="52" height="52" alt="@Tofu-22" title="Tofu-22"></a>
+  <a href="https://github.com/xuan06zyx"><img src="https://avatars.githubusercontent.com/u/126635659?v=4&amp;s=104" width="52" height="52" alt="@xuan06zyx" title="xuan06zyx"></a>
+  <a href="https://github.com/MAXture0716"><img src="https://avatars.githubusercontent.com/u/336318350?v=4&amp;s=104" width="52" height="52" alt="@MAXture0716" title="MAXture0716"></a>
+  <a href="https://github.com/2-07665"><img src="https://avatars.githubusercontent.com/u/239072401?v=4&amp;s=104" width="52" height="52" alt="@2-07665" title="2-07665"></a>
+  <a href="https://github.com/HouV001"><img src="https://avatars.githubusercontent.com/u/127182387?v=4&amp;s=104" width="52" height="52" alt="@HouV001" title="HouV001"></a>
+  <a href="https://github.com/MirrorChyanDesu"><img src="https://avatars.githubusercontent.com/u/277286474?v=4&amp;s=104" width="52" height="52" alt="@MirrorChyanDesu" title="MirrorChyanDesu"></a>
+</p>
 
-## 打包与更新
+感谢每一位提交代码、补充文档、参与实测和反馈问题的朋友。[查看全部贡献记录](https://github.com/Xicheng-Z/ok-sp/graphs/contributors)
 
-- GitHub Actions 使用 [PyAppify](https://github.com/ok-oldking/pyappify-action) 构建原生 EXE 和更新包。本地构建需要 Windows x64、Node.js、Rust 及 PyAppify 要求的构建环境。
-- 通过「关于」检查 GitHub 更新。v0.0.17 已实测版本查询，尚未实测跨版本升级。旧版升级后若未出现 EXE，请解压新版完整包。切换目录前请先核对所有待确认的领取记录。
-- 从 v0.0.31 起，HTTP 更新安装版和便携版可在「关于」页选择 Mirror 酱或 GitHub 更新。图形启动器安装版继续通过 PyAppify 管理 Git 版本。
-## 隐私与使用风险
+### 特别感谢
 
-本项目任务只分析窗口像素，不读取游戏内存，不注入进程，不修改网络封包，不绕过反作弊。窗口绑定需要系统提供的窗口与进程元数据。框架具备通用调试、通知与扩展能力，勿开启不需要的远程控制、第三方插件、脚本或外发通知。
+- [ok-oldking/ok-script](https://github.com/ok-oldking/ok-script) 提供任务调度、窗口捕获、画面识别和键鼠操作框架。
+- [Gloaming02/silverpalace-auto](https://github.com/Gloaming02/silverpalace-auto) 提供红藤秘弈的策略、识别和自动挑战流程，以及部分咖啡工坊逻辑。详见[移植说明](docs/silverpalace-auto.md)和[上游 MIT 许可证](licenses/silverpalace-auto-MIT.txt)。
 
-识别在本机完成。OCR 任务记录文字块数量，日常检查记录页面和识别依据。框架日志和配置仍可能包含窗口标题、程序路径等信息，诊断页、异常处理和手动保存也可能写入截图。检查 `configs/`、`logs/`、`screenshots/` 和 `cache/`，分享前先清理个人信息。启动异常可查看 `logs/startup.log`。
+### 第三方项目
 
-本项目与游戏开发商、发行商及上游项目无官方关联。截图识别也可能受到游戏规则限制，存在账号处罚、误识别和隐私风险。请自行核实授权和适用规则，不能确认允许时请勿用于游戏。项目不保证兼容性或账号安全。
+- [PyAppify](https://github.com/ok-oldking/pyappify) 用于 Windows 打包、启动和更新。
+- [OpenCV](https://opencv.org/) 用于图像处理与模板匹配。
+- [onnxocr-ppocrv6](https://pypi.org/project/onnxocr-ppocrv6/) 提供本地文字识别模型。
 
-详见[版权与第三方声明](THIRD_PARTY.md)及[依赖清单](DEPENDENCIES.md)。
+## 📄 许可证
+
+本项目自有且有权授权的代码采用 [AGPL-3.0](LICENSE) 许可证开源。第三方代码、依赖和游戏素材不因本项目的许可而改变授权范围，详见[版权与第三方声明](THIRD_PARTY.md)。

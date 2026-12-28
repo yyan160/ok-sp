@@ -302,7 +302,7 @@ class SigninRewardTests(unittest.TestCase):
         self.assertEqual(observation.items[0].value, 'completed')
         self.assertIn('动作 8', report.summary())
 
-    def test_unified_task_registers_signin_not_placeholder(self):
+    def test_daily_excludes_signin_even_with_legacy_switch(self):
         import src
         class Base:
             def __init__(self):
@@ -310,6 +310,8 @@ class SigninRewardTests(unittest.TestCase):
                 self.exit_after_task = False
                 self.executor = SimpleNamespace(check_enabled=Mock(), exit_event=Mock(is_set=Mock(return_value=False)))
             def log_warning(self, *_, **__):
+                pass
+            def info_set(self, *_):  # OK BaseTask 自带信息栏写入
                 pass
         ok, kit, errors = (ModuleType(name) for name in
                            ('ok', 'ok.ui.qt.kit', 'ok.task.exceptions'))
@@ -320,15 +322,17 @@ class SigninRewardTests(unittest.TestCase):
         kit.icon = lambda name: name
         with patch.dict(sys.modules, {'ok': ok, 'ok.ui.qt.kit': kit,
                                       'ok.task.exceptions': errors}):
+            sys.modules.pop('src.tasks.BaseSPTask', None)
             file = Path(src.__file__).parent / 'tasks' / 'DailyUnifiedTask.py'
             spec = importlib.util.spec_from_file_location('test_daily_unified_signin', file)
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
         task = module.DailyUnifiedTask()
-        modules = task.build_modules()
-        signin = [m for m in modules if getattr(m, 'module_id', '') == 'signin']
-        self.assertEqual(len(signin), 1)
-        self.assertIsInstance(signin[0], SignInModule)
+        self.assertNotIn('活动签到', task.default_config)
+        for config in (task.default_config, {**task.default_config, '活动签到': True}):
+            task.config = config
+            self.assertEqual([m.module_id for m in task.build_modules()],
+                             ['estate', 'estate_assist', 'mail', 'reputation', 'achievement', 'gift', 'roam', 'detective'])
 
     def test_missing_mail_anchor_still_classifies_signin(self):
         profile = Profile(

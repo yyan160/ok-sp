@@ -58,10 +58,10 @@ class VineTests(unittest.TestCase):
         self.assertNotIn('click', read('结算', '红藤尽头'))
 
     def test_success_with_multiple_rewards_never_uses_default_quantity(self):
-        with patch.object(vine, '_text', side_effect=['竞秘成功','15/15','领取奖励']):
+        with patch.object(vine, '_text', side_effect=['竞秘成功','15/15','领取奖励','消耗:75']):
             state = vine._result(None, None, lambda *a,**kw: None)
         self.assertEqual(state['page'], 'stuck')
-        self.assertIn('15 份', state['label'])
+        self.assertIn('已选 15/15 份、标价 75 点', state['label'])
         self.assertNotIn('click', state)
 
     def test_ninth_card_can_complete_best_hand_without_selecting_more_than_five(self):
@@ -69,9 +69,9 @@ class VineTests(unittest.TestCase):
         action, chosen, kind, points = vine.choose(cards, 0, 1)
         self.assertEqual((action, chosen, kind), ('play', (0,1,2,3,8), '族中秘闻'))
         self.assertEqual(points, 1510)
-        for size in (7, 10):
+        for size in (7, 12):
             with self.assertRaises(ValueError):
-                vine.choose((cards+['2B'])[:size], 1, 1)
+                vine.choose((cards+['2B', '3B', '4Y'])[:size], 1, 1)
         action, chosen, _, _ = vine.choose(cards, 3, 4, 5000)
         self.assertLessEqual(len(chosen), 5)
         self.assertTrue(all(0 <= i < 9 for i in chosen))
@@ -89,7 +89,7 @@ class VineTests(unittest.TestCase):
         self.assertEqual(cards, tuple(n+'G' for n in 'akqjt9876'))
         self.assertEqual(raised, ())
         self.assertEqual([box[0]+33 for box in regions], [534+98*i for i in range(9)])
-        self.assertIsNone(vine.read_hand(frame, hit, 10))
+        self.assertIsNone(vine.read_hand(frame, hit, 12))
         self.assertIsNone(vine.read_hand(frame, _hit(expected[:-1]+('??',)), 9))
 
     def test_nine_card_player_requires_visible_count_and_maps_selection(self):
@@ -105,7 +105,7 @@ class VineTests(unittest.TestCase):
             self.assertEqual(view['click'], (569,965))
             self.assertEqual(view['hand_size'], 9)
             self.assertEqual(read.call_args.args[2], 9)
-        with patch.object(vine, '_text', return_value='10/10'), patch.object(vine, 'read_hand') as read:
+        with patch.object(vine, '_text', return_value='10/11'), patch.object(vine, 'read_hand') as read:
             self.assertNotIn('click', vine.Player().step(frame,None,hit))
             read.assert_not_called()
 
@@ -154,6 +154,30 @@ class VineTests(unittest.TestCase):
         markers.remove('p1_clear')
         self.assertNotIn('click', read())
 
+    def test_last_play_clear_one_relaxes_on_reread_pass_only(self):
+        markers = {'size', 'order', 'discard', 'play_off', 'd0'}
+        cards = tuple('aB qR qB 8Y 8B 6Y 5Y 2Y'.split())
+        frame = type('Frame', (), {'shape': (1080, 1920, 3)})()
+
+        def hit(name, *region, **kw):
+            key = name.removeprefix('vine_')
+            if key == 'p1_clear':
+                return (1, 1) if kw['threshold'] <= .83 else None
+            return (1, 1) if key in markers else None
+
+        def read(read_pass):
+            player = vine.Player()
+            player.read_pass = read_pass
+            with patch.object(vine, 'read_hand', return_value=(cards, ())):
+                return player.step(frame, None, hit)
+
+        self.assertEqual(read(0), {'page': 'unknown', 'reason': '出牌或弃牌剩余次数未读全'})
+        state = read(1)
+        self.assertEqual((state['page'], state['discards'], state['plays'], state['action']),
+                         ('hand', 0, 1, 'play'))
+        markers.add('p2')
+        self.assertEqual(read(1), {'page': 'unknown', 'reason': '出牌或弃牌剩余次数未读全'})
+
     def test_challenge_rejects_moving_and_pressed_states(self):
         import numpy as np
         frame = np.zeros((1080,1920,3), np.uint8)
@@ -165,6 +189,21 @@ class VineTests(unittest.TestCase):
         self.assertEqual(read()['click'],(1681,940))
         markers['vine_challenge']=(1681,942)
         self.assertNotIn('click',read())
+
+    def test_challenge_pressed_state_after_click_is_rejected_on_the_same_player(self):
+        import numpy as np
+        frame = np.full((1080,1920,3), 210, np.uint8)
+        markers = {'vine_title':(158,65), 'vine_rose':(375,391), 'vine_challenge':(1681,940)}
+        player = vine.Player()
+        def read():
+            return player.step(frame,None,lambda key,*a,**kw:markers.get(key))
+        state = read()
+        self.assertEqual(state['click'],(1681,940))
+        player.after_click(state)
+        # 同一个 Player 连续读到按下状（偏 2 px）：点过挑战后不接受偏移命中。
+        markers['vine_challenge']=(1681,942)
+        for _ in range(4):
+            self.assertNotIn('click',read())
 
     def test_stage_actions_require_distinct_layouts(self):
         class Frame:
@@ -257,7 +296,7 @@ class VineTests(unittest.TestCase):
         self.assertEqual(vine.choose(cards, 4, 4)[:2], ('discard', (0, 5, 6, 7)))
         self.assertEqual(vine.choose(cards, 4, 4, 20)[:2], ('play', (4, 5)))
         self.assertEqual(vine.choose(cards, 0, 4)[0], 'play')
-        for invalid in (cards[:-1], cards[:-1]+cards[:1]):
+        for invalid in (cards[:-1], cards+cards[:4]):
             with self.assertRaises(ValueError):
                 vine.choose(invalid, 1, 1)
 
@@ -317,3 +356,55 @@ class VineTests(unittest.TestCase):
                     self.assertEqual(result['label'], action)
             with patch.object(vine, 'read_hand', return_value=None):
                 self.assertEqual(player.step(frame, None, hit), {'page':'unknown', 'reason':'手牌未读全'})
+
+    def test_button_count_ocr_fallback_checks_brightness_and_conflict(self):
+        from types import SimpleNamespace
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[675:705, 1101:1141] = 200  # 亮按钮 = active
+        fake_task = SimpleNamespace(ocr=lambda **kw: [])
+        player = vine.Player()
+        cards = ('kR', 'qR', 'jG', 'tB', '9Y', '9G', '7Y', '3B')
+
+        def make_hit(*marks, size_edge=False):
+            def hit(name, *region, **kw):
+                short = name.removeprefix('vine_')
+                if short == 'size' and size_edge:
+                    return (1, 1) if kw.get('threshold', .9) <= vine.SIZE_EDGE else None
+                return (1, 1) if short in marks else None
+            return hit
+
+        def fake_text(_f, _t, box):
+            if box == (1120, 653, 1310, 725):
+                return '出牌(3)'
+            if box == (570, 653, 760, 725):
+                return '弃牌(3)'
+            if box[0] == 1496:
+                return '0/150'
+            return ''
+
+        with patch.object(vine, 'read_hand', return_value=(cards, (0, 1, 2, 3, 4))), \
+                patch.object(vine, '_text', side_effect=fake_text), \
+                patch.object(vine, 'read_scores', return_value=(0, 150)):
+            # 正例：play 和 a* 模板未命中，亮按钮 + OCR 出牌(3) 可通过
+            res = player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3'))
+            self.assertEqual(res['page'], 'hand')
+            self.assertEqual(res['plays'], 3)
+            # 反例：亮度不匹配（暗按钮却有抬起牌）
+            frame[675:705, 1101:1141] = 20
+            self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3')),
+                             {'page': 'unknown', 'reason': '出牌按钮未确认'})
+            frame[675:705, 1101:1141] = 200
+            # 反例：反向出牌按钮模板（play_off）命中时拒绝 OCR 兜底
+            self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3', 'play_off')),
+                             {'page': 'unknown', 'reason': '出牌按钮未确认'})
+            # 反例：弃牌数字模板多数字冲突（d2 与 d3 同时命中）时拒绝 OCR 兜底
+            self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd2', 'd3')),
+                             {'page': 'unknown', 'reason': '出牌或弃牌剩余次数未读全'})
+            # 反例：模板读到的出牌次数（a2=2）与 OCR（出牌(3)）矛盾时拒绝
+            self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3', 'a2')),
+                             {'page': 'unknown', 'reason': '出牌或弃牌剩余次数未读全'})
+            # 反例：size 仅在 SIZE_EDGE 边缘阈值命中时（edge=True）不叠加 OCR 兜底
+            with patch.object(vine, 'read_hand', side_effect=lambda _f, _m, n=8: (cards, (0, 1, 2, 3, 4)) if n == 8 else None):
+                self.assertEqual(player.step(frame, fake_task, make_hit('size', 'order', 'discard', 'd3', size_edge=True)),
+                                 {'page': 'unknown', 'reason': '出牌按钮未确认'})

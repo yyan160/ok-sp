@@ -33,6 +33,12 @@ class TrainingNavTest(unittest.TestCase):
         self.run_path([Scene('battle')],False)
         self.assertEqual(self.sent,[])
 
+    def test_locked_menu_skips_before_click(self):
+        from src.daily_flow.modules.training_entry import TrainingSkip
+        with self.assertRaisesRegex(TrainingSkip, '「待办事项」未解锁'):
+            self.run_path([Scene('world'), Scene('menu')])
+        self.assertEqual(self.sent, ['esc'])
+
     def test_not_allowed_from_menu_sends_nothing(self):
         with self.assertRaises(RuntimeError):
             self.run_path([Scene('menu',(559,481))],False)

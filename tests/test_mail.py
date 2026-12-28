@@ -78,7 +78,8 @@ class MailTest(unittest.TestCase):
     def test_roi_offsets_are_restored_and_out_of_crop_boxes_reject(self):
         import numpy as np
         frame = np.zeros((540, 960, 3), dtype=np.uint8)
-        word = SimpleNamespace(name='test', x=3, y=5, width=9, height=8)
+        word = SimpleNamespace(name='test', x=3, y=5, width=9, height=8,
+                               copy=lambda x_offset, y_offset: SimpleNamespace(x=3+x_offset, y=5+y_offset))
         invalid = SimpleNamespace(name='wrong', x=-1, y=5, width=9, height=8)
         result = list(read_mail_crops(frame, lambda _: [word, invalid]))
         self.assertEqual(len(result), 4)

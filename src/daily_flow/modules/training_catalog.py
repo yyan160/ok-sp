@@ -27,7 +27,8 @@ def category(target):
     return next((group for group, names in GROUPS.items() if target in names), None)
 
 
-def list_target(frame, hit, target):
+def list_target(frame, hit, target, read=None):
+    """read(box) 返回 [(文字, x, y)]：其他尺寸的画面缩小后标价笔画对不齐，模板未过线时改为要求正好读到 30；分类名同理。"""
     group = category(target)
     if group not in _TABS or frame is None or frame.shape[:2] != (1080, 1920):
         return None
@@ -37,9 +38,21 @@ def list_target(frame, hit, target):
 
     if not find('heading', 560, 182, 784, 290, .90) or find('notice', 878, 360, 1046, 476):
         return None
+
+    def price30(key, x, y, r, b):
+        point = find(key, x, y, r, b)
+        if point or read is None:
+            return point
+        # 右侧约 60×44 只含数字，不带左边的精力图标。
+        words = read((r-60, (y+b)//2-22, r, (y+b)//2+22))
+        return words[0][1:] if len(words) == 1 and words[0][0] == '30' else None
+
     # 左栏在选择末端分类时整体上移，活动花饰必须和当前分类文字在同一行。
     tab_key, base_y, titles = _TABS[group]
     tab = find(tab_key, 267, base_y-70, 462, base_y+37)
+    if not tab and read is not None:  # 选中后字样描边变化，同样只认完整的分类名
+        names = [w for w in read((267, base_y-70, 462, base_y+37)) if w[0] == group]
+        tab = names[0][1:] if len(names) == 1 else None
     active = find('catalog_active', 244, 280, 303, 830, .82)
     if not tab or not active:
         return None
@@ -55,7 +68,7 @@ def list_target(frame, hit, target):
     if group == '行装整顿':
         x = 673 + 283*index
         if (find(titles[index], x-148, 284, x+19, 365)
-                and find('catalog_gear_price', x+65, 293, x+137, 367)):
+                and price30('catalog_gear_price', x+65, 293, x+137, 367)):
             point = find('gear_go', x-62, 790, x+64, 880, .83)
             if point:
                 return 'list', point
@@ -74,7 +87,7 @@ def list_target(frame, hit, target):
         return None
     point = find('go' if group == '日常筹备' else 'potential_go',
                  x-52, button_y-29, x+53, button_y+29, .83)
-    price = find('catalog_price', x-133, button_y-27, x-53, button_y+27)
+    price = point and price30('catalog_price', x-133, button_y-27, x-53, button_y+27)
     if (point and price and abs(point[1]-price[1]) <= 6
             and 80 <= point[0]-price[0] <= 104
             and (frame[point[1]-9:point[1]+9, x-50:x-28, :3].min(axis=2) > 155).mean() > .75):

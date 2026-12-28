@@ -58,12 +58,12 @@ class RecognitionTests(unittest.TestCase):
                 self.assertEqual(recog.read_hand(frame, _hit(cards, selected), len(cards)),
                                  (cards, selected))
                 self.assertIsNone(recog.read_hand(frame[:-1], _hit(cards, selected), len(cards)))
-        self.assertIsNone(recog.read_hand(frame, _hit(CARDS), 10))
+        self.assertIsNone(recog.read_hand(frame, _hit(CARDS), 12))
         with patch.object(recog, '_templates', return_value=None):
             self.assertIsNone(recog.read_hand(frame, _hit(CARDS), 9))
 
-    def test_unreadable_duplicate_and_excess_selections_fail_closed(self):
-        for cards, selected in ((CARDS[:7]+CARDS[:1], ()), (CARDS[:8], tuple(range(6))),
+    def test_unreadable_and_excess_selections_fail_closed(self):
+        for cards, selected in ((CARDS[:8], tuple(range(6))),
                                 ((MASKED,)*4+CARDS[4:8], ())):
             self.assertIsNone(recog.read_hand(_frame(cards, selected), _hit(cards, selected)))
         cards = CARDS[:8]

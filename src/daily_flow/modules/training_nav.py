@@ -1,12 +1,14 @@
 """只从已确认的大世界、主菜单或漫游页前往历练。"""
-from time import monotonic
+from src.daily_flow.reconnect import monotonic, recoveries
 
+from src.daily_flow.menu import TODO_LOCKED
 from src.daily_flow.modules.pc_ui import read_pc
-from src.daily_flow.modules.reward_ui import HOME, MENU
-from src.daily_flow.modules.training_run import Scene, TrainingSkip, authorized
+from src.daily_flow.modules.reward_types import HOME, MENU
+from src.daily_flow.modules.training_entry import TrainingSkip, authorized
+from src.daily_flow.modules.training_vision import Scene
 
 
-def navigation_scene(frame, task, features, hit):
+def navigation_scene(frame, task, features, hit, bright_key=None):
     if hit('roam', 290, 191, 497, 281, .90):
         point = hit('training_nav_tab', 547, 200, 775, 276, .90)
         if (point and hit('foot', 215, 732, 352, 880, .90)
@@ -14,11 +16,14 @@ def navigation_scene(frame, task, features, hit):
                 and frame[225:255, 540:600, :3].mean() < 55):
             return Scene('roam', point)
         return Scene()
-    if not (hit('menu_anchor',250,255,475,355,.84) or hit('hud_h',310,25,365,88,.84)):
+    if not (hit('menu_anchor',250,255,475,355,.84) or hit('hud_h',310,25,365,88,.84)
+            or bright_key and bright_key()):
         return Scene()
     current = read_pc(frame, task, features, 'roam')
     if current.page == HOME:
         return Scene('world')
+    if current.page == MENU and current.payload == (TODO_LOCKED,):
+        return Scene('menu')
     if current.page == MENU and current.target('roam_entry'):
         return Scene('menu', current.target('roam_entry').point)
     return Scene()
@@ -37,12 +42,19 @@ def prepare(task, native, lease, journal, sample, guard):
         prior = None
         while monotonic() < deadline:
             guard()
+            before = recoveries()
             view = sample()
-            if view == prior and view.page in allowed:
+            if before == recoveries() and view == prior and view.page in allowed:
+                if view.page == 'menu' and view.point is None:
+                    raise TrainingSkip(TODO_LOCKED)
                 return view
             prior = view
             task.sleep(.1)
-        raise TrainingSkip('未确认历练入口或下一页')
+        reason = '未确认历练入口或下一页'
+        if prior and prior.detail:
+            reason += f'（{prior.detail}）'
+            task.info_set('历练导航', reason)
+        raise TrainingSkip(reason)
 
     view = wait({'world','menu','roam','prep','scroll','list','travel','gate_walk','open_prompt','difficulty','enter','battle'})
     from src.daily_flow import battle_mode

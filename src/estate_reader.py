@@ -6,7 +6,8 @@ import cv2
 from ok import Box
 from ok.feature.FeatureSet import TemplateFormatError
 
-from src.estate import View, CITY, ESTATE, HOME, MENU, EMPTY
+from src.estate import View, CITY, ESTATE, HOME, MENU, EMPTY, UNKNOWN
+from src.estate_run import REJECT, TITLE_MISSING, ENTRY_MISSING, MARKER, DIM, INCOME_STATE, CONFLICT, MILESTONE, PLAN, RATE, FRAME
 
 # 名称、参考像素搜索区。模板可选，使用者本机保存。
 CROPS = {
@@ -58,11 +59,18 @@ def numbers(words, left, top, right, bottom):
                    and re.fullmatch(r'\d{1,3}(?:,\d{3})+|\d{1,9}', b.name)])
 
 
+def read_estate(task, frame, threshold):
+    """用调用方的 OK 模板和 OCR 读取一帧，不加载任务类或发出输入。"""
+    return inspect(frame, task.executor.feature_set,
+                   lambda img: task.ocr(frame=img, threshold=threshold),
+                   lambda line: task.executor.ocr_lib('default').ocr(line, det=False)[0])
+
+
 def inspect(frame, features, read, recognize=None, *, hud_only=False):
     image = client(frame)
     boxes, logs, hits = [], [], set()
     if image is None:
-        return View(), boxes, ['请使用完整的 16:9 客户区。']
+        return View(), boxes, ['请使用完整的 16:9 客户区。', REJECT + FRAME]
     try:
         if features and features.check_size(image):
             for key, (label, (x, y, r, b)) in CROPS.items():
@@ -102,6 +110,10 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
             return View(HOME)
         return View()
 
+    def reject(reason):
+        logs.append(REJECT + reason)
+        return View()
+
     def result():
         if hud_only:
             return home()
@@ -110,38 +122,61 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
         if ESTATE not in title and 'sp_estate' not in hits:
             buttons = names(scan(238, 385, 811, 660, 1.4))
             if CITY in title:
-                if ('地产' in buttons or 'estate_city' in hits) and 'estate_menu' not in hits:
+                if 'estate_menu' in hits:
+                    return reject(MARKER)
+                if '地产' in buttons or 'estate_city' in hits:
                     return View(CITY)
-                return View()
-            if (CITY in buttons or 'estate_menu' in hits) and {'待办事项', '背包'} <= buttons:
+                return reject(ENTRY_MISSING)
+            if ((CITY in buttons or 'estate_menu' in hits) and '背包' in buttons
+                    and buttons & {'待办事项', '城中大事'}):
                 return View(MENU)
-            return home()
+            found = home()
+            return found if found.page != UNKNOWN else reject(TITLE_MISSING)
         if CITY in title or hits & {'estate_hud', 'estate_menu', 'estate_city'}:
-            return View()
+            return reject(MARKER)
 
         def bright(x, y, r, b):
             return int((image[y:b, x:r].min(axis=2) > 214).sum())
 
         # 暗场时 OCR 仍能读出底层。收益飞行动画会覆盖原本暗色的进度条。
         if bright(107, 42, 227, 88) < 60 or bright(145, 139, 221, 167) < 20:
-            return View()
+            return reject(DIM)
         labels = [a.name for a in panel if 94 < a.y+a.height/2 < 131]
         if _income_flying(image, '当前可领取' in labels):
-            return View()
+            return reject(DIM)
         timers = [m.groups() for t in labels if (m := re.fullmatch(r'(\d{1,2}):([0-5]\d)后可领取收益', t))]
         ready = '当前可领取' in labels or 'sp_income_ready' in hits
         if len(timers) > 1 or (ready and any('后可' in s or ':' in s for s in labels)):
-            return View()
+            return reject(CONFLICT)
         cd = int(timers[0][0])*60 + int(timers[0][1]) if timers else None
         if not ready and cd is None:
-            return View()
+            return reject(INCOME_STATE)
         side = scan(22, 246, 482, 512, 1.65)
         plan = scan(810, 10, 1120, 215)
-        if ('里程碑' not in names(side) and 'estate_milestone' not in hits) or (
-                '计划阶段' not in names(plan) and 'estate_plan' not in hits):
-            return View()
+        if '里程碑' not in names(side) and 'estate_milestone' not in hits:
+            return reject(MILESTONE)
+        if '计划阶段' not in names(plan) and 'estate_plan' not in hits:
+            return reject(PLAN)
+
+        def recognize_line(x, y, r, b):
+            line = cv2.copyMakeBorder(image[y:b, x:r], 5, 5, 10, 10, cv2.BORDER_REPLICATE)
+            line = cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+            return recognize(line)
         wallet = scan(1420, 25, 1740, 110, 2.5)
-        balance = tuple(numbers(wallet, x, 39, r, 82) for x, r in [(1460, 1587), (1612, 1735)])
+        balance = []
+        for (x, r), (ix, ir) in [((1460, 1587), (1485, 1580)), ((1612, 1735), (1612, 1735))]:
+            value = numbers(wallet, x, 39, r, 82)
+            if value is None:
+                value = numbers(scan(ix, 39, ir, 82, 3, True), ix, 39, ir, 82)
+            if value is None and recognize and bright(ix, 42, ir, 80) > 20:
+                rows = recognize_line(ix, 39, ir, 82)
+                if len(rows) == 1 and rows[0][1] >= .93:
+                    text = ''.join(normalize('NFKC', rows[0][0]).split())
+                    if re.fullmatch(r'\d{1,3}(?:,\d{3})+|\d{1,9}', text):
+                        boxes.append(Box(ix, 39, ir-ix, 43, rows[0][1], text))
+                        value = int(text.replace(',', ''))
+            balance.append(value)
+        balance = tuple(balance)
         amounts, rates = [], []
         for x, r in [(78, 230), (300, 437)]:
             value = numbers(panel, x, 135, r, 171)
@@ -151,9 +186,7 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
             # 保留前导位，绝不按冷却状态或空白区域补零。
             if (value is None and recognize and bright(x, 138, r, 168) > 20
                     and bright(x, 138, r-35, 168) < 12):
-                line = cv2.copyMakeBorder(image[133:170, x:r], 5, 5, 10, 10, cv2.BORDER_REPLICATE)
-                line = cv2.resize(line, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-                rows = recognize(line)
+                rows = recognize_line(x, 133, r, 170)
                 if len(rows) == 1 and rows[0][0] == '0' and rows[0][1] >= .93:
                     boxes.append(Box(x, 133, r-x, 37, rows[0][1], '0'))
                     value = 0
@@ -164,12 +197,12 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
         claim = None
         preview = unique([a for a in side if a.name == '可获得奖励'])
         if not preview and not any(a.y > 286 for a in side):
-            return View()  # 里程碑面板正在重排
+            return reject(MILESTONE)  # 里程碑面板正在重排
         if preview:
-            y = round(preview.y + preview.height/2)
+            x, y = preview.center()
             rewards = tuple(numbers(side, x, y+26, r, y+66) for x, r in [(183, 296), (319, 453)])
             # 只检查里程碑预览旁的红点和本行金色高亮。顶部计划阶段有自己的红点。
-            if 350 < y < 460 and 90 < preview.x+preview.width/2 < 155:
+            if 350 < y < 460 and 90 < x < 155:
                 patch = image[y-15:y+15, 177:221]
                 dots = cv2.countNonZero(cv2.inRange(patch, (0, 0, 175), (100, 110, 255)))
                 band = image[y+14:y+31, 78:335].astype('int16')
@@ -181,8 +214,18 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
         dot = image[51:89, 964:1008]
         red = int(((dot[:, :, 2] > 190) & (dot[:, :, 1] < 90) & (dot[:, :, 0] < 95)).sum()) > 40
         if cd is not None and None in rates:
-            return View()  # 飞行图标仍可能遮挡速率
+            return reject(RATE)  # 飞行图标仍可能遮挡速率
+        stage = numbers(plan, 918, 40, 1000, 120)
+        if stage is None:
+            stage = numbers(scan(918, 40, 1000, 120, 3, True), 918, 40, 1000, 120)
+        if stage is None and recognize and bright(930, 45, 990, 115) > 20:
+            rows = recognize_line(930, 45, 990, 115)
+            if len(rows) == 1 and rows[0][1] >= .93:
+                text = ''.join(normalize('NFKC', rows[0][0]).split())
+                if re.fullmatch(r'\d{1,2}', text):
+                    boxes.append(Box(930, 45, 60, 70, rows[0][1], text))
+                    stage = int(text)
         return View(ESTATE, tuple(amounts), tuple(rates), balance, ready, cd, rewards,
-                    numbers(plan, 918, 40, 1000, 120), red, claim)
+                    stage, red, claim)
 
     return result(), boxes, logs

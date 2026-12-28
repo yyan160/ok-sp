@@ -1,0 +1,267 @@
+{
+ "after_fight": {
+  "signals": {
+   "lock_marker": {
+    "marker_itself": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 104,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 104,
+     "unusable": 0
+    },
+    "reward_negative": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 39,
+     "unusable": 0
+    }
+   },
+   "plain_dot": {
+    "marker_itself": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 104,
+     "correct_absent": 0,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 104,
+     "correct_absent": 0,
+     "unusable": 0
+    },
+    "reward_negative": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 39,
+     "correct_absent": 0,
+     "unusable": 0
+    }
+   },
+   "boss_bar": {
+    "enemy_seen": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 104,
+     "unusable": 0
+    },
+    "reward_negative": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 39,
+     "unusable": 0
+    }
+   },
+   "hp_drop": {
+    "hit_landed": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 0,
+     "unusable": 104
+    },
+    "reward_negative": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 0,
+     "unusable": 39
+    }
+   },
+   "gauge_rise": {
+    "hit_landed": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 0,
+     "unusable": 104
+    },
+    "reward_negative": {
+     "hits": 0,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 0,
+     "unusable": 39
+    }
+   }
+  },
+  "lock_marker_direction": {
+   "correct": 0,
+   "wrong": 0,
+   "by_side": {}
+  }
+ },
+ "check": {
+  "signals": {
+   "lock_marker": {
+    "marker_itself": {
+     "hits": 38,
+     "misses": 1,
+     "false_hits": 0,
+     "correct_absent": 4,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 37,
+     "misses": 3,
+     "false_hits": 0,
+     "correct_absent": 3,
+     "unusable": 0
+    }
+   },
+   "plain_dot": {
+    "marker_itself": {
+     "hits": 1,
+     "misses": 0,
+     "false_hits": 37,
+     "correct_absent": 5,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 2,
+     "misses": 38,
+     "false_hits": 1,
+     "correct_absent": 2,
+     "unusable": 0
+    }
+   },
+   "boss_bar": {
+    "enemy_seen": {
+     "hits": 40,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 3,
+     "unusable": 0
+    }
+   },
+   "hp_drop": {
+    "hit_landed": {
+     "hits": 7,
+     "misses": 2,
+     "false_hits": 1,
+     "correct_absent": 14,
+     "unusable": 15
+    }
+   },
+   "gauge_rise": {
+    "hit_landed": {
+     "hits": 4,
+     "misses": 1,
+     "false_hits": 4,
+     "correct_absent": 13,
+     "unusable": 17
+    }
+   }
+  },
+  "lock_marker_direction": {
+   "correct": 37,
+   "wrong": 0,
+   "by_side": {
+    "left": [
+     3,
+     3
+    ],
+    "front": [
+     25,
+     25
+    ],
+    "right": [
+     9,
+     9
+    ]
+   }
+  }
+ },
+ "tune": {
+  "signals": {
+   "lock_marker": {
+    "marker_itself": {
+     "hits": 37,
+     "misses": 2,
+     "false_hits": 0,
+     "correct_absent": 4,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 36,
+     "misses": 3,
+     "false_hits": 0,
+     "correct_absent": 3,
+     "unusable": 0
+    }
+   },
+   "plain_dot": {
+    "marker_itself": {
+     "hits": 1,
+     "misses": 0,
+     "false_hits": 39,
+     "correct_absent": 3,
+     "unusable": 0
+    },
+    "enemy_seen": {
+     "hits": 3,
+     "misses": 36,
+     "false_hits": 1,
+     "correct_absent": 2,
+     "unusable": 0
+    }
+   },
+   "boss_bar": {
+    "enemy_seen": {
+     "hits": 39,
+     "misses": 0,
+     "false_hits": 0,
+     "correct_absent": 3,
+     "unusable": 0
+    }
+   },
+   "hp_drop": {
+    "hit_landed": {
+     "hits": 10,
+     "misses": 1,
+     "false_hits": 0,
+     "correct_absent": 15,
+     "unusable": 13
+    }
+   },
+   "gauge_rise": {
+    "hit_landed": {
+     "hits": 5,
+     "misses": 0,
+     "false_hits": 2,
+     "correct_absent": 14,
+     "unusable": 18
+    }
+   }
+  },
+  "lock_marker_direction": {
+   "correct": 36,
+   "wrong": 0,
+   "by_side": {
+    "left": [
+     4,
+     4
+    ],
+    "front": [
+     24,
+     24
+    ],
+    "right": [
+     8,
+     8
+    ]
+   }
+  }
+ }
+}

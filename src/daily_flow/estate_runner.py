@@ -1,12 +1,13 @@
 """从 AutoEstateTask 提取的共享地产执行循环，不改变 EstateRun 的判定规则。"""
 from dataclasses import dataclass, replace
-from time import monotonic
 from typing import Any, Callable, Iterable
 
+from src.daily_flow import reconnect
+from src.daily_flow.reconnect import monotonic
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import ActionPlan
-from src.estate import ESTATE, pair
-from src.estate_run import BONUS, ESC, INCOME, button
+from src.estate import ESTATE, amount_stable, pair
+from src.estate_run import BONUS, ESC, INCOME, PARTIAL, button
 
 
 @dataclass
@@ -38,7 +39,20 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                      allowed_actions: Iterable[str] | None = None,
                      error_types: tuple[type[BaseException], ...] = (RuntimeError, OSError)) -> EstateCycleResult:
     allowed = None if allowed_actions is None else frozenset(allowed_actions)
+    observe = getattr(flow, 'observe', None)
+    read_page = next_image
+
+    def next_image():
+        # 一键日常与独立入口共用：记下本帧拒绝分类，标题已确认但读数不全时换成 PARTIAL（#90）。
+        before = reconnect.recoveries()
+        view, boxes, logs = read_page()
+        if before != reconnect.recoveries():
+            flow.session.last = None
+        return (observe(view, logs) if callable(observe) else view), boxes, logs
+
     action_count = verified_actions = mutating_dispatched = action_seq = 0
+    if live:
+        driver.journal = gateway.journal
     locked_actions: list[str] = []
     error = ''
     try:
@@ -50,7 +64,11 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
             view, boxes, _ = next_image()
             check_task_runtime(task)
             task.info_set('识别页面', view.page)
-            if view.page == ESTATE:
+            if view == PARTIAL:
+                # 已确认地产页但读数不全（#79），不显示 '? / ?' 或 None。
+                for name in ('普通收益', '余额', '里程碑可领', '冷却秒数'):
+                    task.info_set(name, '读数不全')
+            elif view.page == ESTATE:
                 task.info_set('普通收益', pair(view.amount))
                 task.info_set('余额', pair(view.balance))
                 task.info_set('里程碑可领', str(view.milestone_ready))
@@ -61,7 +79,8 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                 tick_view = replace(view, milestone_ready=False)
             pending = flow.pending
             notes_before = len(flow.notes)
-            action = flow.tick(tick_view, monotonic())
+            view_now, view_wall = monotonic(), reconnect.wall_time()
+            action = flow.tick(tick_view, view_now, real_now=view_wall)
             if locked_milestone:
                 if BONUS not in locked_actions:
                     locked_actions.append(BONUS)
@@ -72,7 +91,10 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
             if pending and pending != flow.pending:
                 driver.confirmed(pending)
                 verified_actions += 1
-                task.info_set('到账核验', pending)
+                if pending == INCOME and getattr(flow, 'income_status_only', False):
+                    task.info_set('普通收益', '已进入冷却')
+                else:
+                    task.info_set('到账核验', pending)
             if action:
                 if allowed is not None and action not in allowed:
                     raise RuntimeError(f'操作 {action} 未纳入统一入口证据范围，未发送。')
@@ -83,8 +105,12 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                 def observe_fresh() -> tuple[Any, Any]:
                     if live:
                         current, fresh, _ = next_image()
+                        checked = getattr(flow, 'checked', None)
+                        if callable(checked):
+                            # 复读帧被拒会中止本轮，tick 不再运行；先记下它的分类再判断。
+                            checked(current, monotonic())
                         if monotonic() > flow.deadline:
-                            raise RuntimeError('点击前页面或目标变化，本次未点击。')
+                            raise RuntimeError('点击前复读超时（超过本步时限），本次未发送。')
                         if action == ESC:
                             if current.page != view.page:
                                 raise RuntimeError('返回前页面变化，本次未发送。')
@@ -94,11 +120,16 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                                     and view.stage is not None and current.stage == view.stage
                                     and current.milestone_ready == view.milestone_ready):
                                 raise RuntimeError('点击前地产状态已变化，本次未点击。')
-                        elif (current != view and not (
-                                action == BONUS and current.cooldown is not None
-                                and view.cooldown is not None and 0 < current.cooldown <= view.cooldown
-                                and view.cooldown-current.cooldown <= 3
-                                and replace(current, cooldown=view.cooldown) == view)):
+                        elif action == BONUS:
+                            fresh_elapsed = max(0.0, monotonic() - view_now, reconnect.wall_time() - view_wall)
+                            cd_ok = ((view.cooldown is None and current.cooldown is None)
+                                     or (view.cooldown is not None and current.cooldown is not None
+                                         and 0 < current.cooldown <= view.cooldown
+                                         and view.cooldown - current.cooldown <= max(3.0, fresh_elapsed + 1.5)))
+                            if not (replace(current, amount=view.amount, cooldown=view.cooldown) == view
+                                    and cd_ok and amount_stable(view, current, fresh_elapsed)):
+                                raise RuntimeError('点击前页面或目标变化，本次未点击。')
+                        elif current != view:
                             raise RuntimeError('点击前页面或目标变化，本次未点击。')
                         return current, fresh
                     return view, boxes
@@ -119,6 +150,10 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                 )
                 gateway.dispatch(plan, lease, driver=driver, observe_fresh=observe_fresh,
                                  target_ok=target_ok, driver_managed_pending=True)
+                # 驱动已发送：入页计时从这里开始，发送前复读和前台核对不占用等待时间（#90）。
+                dispatched = getattr(flow, 'dispatched', None)
+                if callable(dispatched):
+                    dispatched(action, monotonic(), real_now=reconnect.wall_time())
                 action_count += 1
                 if mutating:
                     mutating_dispatched += 1

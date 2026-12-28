@@ -1,66 +1,15 @@
 """只解释当前一帧。公测与旧版布局证据见 docs/launch.md。"""
-from dataclasses import dataclass
 import re
-from unicodedata import normalize
 
-ROAM, TRAIN, ESTATE = '城中漫游', '历练', '城市地产'
+# 保留日常总览原有导入名。单项读取器只依赖观察数据，不反向导入本分派入口。
+from src.daily_observation import (DONE, ESTATE, RATIO, READY, ROAM, STATES, TODO, TRAIN, UNKNOWN,
+                                   Item, Observation, Word, parse_ratio as _ratio, words_from_boxes)
+
 TITLES = {'sp_roam': ROAM, 'sp_training': TRAIN, 'sp_estate': ESTATE}
-UNKNOWN, TODO, READY, DONE = '未知', '未完成', '待领取', '已领取'
-STATES = (READY, TODO, DONE, UNKNOWN)
-RATIO = re.compile(r'(\d{1,4})/(\d{1,4})')
 COLUMNS = (.326, .486, .646, .806)
 TIERS = (20, 40, 60, 80, 100)
 CARD_MARKS = {'sp_claim': '领取', 'sp_claimed': DONE, 'sp_go': '前往', 'sp_ongoing': '进行中'}
 GIFT_MARKS = {'sp_gift_ready': READY, 'sp_gift_done': DONE, 'sp_gift_locked': TODO}
-
-
-@dataclass(frozen=True)
-class Word:
-    text: str
-    x: float
-    y: float
-
-
-@dataclass(frozen=True)
-class Item:
-    name: str
-    value: str
-    evidence: str
-    state: str = UNKNOWN
-    group: str = '任务'
-
-
-@dataclass(frozen=True)
-class Observation:
-    page: str = UNKNOWN
-    items: tuple[Item, ...] = ()
-    source: str = ''
-    note: str = ''
-
-    def report(self):
-        if self.page == UNKNOWN:
-            return self.note + '页面未知，证据不足或冲突。请核对截图、语言和布局。'
-        counts = '    '.join(f'{s} {sum(i.state == s for i in self.items)}' for s in STATES)
-        lines = [f'日常总览 · {self.page} · {self.source}', counts, self.note]
-        for item in self.items:
-            lines.append(f'[{item.state}] {item.name} · {item.value} · {item.evidence}')
-        lines.append('仅统计列出的项目。未显示的项目未检查，已领取只表示界面标记。')
-        return '\n'.join(filter(None, lines))
-
-
-def words_from_boxes(boxes, width, height):
-    for b in boxes or ():
-        text = ''.join(normalize('NFKC', b.name or '').split())
-        if text:
-            yield Word(text, (b.x + b.width / 2) / width, (b.y + b.height / 2) / height)
-
-
-def _ratio(text):
-    match = RATIO.fullmatch(text)
-    if match:
-        n, total = map(int, match.groups())
-        if 0 <= n <= total and total:
-            return n, total
 
 
 def _cards(words, marks):
@@ -129,7 +78,7 @@ def _list_tasks(words, marks):
         band = [w for w in area if -.022 < row.y-w.y < .094]
         icons = [m for m in marks if -.022 < row.y-m.y < .094]
         bonus = [m[1] for w in band if .635 < w.x < .746 and
-                 (m := re.fullmatch(r'(?:足迹)?\+?(\d{1,3})', w.text))]
+                 (m := re.fullmatch(r'(?:足迹)?(?:-?\+)?(\d{1,3})', w.text))]  # 加号左边的花纹会读成横线
         badge = any(m.text == 'sp_points' and .63 < m.x < .75 for m in icons)
         if not names or (len(bonus) != 1 and not badge):
             continue

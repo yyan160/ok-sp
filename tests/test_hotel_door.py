@@ -1,4 +1,4 @@
-"""旅馆选门导航的核心分支；不发送实际输入。"""
+"""读旅馆房号、难度和选门提示。"""
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -16,14 +16,84 @@ class HotelDoorTest(unittest.TestCase):
         self.task = SimpleNamespace(ocr=Mock(return_value=[]))
         self.enterContext(patch.object(hotel_door, '_read', side_effect=lambda f,t,*b:self.words.get(b,())))
 
-    def marker(self, center, text='战斗'):
-        self.frame[200:220,center-20:center] = 220
-        self.frame[200:220,center:center+20] = (50,50,180)
-        return SimpleNamespace(name=text,x=center-340,y=110,width=40,height=26)
-
-    def test_prompt_without_visible_target_is_not_navigation(self):
+    def test_prompt_needs_its_own_words(self):
         self.assertTrue(hotel_door.room_prompt(self.frame,self.task))
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
+        self.words[(20,280,510,335)] = ('击败全部敌人',)
+        self.assertFalse(hotel_door.room_prompt(self.frame,self.task))
+
+    def test_missing_numerator_needs_consistent_independent_crops(self):
+        self.words[30,108,395,281] = ('进度','/8','980','辉煌岁月层级难度1')
+        self.words[38,108,329,278] = ('6/8','进度','980','辉煌岁月层级难度1')
+        self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+        self.words[40,110,162,217] = ('6/8','进度')
+        self.assertEqual(hotel_door.read_progress(self.frame,self.task),(6,8))
+        for box,words in (((40,110,162,217),('7/8','进度')),
+                          ((30,108,395,281),('进度','/9','辉煌岁月层级难度1')),
+                          ((30,108,395,281),('进度','7/8','6/8','辉煌岁月层级难度1')),
+                          ((30,108,395,281),('击败敌人','/8','辉煌岁月层级难度1'))):
+            with patch.dict(self.words,{box:words}):
+                self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+
+    def test_slash_read_as_one_is_checked_with_a_second_reading(self):
+        """12-27 实机：打完停住的画面里「3/8」一直读成「3」「18」，28 秒没认出一次。换 1.5 倍单独读是对的。"""
+        wide, small, again = (30,108,395,281), (40,110,162,217), []
+        self.enterContext(patch.object(hotel_door, '_read_scaled', side_effect=lambda f,t,area,scale: again.append((area, scale)) or near))
+        self.words[wide] = ('进度','3','18','1058','辉煌岁月层级难度1','钩')
+        self.words[small] = ('进度','3','18')
+        near = [('进度',(0,0)), ('3/8',(0,0))]
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((3,8),None))
+        self.assertEqual(hotel_door.counter(self.frame,self.task), (3,8))
+        self.assertEqual(set(again), {(small, 1.5)})
+        for near in ([('进度',(0,0)), (text,(0,0))] for text in ('3/18', '5/8', '3/6', '318', '8/3', '')):
+            with self.subTest(near[1][0]):  # 两遍差的不只是斜杠，或者还是没读到斜杠
+                self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+                self.assertIsNone(hotel_door.counter(self.frame,self.task))
+        again.clear()
+        self.words[small] = ('进度','4/8')
+        self.assertEqual(hotel_door.counter(self.frame,self.task), (4,8))
+        self.assertEqual(again, [])  # 读得出来就不多读
+
+    def test_words_floating_over_the_corner_do_not_hide_the_number(self):
+        """12-27 实机：商人头上的「补给商店」叠在层级名上；墙上的花纹读成一串字，隔在「进度」和房号中间。"""
+        wide, small = (30,108,395,281), (40,110,162,217)
+        for words in (('进度','4/8','1058','神辉煌罗角层级难度'), ('进度','米米米米','4/8','1058','辉煌岁月层级难度')):
+            with self.subTest(words):
+                self.words.update({wide: words, small: ('进度','4/8')})
+                self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((4,8),None))
+                for alone in (('进度','5/8'), ('进度',), ('4/8',), ()):  # 和整块里的数不一样，或者没读全
+                    self.words[small] = alone
+                    self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
+        self.words.update({wide: ('追踪进度','4/8','悬赏奖励'), small: ('进度','4/8')})  # 不是旅馆的那块字
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), (None,None))
+
+    def test_number_written_in_pieces_outvotes_the_small_reading(self):
+        """整块里的房号拆成两截、又隔着背景字时配不上「进度」。写明的分子或分母和单独读的不一样，就不采信单独读的。"""
+        wide, small, both = (30,108,395,281), (40,110,162,217), ('5/12','6/8')
+        for words, wrong in ((('进度','米米','6','/12'), both), (('进度','米米','6/','/12'), both), (('进度','米米','·6','/12'), both),
+                             (('进度','6','米米','/12'), both), (('进度6','米米','/12'), both),
+                             (('进度','米米','6/'), ('5/12',)), (('进度','6','米米'), ('5/12',)), (('进度','米米','/12'), ('6/8',)),
+                             (('进度',), ('12/6',))):  # 整块里没写明，单独读的分子也不能比分母大
+            for level in ('辉煌岁月层级难度', '神辉煌罗角层级难度'):  # 层级名读得出、被挡住，两条路都要拦
+                self.words[wide] = (*words, '1058', level)
+                for alone, room in (('6/12', (6,12)), *((text, None) for text in wrong)):
+                    with self.subTest((words, level, alone)):
+                        self.words[small] = ('进度', alone)
+                        self.assertEqual(hotel_door.read_progress(self.frame,self.task), room)
+
+    def test_number_read_in_two_pieces_is_put_together(self):
+        """4K 里「6/12」常被拆成「6」和「/12」。五张是同一间房里站着不动时三处各读出来的字，以前都不知道在哪间房。"""
+        end, cut = ('515','摩登时代层级难度'), ('进度','6','/12')
+        for wide, near, alone in ((('进度','6','12'), cut, cut), (cut, cut, cut), (cut, ('进度','6/12'), cut),
+                                  (('进度','6/','/12'), ('进度','6/12'), cut), (cut, ('进度','6/12'), ('进度','6/','/12'))):
+            with self.subTest((wide, near, alone)):
+                self.words.update({(30,108,395,281): (*wide, *end), (38,108,329,278): (*near, *end), (40,110,162,217): alone})
+                self.assertEqual(hotel_door.read_progress(self.frame,self.task),(6,12))
+        # 三处都没读到斜杠、隔着别的数、不是「进度」的数，仍然不算
+        self.words.update({(38,108,329,278): (), (40,110,162,217): ()})
+        for words in (('进度','6','12'), ('进度','515','/12'), ('击败敌人','6','/12'), ('进度','6','515','/12'), (*cut,'7/12')):
+            with self.subTest(words):
+                self.words[30,108,395,281] = (*words, *end)
+                self.assertIsNone(hotel_door.read_progress(self.frame,self.task))
 
     def test_cropped_line_recovers_missing_or_truncated_tier(self):
         for wide in ('辉煌岁月层级难度', '辉煌岁月层级难度I'):
@@ -49,6 +119,34 @@ class HotelDoorTest(unittest.TestCase):
         self.words[(30,240,290,275)] = ('辉煌岁月层级难度III',)
         self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((3,10),'III'))
 
+    def test_scaled_gold_bars_distinguish_two_from_three(self):
+        import cv2
+        from src import resolution
+
+        self.enterContext(patch.object(resolution, '_LAST_SOURCE', [resolution.BASE]))
+        self.frame.fill(30)
+        self.frame[250:264,241:243] = self.frame[250:264,248:250] = (160,222,232)
+        for tier in ('II', 'III'):
+            if tier == 'III':
+                self.frame[250:264,255:257] = (160,222,232)
+            for width in (1280,1920,2560,3840):
+                with self.subTest(width=width, tier=tier):
+                    image = cv2.resize(self.frame, (width,width*9//16), interpolation=cv2.INTER_AREA)
+                    frame = resolution.normalize_frame(image)
+                    self.assertEqual(hotel_door.room_evidence(frame,self.task), ((1,12),tier))
+
+    def test_strokes_on_screen_decide_between_two_and_three(self):
+        """OCR 都读成 III。只有正好两条干净的竖线才改成 II，三条、缺一条或分不清时照旧。"""
+        for name, strokes, back, expected in (
+                ('两条', (241, 248), 30, 'II'), ('整体偏一像素', (242, 249), 30, 'II'), ('三条', (241, 248, 255), 30, 'III'),
+                ('三条缺中间', (241, 255), 30, 'III'), ('一条', (251,), 30, 'III'), ('看不到竖线', (), 30, 'III'),
+                ('背景太亮', (241, 248), 215, 'III')):
+            with self.subTest(name):
+                self.frame[235:280, 200:400] = back
+                for x in strokes:
+                    self.frame[250:264, x:x+2] = (160, 222, 232)
+                self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((1,12),expected))
+
     def test_difficulty_one_needs_two_matching_reads_and_valid_progress(self):
         self.words[(30,108,395,281)] = ('进度1/10', '辉煌岁月层级难度I')
         self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((1,10),None))
@@ -62,108 +160,6 @@ class HotelDoorTest(unittest.TestCase):
         self.words[(30,108,395,281)] = ('进度', '辉煌岁月层级难度I')
         self.assertEqual(hotel_door.room_evidence(self.frame,self.task), (None,None))
 
-    def test_centered_battle_door_advances(self):
-        self.task.ocr.return_value = [self.marker(958)]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('靠近战斗门','w'))
-
-    def tracking_hud(self):
-        self.frame[150:180,60:90:4] = 220
-        self.frame[245:270,60:260:5] = 205
-        self.frame[295:320,80:300:6] = 215
-
-    def test_tracker_requires_same_room_prompt_and_unique_centered_marker(self):
-        self.task.ocr.return_value = [self.marker(958)]
-        self.tracking_hud()
-        track = hotel_door.DoorTrack()
-        action = hotel_door.door_action(self.frame,self.task,track=track)
-        self.assertEqual(track.follow(self.frame), action)
-        for start, end in ((140,185),(240,270),(290,325)):
-            changed = self.frame.copy()
-            changed[start:end,:320] = 0
-            self.assertIsNone(track.follow(changed))
-        moved = self.frame.copy()
-        moved[:,320:] = np.roll(moved[:,320:], 55, axis=1)
-        self.assertIsNone(track.follow(np.maximum(moved, self.frame)))
-        self.assertEqual(track.follow(moved), action)
-        moved[:,320:] = np.roll(moved[:,320:], 60, axis=1)
-        self.assertEqual(track.follow(moved), ('对准战斗门','right_small'))
-        moved[:,320:] = 0
-        self.assertIsNone(track.follow(moved))
-        self.assertEqual(self.task.ocr.call_count,1)
-
-    def test_existing_battle_door_keeps_w_on_small_drift_only(self):
-        self.tracking_hud()
-        self.task.ocr.return_value = [self.marker(1035)]
-        going = ('靠近战斗门', 'w')
-        track = hotel_door.DoorTrack()
-        self.assertEqual(hotel_door.door_action(self.frame, self.task, track=track), going)
-        shifted = self.frame.copy()
-        shifted[:,320:] = np.roll(shifted[:,320:], 28, axis=1)
-        self.assertEqual(track.follow(shifted,walking=True), going)
-        self.assertEqual(track.follow(shifted), ('对准战斗门', 'right_small'))
-        farther = self.frame.copy()
-        farther[:,320:] = np.roll(farther[:,320:], 55, axis=1)
-        self.assertNotEqual(track.follow(farther, walking=True), going)
-        missing = shifted.copy()
-        missing[:,320:] = 0
-        self.assertIsNone(track.follow(missing, walking=True))
-        changed = shifted.copy()
-        changed[:,:320] = 0
-        self.assertIsNone(track.follow(changed, walking=True))
-
-    def test_close_centered_label_can_reacquire_without_recognizing_hook(self):
-        # User's near-door frame: centered label is around normalized Y=112.
-        self.frame[73:95, 977:997] = 220
-        self.frame[73:95, 997:1017] = (50,50,180)
-        word = SimpleNamespace(name='战斗',x=997-320-22,y=112-65,width=44,height=24)
-        hook = SimpleNamespace(**{**vars(word), 'name':'钩索'})
-        self.task.ocr.side_effect = [[], [], [word], [], [], [hook], [], [], [word]]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task),('靠近战斗门','w'))
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
-        self.frame[73:95, 977:1017] = 0
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
-
-    def test_walk_scales_original_text_and_stops_on_hidden_or_duplicate_marker(self):
-        import cv2
-        self.tracking_hud()
-        self.task.ocr.return_value = [self.marker(960)]
-        cv2.putText(self.frame, 'AB', (943,268), cv2.FONT_HERSHEY_SIMPLEX, .65, (255,255,255), 2)
-        track = hotel_door.DoorTrack()
-        action = hotel_door.door_action(self.frame,self.task,track=track)
-        for scale in (1., 1.08, 1.16, 1.24, 1.32, 1.4):
-            fresh = self.frame.copy()
-            fresh[:,320:] = 0
-            text = cv2.resize(self.frame[250:274,937:983], None, fx=scale, fy=scale)
-            start = 960-text.shape[1]//2
-            fresh[250:250+text.shape[0],start:start+text.shape[1]] = text
-            self.assertIsNone(track.follow(fresh,walking=True))
-            fresh[200:220,940:980] = self.frame[200:220,940:980]
-            self.assertEqual(track.follow(fresh,walking=True),action)
-        fresh[:,1000:1070] = fresh[:,925:995]
-        self.assertIsNone(track.follow(fresh,walking=True))
-        self.assertEqual(track.reason, '门标不唯一')
-
-    def test_close_portal_needs_hud_both_sides_and_short_deadline(self):
-        self.tracking_hud()
-        self.frame[181:202,850:1070] = (60,95,126)
-        self.frame[220:320,820:850] = self.frame[220:320,1070:1100] = (20,35,100)
-        track = hotel_door.DoorTrack()
-        track.lock(self.frame,960,200,'战斗门')
-        self.assertIsNone(track.follow(self.frame,walking=True))
-        track.portal = hotel_door._portal(self.frame,960,180)
-        self.assertIsNotNone(track.portal)
-        track.portal_until = 5
-        with patch.object(hotel_door,'monotonic',return_value=4.9):
-            self.assertIsNone(track.follow(self.frame))
-            self.assertEqual(track.follow(self.frame,walking=True),('靠近战斗门','w'))
-            for region in ((220,320,820,850),(180,205,850,1070),(290,325,0,320)):
-                t,b,l,r = region
-                changed = self.frame.copy()
-                changed[t:b,l:r] = 0
-                self.assertIsNone(track.follow(changed,walking=True))
-        with patch.object(hotel_door,'monotonic',return_value=5.1):
-            self.assertIsNone(track.follow(self.frame,walking=True))
-
     def test_split_prompt_requires_exact_text_and_a_remaining_room(self):
         self.words[(20,280,510,335)] = ('选择一扇门', '进入下一房间')
         for total in (9, 12, 17):
@@ -176,136 +172,177 @@ class HotelDoorTest(unittest.TestCase):
     def test_enemy_counter_does_not_replace_missing_room_number(self):
         self.assertIsNone(hotel_door.parse_progress(('进度','击败所有敌人','2/6','辉煌岁月层级难度III')))
         self.assertIsNone(hotel_door.parse_progress(('本周进度','2/6','辉煌岁月层级难度III')))
+        for words, expected in ((('进度','8/12'), (8,12)), (('进度','8/','/12'), (8,12)), (('进度','11','/12'), (11,12)),
+                                ((), None), (('进度','/12'), None), (('C',), None), (('进度','击败所有敌人','0/6'), None)):
+            with patch.object(hotel_door, '_read', return_value=words):
+                self.assertEqual(hotel_door.counter(None, None), expected)
 
-    def test_elite_battle_door_beside_shop_does_not_use_interaction(self):
-        self.task.ocr.return_value = [self.marker(675,'补给商店'),self.marker(1058,'精英战斗')]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('对准战斗门','right_small'))
-        self.task.ocr.return_value = [self.marker(850,'补给商店'), self.marker(960,'F钩索')]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
+    def test_floating_hook_does_not_hide_next_room_prompt(self):
+        prompt = '选择一扇门进入下一房间'
+        self.words[65,284,340,332] = (prompt,)
+        for words in ((prompt,'F钩索'), ('F','钩索',prompt), (prompt+'钩索',)):
+            self.words[20,280,510,335] = words
+            self.assertTrue(hotel_door.room_prompt(self.frame,self.task,progress=(5,8)))
+            self.assertFalse(hotel_door.room_prompt(self.frame,self.task,progress=(8,8)))
+        self.words[20,280,510,335] = ('F钩索',)
+        self.assertFalse(hotel_door.room_prompt(self.frame,self.task,progress=(5,8)))
+        self.words[20,280,510,335] = (prompt,'F钩索')
+        self.words[65,284,340,332] = ('选择一扇门',)
+        self.assertFalse(hotel_door.room_prompt(self.frame,self.task,progress=(5,8)))
 
-    def test_distant_battle_door_relocated_among_hard_door_and_reward(self):
-        # 全宽读数漏掉远处的右门，第二次 OCR 坐标相对于局部裁区。
-        wide = [self.marker(820,'战斗·困难'), self.marker(998,'住宿激励')]
-        target = self.marker(1093)
-        target.x -= 30
-        target.y += 20
-        self.task.ocr.side_effect = [wide, [target]]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('对准战斗门','right_small'))
+    def test_door_name_over_the_prompt_may_spoil_one_short_stretch(self):
+        wide, line = (20,280,510,335), (65,284,340,332)
+        for text, expected in (('选择一扇门进头下一房间',True), ('选择一扇门迸过下一房间',True), ('战斗一扇门进入下一房间',True),
+                               ('选择一扇门进入下一战斗',True), ('选择一扇门战斗下一房间',True), ('选择一扇门进斗一房间',True),
+                               ('战择一扇门进入下一房斗',False), ('选择一扇门',False), ('下一房间',False),
+                               ('与目标交互后开启战斗',False), ('交互后结算本局',False), ('击败所有敌人',False), ('',False)):
+            with self.subTest(text):
+                self.words[wide] = self.words[line] = (text,)
+                self.assertIs(hotel_door.room_prompt(self.frame,self.task,progress=(1,12)),expected)
+        self.words[wide], self.words[line] = ('选择一扇门进头下一房间',), ('与目标交互后开启战斗',)
+        self.assertFalse(hotel_door.room_prompt(self.frame,self.task,progress=(1,12)))
 
-    def test_high_door_left_and_right_reacquire_with_exact_icon(self):
-        self.tracking_hud()
-        for x, side in ((720, 'left_small'), (1200, 'right_small')):
-            with self.subTest(x=x):
-                frame = self.frame.copy()
-                frame[103:128,x-20:x] = 220
-                frame[103:128,x:x+20] = (50,50,180)
-                word = SimpleNamespace(name='战斗',x=x-340,y=133-65,width=40,height=23)
-                self.task.ocr.side_effect = None
-                self.task.ocr.return_value = [word]
-                self.assertEqual(hotel_door.door_action(frame,self.task),('对准战斗门',side))
-                frame[103:128,x-20:x+20] = 0
-                self.assertIsNone(hotel_door.door_action(frame,self.task))
+    def test_supply_name_overlaps_prompt_requires_clean_second_read(self):
+        prompt = '选择一扇门进入下一房间'
+        self.words[(20,280,510,335)] = (prompt,'补给商店')
+        self.assertFalse(hotel_door.room_prompt(self.frame,self.task,progress=(3,8)))
+        self.words[(65,284,340,332)] = (prompt,)
+        self.assertTrue(hotel_door.room_prompt(self.frame,self.task,progress=(3,8)))
 
-    def test_multiple_doors_keep_selected_target_until_room_reset(self):
-        self.tracking_hud()
-        off = self.marker(703)
-        close = self.marker(986)
-        track = hotel_door.DoorTrack()
-        self.task.ocr.return_value = [off, close]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task,track=track),('靠近战斗门','w'))
-        self.assertEqual(track.x,986)
-        self.task.ocr.return_value = [close,off]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task,track=track),('靠近战斗门','w'))
-        self.task.ocr.return_value = [off]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task,track=track))
-        self.assertTrue(track.block_search)
-        self.assertEqual(track.door_stage, "只看到其他门，原锁定门不在局部")
-        self.assertEqual(track.door_counts, (1, 0))
-        self.assertEqual(track.x,986)
-        self.assertEqual(hotel_door.door_action(self.frame,self.task,track=hotel_door.DoorTrack()),
-                         ('对准战斗门','left_small'))
+    def test_isolated_tier_bar_needs_both_titles_and_rejects_extra_strokes(self):
+        self.words[(30,108,395,281)] = ('进度','3/8','辉煌岁月层级难度')
+        self.words[(28,235,410,280)] = self.words[(30,240,290,275)] = ('辉煌岁月层级难度',)
+        self.frame[248:265,251:254] = 212
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((3,8),'I'))
+        self.frame[248:265,260:263] = 212
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((3,8),None))
 
-    def test_two_battle_markers_are_ambiguous(self):
-        self.task.ocr.return_value = [self.marker(840),self.marker(1080)]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
+    def test_event_interaction_requires_matching_objective_key_and_option(self):
+        from src.daily_flow.modules import hotel_special as hs
+        from unittest.mock import patch
+        good = ['与目标交互后进行随机事件','F','开启事件','F开启事件']
+        boxes = (72,287,365,328), (920,540,970,585), (1050,537,1300,590), (870,505,1310,610)
+        for i,wrong in enumerate(['选择一扇门','E','商店','F购买','']):
+            words = good.copy()
+            if wrong:
+                words[i] = wrong
+            with patch.object(hs,'_read',side_effect=lambda f,t,*b,words=dict(zip(boxes,words)): (words[b],)):
+                action = hs.event_target(self.frame,self.task)
+                # 任务不对什么都不做；按键或提示不对，就当提示不在手边，走过去
+                self.assertEqual(action,None if i == 0 else ('走向随机事件','event') if wrong else ('电话开启随机事件','f'))
 
-    def test_supply_door_requires_separate_marker_and_yields_to_battle(self):
-        shop = SimpleNamespace(name='补给商店', x=590, y=110, width=80, height=26)
-        self.frame[209:224,942:960] = (200,120,80)
-        self.frame[225:238,942:960] = 210
-        self.task.ocr.return_value = [shop]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
-        self.frame[211:220,991:1002] = (155,55,120)
-        self.assertEqual(hotel_door.door_action(self.frame,self.task),('靠近补给门','w'))
-        self.task.ocr.return_value = [shop, self.marker(740)]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task),('对准战斗门','left_small'))
+    def test_tier_bar_in_front_of_wall(self):
+        self.frame[248:265,241:288] = 0
+        self.frame[248:265,251:253] = (167,229,241)
+        self.frame[258:265,266] = (180,184,204)
+        self.assertTrue(hotel_door.single_tier_bar(self.frame))
+        self.frame[248:265,266] = (167,229,241)
+        self.assertFalse(hotel_door.single_tier_bar(self.frame))
 
-    def test_warm_wall_is_not_a_red_battle_icon(self):
-        self.task.ocr.return_value = [self.marker(960)]
-        self.frame[200:220,960:980] = (35,90,160)
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
+    def test_tier_one_bar_at_each_window_size(self):
+        """「难度」后面那一竖的位置随窗口大小变，都是实机量的。旁边还有笔画的是 II、III、IV，暗一些也算。"""
+        gold, dim = (152,222,232), (128,178,186)
+        def bar(*columns, color=gold):
+            for x in columns:
+                self.frame[249:264,x:x+2] = color
+        for name, x in (('1080p',251), ('2K',248), ('4K',245)):
+            for bars, color, single in (((x,), gold, True), ((x-3,x+4), gold, False), ((x-7,x,x+6), gold, False),
+                                        ((x-7,x,x+6), dim, False), ((x-3,), dim, False), ((x+4,), dim, False), ((x-7,), dim, False)):
+                with self.subTest(name, bars=bars, color=color):
+                    self.frame[240:270,230:290] = 0
+                    bar(*bars, color=color)
+                    if color == dim:                      # 只有一竖够亮，别的被缩放压暗了
+                        bar(x)
+                    self.assertEqual(hotel_door.single_tier_bar(self.frame), single)
+            with self.subTest(name, tier='IV'):           # 一竖后面紧跟着 V
+                self.frame[240:270,230:290] = 0
+                bar(x-1)
+                for i in range(15):
+                    for left, width in ((x+3+i//2, 3), (x+17-i//2, 1)):
+                        self.frame[249+i,left:left+width] = gold
+                self.assertFalse(hotel_door.single_tier_bar(self.frame))
 
-    def test_near_left_door_uses_small_correction_and_ignores_hook(self):
-        self.task.ocr.return_value = [self.marker(729),self.marker(1170,'F钩索')]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('对准战斗门','left_small'))
+    def test_tier_bars_follow_the_brightness_of_their_line(self):
+        """HDR 或滤镜把画面压暗、偏暖时，照前面那行字换算。几条竖线的不能因此算成一条。"""
+        gold = np.array((159, 218, 230))
+        for columns, single, double in (((245,), True, False), ((242, 249), False, True), ((238, 245, 252), False, False)):
+            for tint in (1, .9, .8, .7, (.85, 1, 1.05)):
+                with self.subTest(columns=columns, tint=tint):
+                    self.frame[235:280, 20:300] = 30
+                    self.frame[248:266, 60:225:6] = gold          # 「辉煌岁月层级 难度」
+                    for x in columns:
+                        self.frame[249:264, x:x+2] = gold
+                    seen = (self.frame*np.array(tint)).clip(0, 255).astype(np.uint8)
+                    self.assertEqual(hotel_door.single_tier_bar(seen), single)
+                    self.assertEqual(hotel_door.double_tier_bar(seen), double)
 
-    def test_battle_door_wins_over_random_event(self):
-        self.task.ocr.return_value = [self.marker(783),self.marker(960,'随机事件')]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('对准战斗门','left_small'))
+    def test_every_level_writes_the_same_line(self):
+        """「窃语与秘辛」比另外两个多一个字，难度往右挪一个字。"""
+        for name, dx in (('辉煌岁月', 0), ('窃语与秘辛', 22), ('摩登时代', 0)):
+            line, tight = name+'层级难度', (30,240,290+dx,275)
+            self.frame[:] = 0
+            for tier in ('I', 'II', 'III', 'IV', 'V'):
+                with self.subTest(name, tier=tier):
+                    self.words = {(30,108,395,281): ('1/8','进度','120',line+tier),
+                                  (28,235,410,280): (line+tier,), tight: (line+tier,)}
+                    self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((1,8),tier))
+                    self.assertEqual(hotel_door.room_level(self.frame, self.task), name)
+            for x in (245, 248, 251):  # 孤立的 I 常常漏读，看那一竖；4K、2K、1080p 的位置
+                with self.subTest(name, bar=x):
+                    self.words = dict.fromkeys(((30,108,395,281), (28,235,410,280), tight), (line,))
+                    self.words[(30,108,395,281)] = ('1/8','进度','120',line)
+                    self.frame[240:270,230:320] = 0
+                    self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((1,8),None))
+                    self.frame[249:264,x+dx:x+dx+2] = (152,222,232)
+                    self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((1,8),'I'))
+                    self.frame[249:264,x+dx+7:x+dx+9] = (152,222,232)
+                    self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((1,8),None))
+        self.words = {(30,108,395,281): ('1/8','进度','每周报酬层级难度I')}
+        self.assertEqual(hotel_door.room_evidence(self.frame, self.task), (None,None))
+        self.assertIsNone(hotel_door.room_level(self.frame, self.task))
 
-    def test_far_right_door_turns_but_never_sends_hook_key(self):
-        self.task.ocr.return_value = [self.marker(1530)]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task), ('对准战斗门','right'))
+    def test_tier_one_is_proved_by_its_own_stroke(self):
+        self.words[(30,108,395,281)] = ('2/8','进度','720','辉煌岁月层级难度1')
+        self.words[(28,235,410,280)] = ('辉煌岁月层级难度',)
+        self.words[(30,240,290,275)] = ('辉煌岁月层级难度1',)
+        self.frame[245:270,235:290] = 0
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((2,8),None))
+        self.frame[248:265,251:254] = 212
+        self.assertEqual(hotel_door.room_evidence(self.frame,self.task), ((2,8),'I'))
 
-    def test_no_prompt_or_visual_marker_stops_navigation(self):
-        self.task.ocr.return_value = [SimpleNamespace(name='战斗',x=618,y=110,width=40,height=26)]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
-        self.task.ocr.return_value = [self.marker(958)]
-        self.words[(20,280,510,335)] = ('击败全部敌人',)
-        self.assertFalse(hotel_door.room_prompt(self.frame,self.task))
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task))
+    def test_gold_iv_glyph_resolves_v_misread_and_preserves_genuine_v(self):
+        self.frame[245:268, 232:266] = 0
+        # 暖金色 I (x=238..240) + V (x=244..255，2px 笔画模拟实机字体)
+        self.frame[246:263, 238:241] = (100, 195, 230)
+        for dy in range(16):
+            self.frame[247 + dy, 244 + dy // 3:246 + dy // 3] = (100, 195, 230)
+            self.frame[247 + dy, 255 - dy // 3:257 - dy // 3] = (100, 195, 230)
+        self.assertTrue(hotel_door._iv_glyph(self.frame))
+        self.words[(30, 108, 395, 281)] = ('进度', '5/12', '辉煌岁月层级难度IIV')
+        self.words[(28, 235, 410, 280)] = ('辉煌岁月层级难度IIV',)
+        self.words[(30, 240, 290, 275)] = ('辉煌岁月层级难度V',)
+        self.assertEqual(hotel_door.room_evidence(self.frame, self.task), ((5, 12), 'IV'))
 
+        # 纯 V 暖金字形不误判为 IV
+        self.frame[245:268, 232:266] = 0
+        for dy in range(16):
+            self.frame[247 + dy, 244 + dy // 3:246 + dy // 3] = (100, 195, 230)
+            self.frame[247 + dy, 255 - dy // 3:257 - dy // 3] = (100, 195, 230)
+        self.assertFalse(hotel_door._iv_glyph(self.frame))
 
-    def test_ocr_miss_only_recovers_prior_battle_door_for_small_turn(self):
-        self.tracking_hud()
-        track = hotel_door.DoorTrack()
-        self.task.ocr.return_value = [self.marker(834)]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task,track=track)[1], 'left_small')
-        self.task.ocr.return_value = []
-        for _ in range(2):
-            self.assertEqual(hotel_door.door_action(self.frame,self.task,track=track)[1], 'left_small')
-            self.assertEqual(track.door_stage, '局部补读找回同门')
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task,track=track))
-        self.task.ocr.return_value = [self.marker(834)]
-        self.assertIsNotNone(hotel_door.door_action(self.frame,self.task,track=track))
-        centered = self.frame.copy()
-        centered[:,320:] = np.roll(centered[:,320:], 62, axis=1)
-        self.task.ocr.return_value = []
-        self.assertIsNone(hotel_door.door_action(centered,self.task,track=track))
-        self.assertTrue(track.block_search)
-        self.assertEqual(track.x,896)
+    def test_room_prompt_tolerates_trailing_grapple_f_and_optional_reward_line(self):
+        self.words[(30, 108, 395, 281)] = ('进度', '1/12', '辉煌岁月层级难度IV')
+        self.words[(20, 280, 510, 335)] = ('选择一扇门进入下一房间F',)
+        self.words[(65, 284, 340, 332)] = ('选择一扇门进入下一房间F补给',)
+        self.words[(65, 284, 340, 322)] = ('选择一扇门进入下一房间F',)
+        self.words[(65, 284, 304, 322)] = ('选择一扇门进入下一房间',)
+        self.assertTrue(hotel_door.room_prompt(self.frame, self.task))
 
-    def test_ocr_miss_does_not_fallback_to_other_door_or_changed_hud(self):
-        self.tracking_hud()
-        track = hotel_door.DoorTrack()
-        door = self.marker(834)
-        self.task.ocr.return_value = [door]
-        hotel_door.door_action(self.frame,self.task,track=track)
-        self.task.ocr.return_value = [self.marker(1140)]
-        self.assertIsNone(hotel_door.door_action(self.frame,self.task,track=track))
-        self.assertTrue(track.block_search)
-        self.assertEqual(track.template_reads,0)
-        self.task.ocr.return_value = []
-        frame = self.frame.copy()
-        frame[150:180,:320] = 0
-        self.assertIsNone(hotel_door.door_action(frame,self.task,track=track))
-
-
-    def test_real_near_door_anchor_can_be_below_previous_105_pixel_floor(self):
-        # The real frame has OCR y=98 (game client coordinates), off center.
-        x, y = 892, 98
-        self.frame[49:92,x-20:x] = 220
-        self.frame[49:92,x:x+20] = (50,50,180)
-        word = SimpleNamespace(name='战斗',x=x-340,y=y-65,width=40,height=24)
-        self.task.ocr.side_effect = [[], [], [word]]
-        self.assertEqual(hotel_door.door_action(self.frame,self.task),('靠近战斗门','w'))
+        # 第一行完全被遮挡时，严格证据（默认）返回 False，避免与 reward_hud_visible 重复计票；
+        # 仅在选门辅助路径（allow_reward_line=True）中允许第二行「(可选)消耗精力换取奖励」。
+        self.words[(20, 280, 510, 335)] = ('随机',)
+        self.words[(65, 316, 380, 364)] = ('(可选)消耗精力换取奖励',)
+        self.assertFalse(hotel_door.room_prompt(self.frame, self.task))
+        self.assertTrue(hotel_door.room_prompt(self.frame, self.task, allow_reward_line=True))
+        # 末房 12/12 不作为选门提示
+        self.assertFalse(hotel_door.room_prompt(self.frame, self.task, progress=(12, 12), allow_reward_line=True))
