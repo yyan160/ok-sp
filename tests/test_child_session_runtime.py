@@ -244,7 +244,7 @@ class ChildSessionRuntimeTests(unittest.TestCase):
         from ok.device import DeviceManager
         from ok.ui.qt.child_session import child_session_tab
         self.save_hooks(rt, "_INSTALLED")
-        self.save_hooks(host, "agent_script")
+        self.save_hooks(host, "agent_script", "settings", "_settings")
         self.save_hooks(protocol, "state_dir")
         self.save_hooks(DeviceManager, "ChildSessionInteraction")
         self.save_hooks(child_session_tab, "ChildSessionTab")
@@ -1351,6 +1351,31 @@ class ChildSessionRuntimeTests(unittest.TestCase):
                 if seen:
                     self.assertGreaterEqual(seen[0][0], rt.CHILD_START_TIMEOUT)
                 self.assertEqual(controller.start_timeout, 60)
+
+    def test_auto_start_game_choice_survives_framework_config_cleanup(self):
+        import json
+        from ok.child_session import host
+        from ok.util.config import Config
+        self.save_host_hooks()
+        host._settings = None
+        rt.install()
+        cases = (({'auto_start_game': False, 'elevate': False}, False), ({'auto_start_game': True}, True),
+                 ({'elevate': False}, True), ({'auto_start_game': 'false'}, True), (['bad'], True), (None, True))
+        for saved, expected in cases:
+            with (self.subTest(saved=saved), tempfile.TemporaryDirectory() as folder,
+                  patch.object(Config, 'config_folder', folder)):
+                path = Path(folder, 'child_session.json')
+                if saved is not None:
+                    path.write_text(json.dumps(saved), encoding='utf-8')
+                for _ in range(2):  # 第二次相当于重新打开助手
+                    host._settings = None
+                    current = host.settings()
+                    self.assertIs(current['auto_start_game'], expected)
+                    self.assertIs(host.settings(), current)
+                    self.assertEqual(json.loads(path.read_text(encoding='utf-8')), dict(current))
+                    self.assertEqual(current['elevate'], not isinstance(saved, dict) or saved.get('elevate', True))
+                current['view_only'] = False  # 在界面改别的开关也不能丢掉
+                self.assertIs(json.loads(path.read_text(encoding='utf-8'))['auto_start_game'], expected)
 
     def test_auto_start_game_once_after_ready_child_session_and_skip_other_states(self):
         import threading as _threading

@@ -46,6 +46,7 @@ from src.title_readonly import (
 TITLE_RECORD = ("_ok_title_started_pid", "_ok_title_started_at", "_ok_title_seen_pid", "_ok_title_prompt_pid",
                 "_ok_title_wake_pid", "_ok_title_clicked_pid")
 CHILD_SESSION = "ChildSession"  # OK 中截图方式和输入方式共用的名字
+AUTO_START_GAME = "auto_start_game"  # configs/child_session.json 里的开关，OK 自己没有这一项
 
 _KEY_VK = {"space": 32, "w": 87, "a": 65, "d": 68, "s": 83, "q": 81, "e": 69, "f": 70,
            "2": 50, "3": 51, "4": 52,
@@ -1929,7 +1930,7 @@ def maybe_auto_start_child_game(tab, status):
     if not getattr(tab, "_agent_ready", False):
         return False
     settings = getattr(tab, "settings", None)
-    auto_game = settings.get("auto_start_game", True) if settings is not None and hasattr(settings, "get") else True
+    auto_game = settings.get(AUTO_START_GAME, True) if settings is not None and hasattr(settings, "get") else True
     if auto_game is False:
         return False
     task_consent = bool(getattr(tab, "_ok_explicit_task_start", False))
@@ -2160,6 +2161,29 @@ def agent_script():
     return os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "child_session_agent.py"))
 
 
+def keep_auto_start_game(host):
+    """让 configs/child_session.json 保留 auto_start_game。
+
+    OK 读取配置时会删掉默认值里没有的键并立即写回文件，所以要赶在它第一次读取之前取出用户的值。
+    不是 true/false 的值按默认的 true 处理，与 OK 的其他开关一致。
+    """
+    original = host.settings
+
+    def settings():
+        if host._settings is not None:
+            return original()
+        from ok.util.config import Config
+        from ok.util.file import get_relative_path, read_json_file
+        saved = read_json_file(get_relative_path(Config.config_folder, 'child_session.json'))
+        value = saved.get(AUTO_START_GAME) if isinstance(saved, dict) else None
+        current = original()
+        current.default[AUTO_START_GAME] = True
+        current[AUTO_START_GAME] = value if isinstance(value, bool) else True
+        return current
+
+    host.settings = settings
+
+
 def install():
     """Install project child-session hooks in-process (no upstream files are changed)."""
     global _INSTALLED
@@ -2169,6 +2193,7 @@ def install():
     from ok.device import DeviceManager as device_manager_module
 
     host.agent_script = agent_script
+    keep_auto_start_game(host)
     from ok.child_session.host import project_dir as child_project_dir
     from src.child_session_paths import configure as configure_child_state
     configure_child_state(child_project_dir())
