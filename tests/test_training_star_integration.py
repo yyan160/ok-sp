@@ -558,7 +558,7 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
                         reward_star_checked=True, energy=240)
 
     def _flow(self, *, reward_world, sweep=None, turn=None, available=None,
-              state=None, sweeps=None, record=None, walk_probe=None, watch=None):
+              state=None, sweeps=None, record=None, walk_probe=None, watch=None, prepare=None):
         state = state if state is not None else {"current": None, "settle": []}
         if state["current"] is None:
             state["current"] = self.first
@@ -641,7 +641,7 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
 
         with patch.object(tr.combat, "run_combat", side_effect=combat):
             message = tr.execute(self.task, native, Mock(), self.journal, sample,
-                                 lambda: None, auto_rate=True, walk_probe=walk_probe)
+                                 lambda: None, auto_rate=True, walk_probe=walk_probe, prepare=prepare)
         self.assertFalse(self.journal.has_pending())
         return SimpleNamespace(message=message, clicks=clicks, walks=walks,
                                taps=taps, sweeps=sweeps)
@@ -733,14 +733,127 @@ class StarGuidanceAndCapabilityTests(unittest.TestCase):
 
     def test_sweep_stops_on_unknown_page_even_without_a_star(self):
         state = {'current': None, 'settle': []}
+        sweeps = []
 
         def sweep(direction, guard, observe, **kw):
             state['current'] = tr.Scene('unknown', reward_star_checked=True)
-            observe()
-            self.fail('continued sweeping after losing the field')
+            sweeps.append(direction)
+            seen = observe()
+            self.assertIsNotNone(seen, '画面不明时必须让驱动停转')
+            return seen
 
         with self.assertRaisesRegex(RuntimeError, '画面不明'):
             self._flow(reward_world=self._star(1200), state=state, sweep=sweep)
+        self.assertEqual(len(sweeps), 1)  # 一直看不清，没有再转
+
+    def _blurred_search(self, blurs, *, aiming=False, clear_after=1, record=None):
+        """#975：找星芒或对中的转动途中，每次转动先遇到 blurs 里的一帧，停转后隔 clear_after 张看清。"""
+        unknown = tr.Scene('unknown', reward_star_checked=True)
+        edge = tr.Scene('reward_left_edge', reward_star_checked=True, energy=240)
+        start = self._star(1200) if aiming else edge
+        state, sweeps, looks = {'current': None, 'settle': []}, [], iter(blurs)
+
+        def sweep(direction, guard, observe, **kw):
+            guard()
+            sweeps.append(direction)
+            self.assertFalse(state['settle'])
+            if (blurred := next(looks, None)) is not None:
+                state['current'] = blurred
+                seen = observe()
+                self.assertIs(seen, blurred, '画面不明时必须让驱动停转')
+                state['settle'].extend([unknown] * (clear_after - 1) + [start] * 2)
+                return seen
+            state['current'] = self._star(960)
+            seen = observe()
+            self.assertIsNotNone(seen)
+            return seen
+
+        return self._flow(reward_world=start, state=state, sweep=sweep, sweeps=sweeps,
+                          record=record, prepare=Mock(side_effect=AssertionError('不应回传')))
+
+    def test_one_blurred_frame_stops_turning_then_goes_on_when_clear(self):
+        unknown = tr.Scene('unknown', reward_star_checked=True)
+        unchecked = tr.Scene('reward_world')
+        for aiming in (False, True):
+            for blurs in ([unknown], [unchecked], [unknown, unknown], [unknown] * 3):
+                with self.subTest(aiming=aiming, blurs=len(blurs)):
+                    self.setUp()
+                    result = self._blurred_search(blurs, aiming=aiming, clear_after=3)
+                    self.assertIn('已显示双倍奖励', result.message)
+                    self.assertEqual(result.sweeps, ['right' if aiming else 'left'] * (len(blurs) + 1))
+                    self.assertEqual(len(result.walks), 1)
+
+    def test_looks_again_only_after_the_camera_stops_gliding(self):
+        """停转后镜头还会滑约半秒。滑动中的位置不能拿去判断对中，否则换个原因照样停下。"""
+        unknown = tr.Scene('unknown', reward_star_checked=True)
+        for aiming in (False, True):
+            with self.subTest(aiming=aiming):
+                self.setUp()
+                waited, state = [0.], {'current': None, 'settle': []}
+                self.task.sleep = lambda seconds: waited.__setitem__(0, waited[0] + seconds)
+                edge = tr.Scene('reward_left_edge', reward_star_checked=True, energy=240)
+                calls = []
+
+                class Gliding(list):
+                    """按停转后过了多久给出星芒位置：0.3 秒时正好滑过中线，0.5 秒后停在 905。"""
+                    def __bool__(inner):
+                        return len(calls) == 1 and state['current'] is not None
+
+                    def pop(inner, _):
+                        return self._star(905 + 275*max(0., .5 - (waited[0] - calls[0])))
+
+                def sweep(direction, guard, observe, **kw):
+                    guard()
+                    if not calls:
+                        state['current'] = unknown
+                        seen = observe()
+                        calls.append(waited[0])
+                        state['settle'] = Gliding()
+                        return seen
+                    calls.append(waited[0])
+                    state['settle'] = []
+                    state['current'] = self._star(960)
+                    return observe()
+
+                result = self._flow(reward_world=self._star(1200) if aiming else edge, state=state, sweep=sweep,
+                                    prepare=Mock(side_effect=AssertionError('不应回传')))
+                self.assertIn('已显示双倍奖励', result.message)
+
+    def test_unreadable_after_stopping_is_looked_at_again_before_the_next_turn(self):
+        unknown, sweeps = tr.Scene('unknown', reward_star_checked=True), []
+        state = {'current': None, 'settle': []}
+
+        def sweep(direction, guard, observe, **kw):
+            guard()
+            self.assertEqual(state['current'].page, 'reward_world', '看不清时不能再转')
+            sweeps.append(direction)
+            state['current'] = self._star(1100 if len(sweeps) == 1 else 960)
+            seen = observe()
+            if len(sweeps) == 1:
+                state['settle'].extend([unknown] * 4 + [self._star(1100)] * 2)
+            return seen
+
+        result = self._flow(reward_world=self._star(1200), state=state, sweep=sweep,
+                            prepare=Mock(side_effect=AssertionError('不应回传')))
+        self.assertIn('已显示双倍奖励', result.message)
+        self.assertEqual(sweeps, ['right'] * 2)
+
+    def test_blurring_again_and_again_still_stops(self):
+        unknown = tr.Scene('unknown', reward_star_checked=True)
+        for aiming in (False, True):
+            with self.subTest(aiming=aiming):
+                self.setUp()
+                record = {}
+                with self.assertRaisesRegex(RuntimeError, '画面不明'):
+                    self._blurred_search([unknown] * 9, aiming=aiming, record=record)
+                self.assertEqual(record['clicks'], ['training_enter'])
+                self.assertFalse(record['walks'] or record['taps'])
+
+    def test_never_clear_again_stops_without_turning(self):
+        unknown, record = tr.Scene('unknown', reward_star_checked=True), {}
+        with self.assertRaisesRegex(RuntimeError, '画面不明'):
+            self._blurred_search([unknown], clear_after=50, record=record)
+        self.assertFalse(record['walks'] or record['taps'])
 
     def test_physical_mouse_motion_stops_star_navigation(self):
         from contextlib import nullcontext

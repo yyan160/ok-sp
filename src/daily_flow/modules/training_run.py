@@ -61,6 +61,8 @@ NEAR_AIM_DIVISOR = 2        # 对准转向的起始除数（small 转幅的一�
 NEAR_JUMP_M = 3             # 相邻确认之间距离变化超过此值，视为读数跳变
 NEAR_REACQUIRE = (180, 140) # 同一目标须在上次确认位置附近（横、纵像素）
 NEAR_HANDOFF_CAP = 4        # 同一场近点交回转向的次数
+UNCLEAR_STOPS = 3           # 转动找星芒时，最多几次因画面认不出而停转再看
+UNCLEAR_LOOKS = 8           # 停转后最多看几张，要连续两张看清才继续
 AIM_FINE_DISTANCE = 260.0  # 星芒离中线这么近时改走末段慢速，避免一次识别延迟冲过中线
 # 实测 60 单位/秒时每次只发 1 单位，游戏几乎不响应（12 秒仅移动约 6px）；
 # 末段最低使用已能稳定驱动视角的 120/秒，仍只有粗转的约四分之一速度。
@@ -1954,9 +1956,31 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
         guide_deadline = None
         guide_direction = None
         crossings = 0
+        unclear = 0
         sidestepped = False
         field_pages = {'reward_world', 'reward_walk', 'reward_adjacent'}
         interaction = {'reward_prompt', 'single', 'double', 'result'}
+
+        def readable(view):
+            return view.page in interaction or (view.page in reward_routes | search_pages and view.reward_star_checked)
+
+        def look_again():
+            """转动途中有一张认不出来，驱动已停转。原地看清了才继续，一直看不清就停下。"""
+            nonlocal unclear
+            unclear += 1
+            epoch, clear = recoveries(), 0
+            task.sleep(.50)     # 停转后镜头还会滑一小段，等停稳再看位置
+            for _ in range(UNCLEAR_LOOKS if unclear <= UNCLEAR_STOPS else 0):
+                task.sleep(.15)
+                check_budget()
+                view = sample(True)
+                if epoch != recoveries():
+                    break
+                clear = clear + 1 if readable(view) else 0
+                if clear == 2:
+                    task.info_set('历练星芒', f'转动时画面没认出，停转后已看清，继续寻找（第 {unclear} 次）')
+                    return view
+            raise hard_stop('星芒搜索时画面不明，未回传或领取')
 
         def clear_view(view):
             """两次近中线过冲后，仅在停稳并复认同一个目标时向左让位一次。"""
@@ -2051,10 +2075,9 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
 
                     def observe_guide():
                         seen = sample(True)
-                        if (prepare and seen.page not in interaction
-                                and (seen.page not in reward_routes | search_pages or not seen.reward_star_checked)):
-                            raise hard_stop('星芒搜索时画面不明，未回传或领取')
                         state['last'] = seen
+                        if prepare and not readable(seen):
+                            return seen     # 先停转，再原地复看
                         if (seen.page in ('reward_prompt', 'single', 'double', 'result')
                                 or seen.reward_star is not None):
                             state['seen'] = seen
@@ -2065,6 +2088,9 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                                   f'屏内未见领奖点；平滑单向 {sweep} 寻找（当前方向页 {page} 仅参考，不逐帧反向）')
                     found = native.training_aim_sweep(sweep, check_budget, observe_guide, max_seconds=15.0)
                     current = found if found is not None else state['last']
+                    if prepare and not readable(current):
+                        current = look_again()
+                        continue    # 这一段没扫完，不算找过
                     guide_sweeps += 1
                     star = current.reward_star
                     saw_star |= star is not None
@@ -2085,7 +2111,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                         steady = settled.reward_star
                         task.info_set('历练星芒 引路停稳复核',
                                       f'停止时 x={star[0]:.0f}，停稳后 ' + (f'x={steady[0]:.0f}' if steady is not None else f'页面 {settled.page}，未见到领奖点'))
-                        current = settled
+                        current = settled if readable(settled) else look_again()
                     continue
                 if guide_turns >= 72:
                     raise RuntimeError('已单向寻找一圈（72 次实际转向），仍未观察到蓝白星芒；未前进、未按 F')
@@ -2139,10 +2165,8 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 def observe_sweep():
                     seen = sample(True)
                     state['last'] = seen
-                    if seen.page in ('reward_prompt', 'single', 'double', 'result'):
-                        return seen
-                    if seen.page not in reward_routes | search_pages or not seen.reward_star_checked:
-                        raise hard_stop('星芒搜索时画面不明，未回传或领取')
+                    if seen.page in interaction or not readable(seen):
+                        return seen     # 认不出时先停转，再原地复看
                     star = seen.reward_star
                     if star is None:
                         return None
@@ -2173,6 +2197,12 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                 current = result if result is not None else state['last']
                 turns += 1
                 attempts += 1
+                if not readable(current):
+                    current = look_again()
+                    crossings = 0
+                    guide_deadline = clock() + 60.0
+                    guide_direction = 'right_far' if sign > 0 else 'left_far'
+                    continue
                 finished = current.reward_star
                 task.info_set('历练星芒 连续转向', f'{source} 结束于 ' + (f'x={finished[0]:.0f}' if finished is not None else f'页面 {current.page}') + f'；第 {turns} 次连续转向')
                 if current.page not in ('reward_prompt', 'single', 'double', 'result'):
@@ -2202,7 +2232,7 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                                and center_tol < abs(steady[0] - 960) <= AIM_FINE_DISTANCE
                                and abs(steady[1] - point[1]) <= center_tol)
                     crossings = crossings + 1 if crossed else 0
-                    current = settled
+                    current = settled if readable(settled) else look_again()
                     if crossings >= 2:
                         sidestepped = True
                         current = clear_view(current)
