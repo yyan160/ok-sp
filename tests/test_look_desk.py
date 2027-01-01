@@ -2010,9 +2010,9 @@ class DeskTests(unittest.TestCase):
         clock.settle()
 
     def helpers(self):
-        from src.tasks.AssistTask import AxisTask, CombatAssist, StoryAssist, TravelAssist
+        from src.tasks.AssistTask import AxisTask, CombatAssist, NearbyAssist, StoryAssist, TravelAssist
         executor = self.daily.executor
-        for kind in (AxisTask, CombatAssist, StoryAssist, TravelAssist):
+        for kind in (AxisTask, CombatAssist, StoryAssist, TravelAssist, NearbyAssist):
             task = kind(executor=executor, app=None)
             task.load_config()
             task._enabled = False
@@ -2042,6 +2042,14 @@ class DeskTests(unittest.TestCase):
         clock.settle()
         self.assertIsNone(self.desk.task)
         self.assertTrue(self.desk.shelf.isVisible())
+
+    def test_nearby_helper_opens_its_choices(self):
+        tile = self.helpers()['NearbyAssist']
+        self.assertEqual((tile.options, tile.deep), ([], True))
+        self.assertFalse(tile.task.enabled)
+        tile.click(tile.rect().center())
+        clock.settle()
+        self.assertIs(self.desk.task, tile.task)
 
     def test_helpers_switch(self):
         rows = self.helpers()

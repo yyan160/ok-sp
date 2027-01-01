@@ -79,6 +79,7 @@ TASKS = index((
     Task('AxisTask', ASSIST, LIVE, 'bars', '照你选的轴来打，打开后自动战斗会关掉', 'AssistTask'),
     Task('StoryAssist', ASSIST, LIVE, 'chat', '看到剧情就替你点', 'AssistTask'),
     Task('TravelAssist', ASSIST, LIVE, 'pin', '点一下地图上的图标，直接传过去', 'AssistTask'),
+    Task('NearbyAssist', ASSIST, LIVE, 'search', '停在宝箱旁就提醒你，先点进来勾选', 'AssistTask'),
     Task('FramePumpTask', BACKGROUND),
     Task('LauncherTask', LAUNCH),
     Task('ConnectionCheckTask', TOOL),

@@ -1,4 +1,4 @@
-"""玩家自己走到普通宝箱前停稳后，答一次「可以处理」，否则写明原因（#875）。只读，不发送输入，未接入任何任务。
+"""玩家自己走到普通宝箱前停稳后，答一次「可以处理」，否则写明原因（#875）。只读，不发送输入。常驻入口是 AssistTask.NearbyAssist。
 
 只用于 1920×1080 的归一化画面。调用方须知道：
 - 答「可以」只说明停稳在唯一的 F「开启宝箱」提示前，不说明免费，也说明不了是哪一个箱子
@@ -23,6 +23,7 @@ GAP = 1.  # 两张画面相隔超过它，中间发生过什么不知道，重�
 LEFT_SECONDS = .5  # 没有提示、也不在原处，连续满这么久、至少 FRAMES 张才算离开
 # 小地图转到最像的方向后的相关系数。录像里原地转镜头一整圈不低于 .82，走开后停下不高于 .57（近处）。
 SAME_SPOT, STEADY_MAP = .6, .9
+PATIENCE, PAUSE = 3, 1.  # 认字一次约 0.2 秒。连着这么多次都没通过，之后每隔这么多秒才再认一次
 KEPT = .5  # 至少一半街景小块留在原位；录像里站定时不低于 .54。挪出搜索范围和被人物挡住分不清，都只算没留住
 SIZE, REACH = chest_watch.PATCH, chest_watch.REACH
 # 只看得出动没动，不要求花纹独一无二，所以比 Watch 便宜得多。位置固定，避开不随镜头移动的界面。
@@ -80,6 +81,25 @@ class Nearby:
         self._time, self._sample = -inf, None  # 上一张新画面
         self._run = None  # 连续的证据。答过之前为 (基准灰度图, 基准小地图, 首张确认过的时间, 张数)，答过之后为没有提示的 (起始时间, 张数)
         self._spot = None  # 答过的那一处的小地图；确认离开后清空
+        self._failed, self._again = 0, -inf  # 连着几次认字没通过，什么时候可以再认
+
+    @property
+    def answered(self) -> bool:
+        """这一处答过，还没确认玩家离开。"""
+        return self._spot is not None
+
+    def _read(self, frame, now, target=None):
+        """认字核对现场。通过时返回 ''，否则返回原因。"""
+        if now < self._again:
+            return '刚才没看清，稍后再核对'
+        scene = step_scene.read_scene(frame, self.task, stop_id=target, key='F' if target else None)
+        if scene.clear and scene.target == target:
+            self._failed = 0
+            return ''
+        self._failed += 1
+        if self._failed >= PATIENCE:
+            self._again = now + PAUSE
+        return scene.reason or '没有开箱提示'
 
     def look(self, frame, now, *, hold=False) -> Answer:
         """frame 为归一化画面，now 为它的单调时间（秒）。识别出错照常抛出，证据作废。"""
@@ -113,9 +133,8 @@ class Nearby:
             self._run = gray, around, None, 0  # 换这一张作基准，走动时不必识别文字；它的提示没核对过，不计时
             return '还没停稳，或看不清画面有没有动'
         first, spot, since, count = run
-        scene = step_scene.read_scene(frame, self.task, stop_id=STOP, key='F')
-        if not scene.clear or scene.target != STOP:
-            return scene.reason or '没有开箱提示'
+        if reason := self._read(frame, now, STOP):
+            return reason
         if around.std() < chest_watch.CONTRAST or not _alike(spot, around) >= STEADY_MAP:
             return '小地图没有内容或正在变，答过后无法确认离开'
         since = now if since is None else since
@@ -128,9 +147,10 @@ class Nearby:
             return '这一处已经答过，小地图没有内容，不能确认离开'
         if _alike(self._spot, around) >= SAME_SPOT:  # 站着不走时到此为止
             return '这一处已经答过，玩家还没离开'
-        scene = step_scene.read_scene(frame, self.task)  # 任何提示、读不准或不是大世界都不算
-        if not scene.clear:
-            return f'这一处已经答过，不能确认离开：{scene.reason}'
+        if key_vision.f_prompt(frame):  # 看到按键图就不必认字
+            return '这一处已经答过，不能确认离开：还有交互提示'
+        if reason := self._read(frame, now):  # 任何提示、读不准或不是大世界都不算
+            return f'这一处已经答过，不能确认离开：{reason}'
         since, count = run or (now, 0)
         if count + 1 < FRAMES or now - since < LEFT_SECONDS:
             self._run = since, count + 1

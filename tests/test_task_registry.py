@@ -20,7 +20,7 @@ MANUAL = ['DailyUnifiedTask', 'CombatTask', 'WeeklyReviewTask', 'TrainingTask', 
           'VineTask', 'HotelTask', 'BountyTask', 'StreetHuntTask', 'GatherTask', 'HerdTask', 'WorkshopRouteTask',
           'ExploreTask']
 ONETIME = [*MANUAL[:-2], 'GachaTask', 'WorkshopRouteTask', 'ExploreTask']
-ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist']
+ASSIST = ['CombatAssist', 'AxisTask', 'StoryAssist', 'TravelAssist', 'NearbyAssist']
 TOOLS = ['ConnectionCheckTask', 'PreviewTask', 'ScreenReadTask', 'DailyReadTask', 'DailyRoundTask',
          'SignInTask', 'MailReadTask', 'TrainingReadTask', 'DailyInspectionTask', 'EstateTask']
 GROUPS = [('日常', ['DailyUnifiedTask']),

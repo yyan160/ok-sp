@@ -329,6 +329,31 @@ class NearbyTests(unittest.TestCase):
             self.look(shown=False, pose=THERE, frame=(scene(False, THERE) * .5).astype(np.uint8))
         self.assertEqual(self.ready(6), [False] * 6)
 
+    # 认字很慢，不能一直认
+
+    def reads(self, times, *words, after=.2, **changes):
+        real = nearby.step_scene.read_scene
+        with mock.patch.object(nearby.step_scene, 'read_scene', side_effect=real) as read:
+            for _ in range(times):
+                self.look(None, *words, after=after, **changes)
+        return read.call_count
+
+    def test_standing_at_another_prompt_does_not_keep_reading(self):
+        self.answered()
+        self.assertEqual(self.reads(50, KEY, OTHER, pose=THERE, move=200, icon=False), 0)
+        self.assertEqual(self.ready(6), [False] * 6)
+
+    def test_unclear_text_is_read_less_often(self):
+        price = word('100', 1230, 564)
+        self.assertLessEqual(self.reads(50, KEY, CHEST, price), 12)     # 10 秒
+        self.assertEqual(sum(self.ready(11)), 1)      # 看清后至多多等一秒
+        self.assertIn('已经答过', self.look().reason)
+        self.assertLessEqual(self.reads(50, OTHER, pose=THERE, move=200, shown=False), 12)
+        self.now += 1.
+        self.leave()
+        self.leave()
+        self.assertFalse(self.nearby.answered)
+
     # 接口
 
     def test_answer_cannot_be_misread(self):
@@ -337,13 +362,13 @@ class NearbyTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 bool(value)
 
-    def test_frame_is_not_changed_and_not_wired(self):
+    def test_frame_is_not_changed_and_only_one_entry(self):
         frame = scene()
         before = frame.copy()
         self.nearby.look(frame, 1.)
         np.testing.assert_array_equal(frame, before)
         users = {p.name for p in (ROOT / 'src').rglob('*.py') if 'Nearby(' in p.read_text(encoding='utf8')}
-        self.assertEqual(users, set())
+        self.assertEqual(users, {'AssistTask.py'})
 
 
 if __name__ == '__main__':

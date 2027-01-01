@@ -43,7 +43,8 @@ class CoreTests(unittest.TestCase):
                                                    ['src.tasks.AssistTask', 'CombatAssist'],
                                                    ['src.tasks.AssistTask', 'AxisTask'],
                                                    ['src.tasks.AssistTask', 'StoryAssist'],
-                                                   ['src.tasks.AssistTask', 'TravelAssist']])
+                                                   ['src.tasks.AssistTask', 'TravelAssist'],
+                                                   ['src.tasks.AssistTask', 'NearbyAssist']])
         # #142：普通手动任务按首屏顺序；独立地产入口已移除。GachaTask 由「抽卡总结」页启动，不在列表里。
         self.assertEqual(config['onetime_tasks'], [
             ['src.tasks.DailyUnifiedTask', 'DailyUnifiedTask'],
