@@ -577,6 +577,16 @@ class DailyTests(unittest.TestCase):
                 self.assertIn(f'｜{kind}：', self.view(self.run_daily(outcome(ModuleStatus.FAILED, note))).headline)
         self.assertIn('邮件（领取）', self.view(self.run_daily(outcome(ModuleStatus.FAILED, cases[-1][0]))).headline)
 
+    def test_wrong_start_page_says_nothing_was_done_and_how_to_go_on(self):
+        for gap, words in (('起始页未知，右下角写着「开始战斗」，像是战前编队页', '可能停在战前编队页'), ('起始页未知', '没有认出大世界或主菜单')):
+            with self.subTest(gap):
+                note = f'未确认稳定主界面或主菜单的城中动向入口（{gap}；读取 8 帧，只读复核 3 轮），未发送输入。'
+                view = self.view(self.run_daily(outcome(ModuleStatus.FAILED, note)))
+                self.assertIn(words, view.headline)
+                self.assertIn('没有做任何操作', view.headline)
+                self.assertIn('大世界', view.headline)
+                self.assertIn('直接重新启动', view.headline)
+
     def test_program_errors_are_named_by_type_only(self):
         view = self.view(self.run_daily(KeyError('夜航星')))
         self.assertIn('｜原因未确定：运行异常（KeyError）', view.headline)

@@ -9,6 +9,7 @@ from src.daily_flow.actions import ActionGateway, WindowLeaseManager
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.estate_runner import run_estate_cycle
 from src.daily_flow.journal import NoPendingJournal
+from src.daily_flow.modules import estate as estate_module
 from src.daily_flow.modules.estate import EstateModule
 from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.window_retry import INTERRUPTIONS, blocked, hard_stop
@@ -973,6 +974,21 @@ class InitialPageTests(ModuleHarness):
                 self.assertIn(f'读取 {START_FRAMES} 帧', result.note)
                 self.assertIn('只读复核 3 轮', result.note)
                 self.assertIn('未发送输入', result.note)
+
+    def test_formation_page_is_named_without_any_input(self):
+        """#922：停在战前编队页时写出来，仍然一下都不点。只在一直认不出时才读字，读字出错照旧报未知。"""
+        cases = ((['开始战斗'], True), (['开始', '战斗'], True), (['前往挑战'], False), ([], False), (RuntimeError('x'), False))
+        for words, named in cases:
+            with self.subTest(words=words):
+                read = Mock(side_effect=words) if isinstance(words, Exception) else Mock(return_value=words)
+                with patch.object(estate_module, 'read_region_words', read):
+                    result, driver, screen = self.start([START_UNKNOWN] * 20)
+                self.assertEqual((driver.sent, screen.reads, read.call_count), ([], START_FRAMES, 1))
+                self.assertEqual('战前编队页' in result.note, named)
+                self.assertIn('起始页未知', result.note)
+        with patch.object(estate_module, 'read_region_words', side_effect=AssertionError):
+            self.start([START_UNKNOWN, START_HOME, START_HOME])
+            self.start([MENU_NO_ENTRY] * 20)
 
     def test_duplicate_menu_entries_never_confirm(self):
         result, driver, _ = self.start([MENU_TWO_ENTRIES] * 20)

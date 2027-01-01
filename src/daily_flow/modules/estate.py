@@ -13,12 +13,14 @@ from src.daily_flow.estate_runner import (
     run_estate_cycle,
 )
 from src.daily_flow.frame_gate import FrameGate, read_frame
+from src.daily_flow.ocr import read_region_words
 from src.daily_flow.window_retry import INTERRUPTIONS
 from src.estate import CITY, ESTATE, HOME, MENU, UNKNOWN, View, delta
 from src.estate_run import BONUS, ESC, INCOME, TAKEOVER, EstateRun, _grown, button
 
 # 起始页首次 2 帧不满足时的只读复核轮数（#92），每轮 2 帧。
 START_ROUNDS = 3
+BATTLE_START = 1420, 920, 1890, 1060  # 战前编队页右下角「开始战斗」，与重案回顾同一处
 # 保留普通收益限定集合供回归测试。一键日常只根据冷却状态确认普通收益领取。
 ESTATE_ALLOWED_ACTIONS = frozenset({ESC, CITY, '地产', INCOME})
 
@@ -44,6 +46,16 @@ def income_effect(task, journal, frame, view):
     stage = '未知' if view.stage is None else view.stage
     return free_claim.describe(task, journal, frame,
                                f'地产阶段 {stage}，收益 {pair(view.amount)}，每分钟 {pair(view.rate)}，余额 {pair(view.balance)}')
+
+
+def _known_page(task, frame) -> str:
+    """起始页一直认不出时，看看是不是常见的别的页面。只用来写说明，不决定能不能开始。"""
+    try:
+        if '开始战斗' in ''.join(read_region_words(frame, task, *BATTLE_START)):
+            return '，右下角写着「开始战斗」，像是战前编队页'
+    except (RuntimeError, AttributeError, TypeError):
+        pass  # 说明写不出来时照旧报未知
+    return ''
 
 
 class IncomeReview(EstateRun):
@@ -202,6 +214,8 @@ class EstateModule:
             previous = page if legal else None
             if count < frames:
                 task.sleep(.2)
+        if gap == '起始页未知':
+            gap += _known_page(task, next_image.frame)
         return None, f'{gap}；读取 {frames} 帧，只读复核 {START_ROUNDS} 轮'
 
     @staticmethod
