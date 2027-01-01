@@ -638,7 +638,7 @@ class QueueRunTests(unittest.TestCase):
             return current
 
         game.hook, game.open_session = missed, session
-        with patch.object(tr, 'recoveries', lambda: len(outages)), self.assertRaisesRegex(RuntimeError, '历练目标已变化'):
+        with patch.object(tr, 'recoveries', lambda: len(outages)), self.assertRaisesRegex(RuntimeError, '历练画面在操作前变了'):
             self.run_queue([item('凶手的执意', 1)], game=game)
         self.assertEqual(self.count('f'), 1)
 

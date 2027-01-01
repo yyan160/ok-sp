@@ -293,9 +293,32 @@ class StarRewardFlowTests(unittest.TestCase):
     def test_one_frame_of_drift_is_rechecked_before_any_new_tap(self):
         self._panel_during_walk(2, 1, drift=(1021, 975))
 
-    def _panel_during_walk(self, panel_at, expected_taps, drift=(), delay=0, direct_only=False):
+    def test_panel_still_fading_in_is_read_again_before_choosing(self):
+        """#926：窗口淡入时双倍那行还没认出，先看清再选，不能当成目标变了而停在领奖页。"""
+        half = tr.Scene("single", (1132, 762), 240, detail="未确认双倍消耗60精力")
+        dim = tr.Scene("single", (1132, 762), 240)
+        for fading in ([half], [half, half], [dim, dim, half, half], [tr.Scene(detail="未确认领奖倍率选中状态"), half]):
+            for direct_only in (False, True):
+                with self.subTest(fading=len(fading), direct_only=direct_only):
+                    self.setUp()
+                    self._panel_during_walk(2, 1, fading=fading, direct_only=direct_only)
+
+    def test_slow_panel_is_still_seen_within_the_time_limit(self):
+        """#926 的日志里第 12 帧才认出窗口，正好是原来的最后一帧。"""
+        self._panel_during_walk(2, 1, drift=(1021, 1021), delay=15, ticks=.05)
+
+    def test_panel_that_never_shows_the_double_row_is_not_clicked(self):
+        half = tr.Scene("single", (1132, 762), 240, detail="未确认双倍消耗60精力")
+        self.clicks = []
+        with self.assertRaisesRegex(RuntimeError, "未确认双倍消耗60精力"):
+            self._panel_during_walk(2, 1, fading=[half]*500)
+        self.assertEqual(self.clicks, ["training_enter"])
+        self.assertFalse(self.journal.has_pending())
+
+    def _panel_during_walk(self, panel_at, expected_taps, drift=(), delay=0, direct_only=False, fading=(), ticks=1):
         offsets = iter(drift)
         delayed = iter(['reward_walk'] * delay)
+        faded = iter(fading)
 
         def single():
             return tr.Scene("single", (1132, 762), 240, alternate=(1314, 611))
@@ -305,6 +328,7 @@ class StarRewardFlowTests(unittest.TestCase):
 
         state = [self.first]
         clicks, walks, taps, probes = [], [], [], []
+        self.clicks = clicks
 
         def click(name, point, guard):
             guard()
@@ -365,10 +389,11 @@ class StarRewardFlowTests(unittest.TestCase):
                 page = next(delayed, None)
                 if page:
                     return tr.Scene(page)
+                return next(faded, state[0])
             return state[0]
 
-        ticks = iter(range(1, 10000))
-        with patch.object(time, "monotonic", side_effect=lambda: next(ticks)):
+        clock = iter(range(1, 10000))
+        with patch.object(time, "monotonic", side_effect=lambda: next(clock)*ticks):
             with patch.object(tr.combat, "run_combat", side_effect=combat):
                 message = tr.execute(self.task, native, Mock(), self.journal,
                                      sample, lambda: None, auto_rate=True,
@@ -384,7 +409,7 @@ class StarRewardFlowTests(unittest.TestCase):
         self.assertFalse(self.journal.has_pending())
         logs = " ".join(str(call.args) for call in self.task.info_set.call_args_list)
         if delay:
-            self.assertIn("松键后第 4 帧 single", logs)
+            self.assertIn(f"松键后第 {delay+1} 帧 single", logs)
             self.assertIn("星芒已偏离中线", logs)
         else:
             self.assertIn("提前松开：新帧确认单倍/双倍面板已出现", logs)
