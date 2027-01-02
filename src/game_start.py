@@ -393,6 +393,17 @@ def _launcher_windows(*, include_hidden=False):
     return found, bool(unreadable)
 
 
+def foreground_process():
+    """现在在最前面的是哪个程序，只取文件名，用来查是谁抢了焦点。不读窗口标题。读不出时返回 None。"""
+    try:
+        import psutil
+        import win32gui
+        import win32process
+        return psutil.Process(win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1]).name() or None
+    except Exception:
+        return None
+
+
 def focus_window(hwnd, *, restore=False):
     """尝试将指定窗口置顶并切到前台；遇 Windows 前台锁时以 AttachThreadInput 回退一次。"""
     import pywintypes

@@ -914,6 +914,41 @@ class GlobalLauncherTests(unittest.TestCase):
         self.assertGreaterEqual(h.clicks[0], 10)
         self.assertEqual(h.driver.click_client.call_args.args[1], (960, 762))
 
+    def test_wake_survives_a_title_that_blinks_right_before_the_press(self):
+        """#1054：复核都过了，按下前那一张总是刚好没认出，六次都取消了点击。"""
+        wake, missed = ("other", self.title), ("other", [])
+        start = ("other", self.title + [self.box("CLICK TO START", 744, 742, 432, 40)])
+        dialog = ("other", self.title + [self.box("确认", 800, 710)])
+        # 每轮前两张是发现和等待 3 秒后的复核，从第三张起是按下前。
+        for name, before_press, clicked in (
+                ("闪一下就好", [missed, wake, wake], True),
+                ("闪两下", [missed, missed, wake, missed, wake, wake], True),
+                ("一直认不出", [missed]*40, False),
+                ("弹出别的窗口", [dialog]*40, False),
+                ("只认出一张又没了", [missed, wake]*20, False),
+                ("已经变成开始提示", [missed, start, start], False)):
+            with self.subTest(name):
+                h = TitleHarness(home_at=3.5)
+                h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+                with patch("src.title_readonly.title_screen", side_effect=chain([wake, wake], before_press, repeat(missed))):
+                    self.assertIsNone(h.run())
+                self.assertEqual(h.driver.click_client.call_count, 1)
+                self.assertEqual(len(h.clicks), int(clicked))
+                self.assertLess(h.now(), 12)     # 只多等一小会儿
+                if clicked:
+                    self.assertEqual(h.driver.click_client.call_args.args[1], (960, 660))
+
+    def test_focus_lost_while_rereading_the_title_sends_nothing(self):
+        h = TitleHarness(home_at=9)
+        h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"
+        h.blocked_between = (3.2, 8)
+        wake = ("other", self.title)
+        with patch("src.title_readonly.title_screen", side_effect=chain([wake, wake], repeat(("other", [])))), \
+                patch("src.game_start.foreground_process", return_value="tool.exe"):
+            self.assertIsNone(h.run())
+        self.assertEqual(h.clicks, [])
+        self.assertTrue(any("当时在前面的程序：tool.exe" in e[1] for e in h.events if e[0] == "log"))
+
     def test_stuck_wake_does_not_spend_second_click(self):
         h = TitleHarness(home_at=35)
         h.driver.identity.path = "D:/SilverPalaceLauncherGlobal/Silver Palace/client.exe"

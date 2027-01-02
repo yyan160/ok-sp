@@ -147,6 +147,18 @@ def enter_game(interaction, task, *, already_running, background=False, allow_up
         def guard():
             driver.check()
             current = title_target(next_frame())
+            if international and target[0] == 'wake' and current[0] is None:
+                # 标题特效会让单独一张认不出。按下前原地再看一小会儿，连续两张又是同一目标才继续，别的画面照旧取消（#1054）。
+                until, seen = min(deadline, now() + 2), 0
+                while seen < 2 and now() < until:
+                    task.sleep(.25)
+                    driver.check()
+                    current = title_target(next_frame())
+                    if current[0] not in (None, 'wake'):
+                        break
+                    seen = seen + 1 if matches(target, current) else 0
+                if seen < 2 and current[0] == 'wake':
+                    current = None, None
             if not matches(target, current) or (international and now() >= deadline):
                 if international:
                     raise TitleChanged(current)
@@ -276,7 +288,8 @@ def enter_game(interaction, task, *, already_running, background=False, allow_up
                     action = {'wake': '唤醒标题页', 'confirm': '点击开始', 'entry': '进入游戏'}[kind]
                     task.log_info(f"已发送第 {attempts} 次进入点击（{action} {point}）")
             except WindowTemporarilyBlocked:
-                task.log_info("登录期间暂时失焦，等待原游戏窗口恢复")
+                name = None if background else game_start.foreground_process()
+                task.log_info("登录期间暂时失焦，等待原游戏窗口恢复" + (f"（当时在前面的程序：{name}）" if name else ""))
                 # 失焦前的识别作废，恢复后重新核对窗口并取新帧。
                 previous = update_previous = None
                 if not recovered():
