@@ -620,6 +620,19 @@ def _payout_line(words, fee):
     return bool(pattern and pattern.fullmatch(re.sub(r'\s+', '', _ordered_text(words)).lower()))
 
 
+def _payout_reading(frame, task, row):
+    """费用行认不出时写进日志：这两小块读到了什么、各有多大把握。只用来查原因，不参与判断。"""
+    import cv2
+    top, bottom, right = (451, 508, 941) if row == 30 else (585, 640, 1013)
+    parts = []
+    for name, left, end in (('「消耗」处', 689, 748), ('费用处', 761, right)):
+        crop = cv2.resize(frame[top:bottom, left:end, :3], None, fx=3, fy=3)
+        words = task.ocr(frame=crop, threshold=.1, log=False, screenshot=False) or ()
+        parts.append(name + '读到 ' + ('、'.join(f'{w.name} {w.confidence:.2f}' for w in words) or '没读到字')
+                     + f'（平均亮度 {frame[top:bottom, left:end, :3].mean():.0f}）')
+    return '；'.join(parts)
+
+
 def _difficulty(frame, task, hit, target, enter):
     from src.daily_flow.modules.training_level import read_levels, level_point
     def norm(value):
@@ -1129,6 +1142,13 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             return Scene()
         if last and last.page == 'unknown' and last.detail and accepted <= {'single', 'double'}:
             reason += f'（{last.detail}）'
+            row = {'未确认单倍消耗30精力': 30, '未确认双倍消耗60精力': 60}.get(last.detail)
+            if row and 'with_frame' in supported:
+                frame = raw_sample(True, with_frame=True)[1]    # 急停、失焦照常抛出
+                try:
+                    task.info_set('领奖窗口读数', _payout_reading(frame, task, row))
+                except Exception:
+                    pass    # 只少一行日志，原来的停止原因照常给出
         if not receipt.entered and last and accepted.intersection({'travel', 'list', 'gate_walk', 'open_prompt'}):
             detail = last.detail
             if last.page in accepted:

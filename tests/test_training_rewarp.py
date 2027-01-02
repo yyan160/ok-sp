@@ -138,6 +138,33 @@ class ReturnToRewardTests(unittest.TestCase):
         self.assertEqual(self.actions.count('training_confirm'), 1)
         self.assertEqual(self.receipt.charged, 30)
 
+    def test_unread_price_says_what_was_seen_and_claims_nothing(self):
+        """#1072：只写「未确认单倍消耗30精力」时，分不出是字没认出、认错，还是识别图差一点。"""
+        import numpy as np
+        wrong = [SimpleNamespace(name='x3O获取奖励', confidence=.62)]
+        for name, ocr, expected in (('misread', Mock(return_value=wrong), 'x3O获取奖励 0.62'),
+                                    ('nothing', Mock(return_value=[]), '没读到字'),
+                                    ('reader broken', Mock(side_effect=ValueError('坏了')), None)):
+            with self.subTest(name):
+                self.setUp()
+                self.after, self.task.ocr = Scene('reward_prompt'), ocr
+                base, frame = type(self).sample.__get__(self), np.zeros((1080, 1920, 3), np.uint8)
+
+                def sample(reward=False, *, landing=False, with_frame=False, page=base, picture=frame):
+                    if self.state.page == 'single':
+                        self.state = Scene(detail='未确认单倍消耗30精力')
+                    view = page(reward, landing=landing)
+                    return (view, picture) if with_frame else view
+
+                self.sample = sample
+                with self.assertRaisesRegex(RuntimeError, '未确认单倍消耗30精力'):
+                    self.play()
+                notes = [c.args[1] for c in self.task.info_set.call_args_list if c.args[0] == '领奖窗口读数']
+                self.assertEqual(len(notes), 1 if expected else 0)
+                if expected:
+                    self.assertIn(expected, notes[0])
+                self.assertNotIn('training_confirm', self.actions)
+
     CLAIMED = ['training_list', 'training_travel', 'f', 'training_confirm', 'training_result']
 
     def test_reward_left_from_before_a_restart_is_claimed_without_a_new_fight(self):
