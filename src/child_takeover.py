@@ -112,6 +112,12 @@ def run_value(k, name):
         return None
 
 
+class ShortcutVolumeError(ValueError):
+    def __init__(self, message, *, entry=None):
+        super().__init__(message)
+        self.entry = list(entry) if entry is not None else None
+
+
 def prepare(rows):
     import winreg
     if not rows or not all(eligible(r) for r in rows):
@@ -123,9 +129,16 @@ def prepare(rows):
         entry = dict(row=list(row))
         if kind == '启动文件夹':
             path = link(row)
-            if path.stat().st_dev != ROOT.stat().st_dev:
-                raise ValueError('启动文件夹不在同一卷')
             entry.update(path=str(path), fingerprint=check_link(path,row))
+            if entry['fingerprint']['volume'] != ROOT.stat().st_dev:
+                # 保持同卷重命名，避免跨卷复制改变文件身份。日志仍在原位置。
+                entry['local_hold'] = uuid.uuid4().hex
+                try:
+                    parked, volume = _new_local_hold(entry)
+                except ShortcutVolumeError as exc:
+                    raise ShortcutVolumeError(str(exc), entry=entry['row']) from exc
+                # 实际暂存路径与卷身份写入加密日志；恢复和归档不再重新解析当前用户目录。
+                entry.update(hold_path=str(parked), hold_volume=volume)
         elif kind == 'Run':
             with key(entry) as k:
                 data = run_value(k,name)
@@ -185,8 +198,61 @@ def unfinished(entry):
     return (entry.get('intent') or entry.get('started')) and not entry.get('done')
 
 
-def held(index):
-    return ROOT/f'held-{index}.lnk'
+def _local_folder():
+    from win32com.shell import shell, shellcon
+    return Path(shell.SHGetFolderPath(0, shellcon.CSIDL_LOCAL_APPDATA, None, 0))
+
+
+def _new_local_hold(entry):
+    """Resolve the actual cross-volume staging path and volume before pinning them in the journal."""
+    try:
+        folder = _local_folder()
+        name = f'ok-sp-{uuid.UUID(str(entry["local_hold"])).hex}.lnk.bak'
+        if (not folder.is_absolute() or folder.is_symlink() or folder.is_junction()
+                or not folder.is_dir()):
+            raise ShortcutVolumeError('启动文件夹所在卷没有可用的安全暂存位置')
+        volume = folder.stat().st_dev
+        if (volume != entry['fingerprint']['volume']
+                or folder.resolve().is_relative_to(Path(entry['path']).parent.resolve())):
+            raise ShortcutVolumeError('启动文件夹所在卷没有可用的安全暂存位置')
+    except ShortcutVolumeError:
+        raise
+    except Exception as exc:
+        raise ShortcutVolumeError('无法读取本地应用数据目录') from exc
+    return folder / name, int(volume)
+
+
+def _stored_hold(entry):
+    """Read the structurally valid staging path and volume pinned in the encrypted journal."""
+    try:
+        hold = uuid.UUID(str(entry['local_hold'])).hex
+        path = Path(entry['hold_path'])
+        volume = entry['hold_volume']
+        if (not path.is_absolute() or path.name != f'ok-sp-{hold}.lnk.bak'
+                or type(volume) is not int or volume != entry['fingerprint']['volume']):
+            raise ShortcutVolumeError('启动项暂存记录无效')
+    except ShortcutVolumeError:
+        raise
+    except Exception as exc:
+        raise ShortcutVolumeError('启动项暂存记录无效') from exc
+    return path, volume
+
+
+def held(index, entry=None):
+    if entry is None or 'local_hold' not in entry:
+        return ROOT/f'held-{index}.lnk'
+    path, volume = _stored_hold(entry)
+    try:
+        folder = path.parent
+        if (not folder.is_absolute() or folder.is_symlink() or folder.is_junction()
+                or not folder.is_dir() or folder.stat().st_dev != volume
+                or folder.resolve().is_relative_to(Path(entry['path']).parent.resolve())):
+            raise ShortcutVolumeError('启动文件夹所在卷的暂存位置已变化或不可用')
+    except ShortcutVolumeError:
+        raise
+    except Exception as exc:
+        raise ShortcutVolumeError('无法读取已记录的暂存目录') from exc
+    return path
 
 
 def transition(e, i, restore=False):
@@ -197,7 +263,8 @@ def transition(e, i, restore=False):
         path = link(row)
         if str(path)!=e['path']:
             raise ValueError('启动目录变化')
-        src, dst = (held(i),path) if restore else (path,held(i))
+        parked = held(i, e)
+        src, dst = (parked, path) if restore else (path, parked)
         if restore and not os.path.lexists(src) and guard.fingerprint(dst)==e['fingerprint']:
             return
         if os.path.lexists(dst) or guard.fingerprint(src)!=e['fingerprint']:
@@ -271,7 +338,7 @@ def verify(entries):
     for i,e in enumerate(entries):
         kind,name,_=e['row']
         if kind=='启动文件夹':
-            valid = not os.path.lexists(link(e['row'])) and guard.fingerprint(held(i))==e['fingerprint']
+            valid = not os.path.lexists(link(e['row'])) and guard.fingerprint(held(i, e))==e['fingerprint']
         elif kind=='登录任务':
             task = task_for(e['row'])
             valid = not task.Enabled and task_identity(task.Xml)==task_identity(e['xml'])
@@ -369,7 +436,14 @@ def supervise(parent, token):
             if _request(names) != protocol.read_json(ROOT/(token+'.request')):
                 raise ValueError('selection changed')
             (ROOT/'failed.json').unlink(missing_ok=True)
-            prepared = prepare(names) if names else []
+            try:
+                prepared = prepare(names) if names else []
+            except ShortcutVolumeError as exc:
+                failed = {'reason': 'shortcut_volume'}
+                if exc.entry:
+                    failed.update(type=exc.entry[0], name=exc.entry[1])
+                guard.save(ROOT/'failed.json', failed)
+                raise
             if (ROOT/(token+'.end')).exists() or win32event.WaitForSingleObject(owner,0)!=258:
                 return
             (ROOT/'result.json').unlink(missing_ok=True)
@@ -431,8 +505,26 @@ def archive_conflicts():
         if dest.is_symlink() or dest.is_junction():
             raise ValueError('归档目录不能是链接')
         for i,entry in enumerate(entries):
-            if entry['row'][0]=='启动文件夹' and held(i).is_file():
-                held(i).rename(dest/held(i).name)
+            if entry['row'][0] != '启动文件夹' or not unfinished(entry):
+                continue
+            if 'local_hold' in entry:
+                # 保留跨盘冲突原件；即使暂存目录不可用也记录加密日志里的实际路径和核验状态。
+                parked, volume = _stored_hold(entry)
+                state = 'unavailable'
+                try:
+                    verified = held(i, entry)
+                    if os.path.lexists(verified):
+                        state = 'changed'
+                        if verified.is_file() and guard.fingerprint(verified) == entry['fingerprint']:
+                            state = 'verified'
+                except (OSError, ValueError):
+                    pass
+                guard.save(dest/f'held-{i}.json', {'backup': str(parked), 'original': entry['path'],
+                                                    'backup_volume': volume, 'backup_state': state})
+            else:
+                parked = held(i, entry)
+                if parked.is_file():
+                    parked.rename(dest/parked.name)
         journal_path().rename(dest/'pending.json')
         return dest
 
@@ -469,6 +561,12 @@ def wait_for_ready(process, token, tab):
             progress.deleteLater()
     if not (ROOT/(token+'.ready')).exists() or process.poll() is not None:
         failed = protocol.read_json(ROOT/'failed.json')
+        if isinstance(failed, dict) and failed.get('reason') == 'shortcut_volume':
+            if failed.get('name'):
+                raise RuntimeError(f"{failed.get('type', '启动文件夹')} · {failed['name']} 无法安全暂存："
+                                   '启动文件夹所在卷没有可用的可写本地应用数据目录。请检查目录权限或链接，'
+                                   '或在管理启动项中取消勾选该快捷方式。')
+            raise RuntimeError('启动文件夹所在盘无法安全暂存快捷方式。请检查本地应用数据目录，或在管理启动项中取消勾选启动文件夹项。')
         if isinstance(failed,dict):
             raise RuntimeError(f"{failed['type']} · {failed['name']}，请核对权限或文件占用")
         raise RuntimeError('准备失败，请检查入口权限和备份')
