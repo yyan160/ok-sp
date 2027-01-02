@@ -165,6 +165,39 @@ class ReturnToRewardTests(unittest.TestCase):
                     self.assertIn(expected, notes[0])
                 self.assertNotIn('training_confirm', self.actions)
 
+    def test_reading_is_only_logged_for_the_same_reward_window(self):
+        """停下后补取的那一张可能已经不是领奖窗口，别处的字不能写进日志。"""
+        import numpy as np
+        stuck = '未确认单倍消耗30精力'
+        for name, later, cut, expected in (
+                ('left the window', Scene('reward_world'), 0, None), ('unknown page', Scene(), 0, None),
+                ('other problem', Scene(detail='未确认领奖倍率选中状态'), 0, None),
+                ('reconnected', Scene(detail=stuck), 1, None),
+                ('readable now', Scene('single', (1132, 762), 120), 0, '已经能读对'),
+                ('still stuck', Scene(detail=stuck), 0, '补取')):
+            with self.subTest(name):
+                self.setUp()
+                self.after = Scene('reward_prompt')
+                self.task.ocr = Mock(return_value=[SimpleNamespace(name='别处的字', confidence=.9)])
+                base, count, frame = type(self).sample.__get__(self), [0], np.zeros((1080, 1920, 3), np.uint8)
+
+                def sample(reward=False, *, landing=False, with_frame=False, page=base, last=later, add=cut, picture=frame, seen=count):
+                    if with_frame:
+                        seen[0] += add
+                        return last, picture
+                    if self.state.page == 'single':
+                        self.state = Scene(detail=stuck)
+                    return page(reward, landing=landing)
+
+                self.sample = sample
+                with patch.object(tr, 'recoveries', lambda seen=count: seen[0]), self.assertRaisesRegex(RuntimeError, stuck):
+                    self.play()
+                notes = [c.args[1] for c in self.task.info_set.call_args_list if c.args[0] == '领奖窗口读数']
+                self.assertEqual(len(notes), 1 if expected else 0, notes)
+                if expected:
+                    self.assertIn(expected, notes[0])
+                self.assertEqual(self.task.ocr.called, name == 'still stuck')
+
     CLAIMED = ['training_list', 'training_travel', 'f', 'training_confirm', 'training_result']
 
     def test_reward_left_from_before_a_restart_is_claimed_without_a_new_fight(self):

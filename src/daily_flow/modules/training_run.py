@@ -1144,9 +1144,15 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             reason += f'（{last.detail}）'
             row = {'未确认单倍消耗30精力': 30, '未确认双倍消耗60精力': 60}.get(last.detail)
             if row and 'with_frame' in supported:
-                frame = raw_sample(True, with_frame=True)[1]    # 急停、失焦照常抛出
+                fresh, frame = raw_sample(True, with_frame=True)    # 急停、失焦照常抛出
                 try:
-                    task.info_set('领奖窗口读数', _payout_reading(frame, task, row))
+                    # 补取的这一张要确认还是同一个领奖窗口、同一行没读出来。换了页或断过线就不读，别处的字不进日志。
+                    if seen != recoveries():
+                        pass
+                    elif fresh.page in accepted:
+                        task.info_set('领奖窗口读数', '停下后补取一张，已经能读对')
+                    elif fresh.page == 'unknown' and fresh.detail == last.detail:
+                        task.info_set('领奖窗口读数', '停下后补取一张：' + _payout_reading(frame, task, row))
                 except Exception:
                     pass    # 只少一行日志，原来的停止原因照常给出
         if not receipt.entered and last and accepted.intersection({'travel', 'list', 'gate_walk', 'open_prompt'}):
