@@ -37,6 +37,51 @@ class PieceTests(unittest.TestCase):
 
 
 @unittest.skipUnless(QT, '需要 OK 和 Qt')
+class LanguageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_pages_are_found_in_every_language(self):
+        """#1074：框架自带的页名随界面语言变，「设置」按钮和设置里的几页都不能跟着消失。"""
+        from PySide6.QtWidgets import QLabel, QWidget
+        from ok.ui.qt.kit import NavigationView
+        from ok.ui.qt.shell.nav_icons import nav_icon
+        from src.look import shell
+        fixed = {'tasks_page': '任务', 'plugin_tab': '插件', 'diagnosis_page': '诊断', 'log_page': '日志',
+                 'notification_tab': '通知', 'child_session_tab': '子会话', 'setting_tab': '设置', 'about_tab': '关于'}
+        for words in (('任务', '插件', '诊断', '日志', '通知', '子会话', '设置', '关于'),
+                      ('任務', '外掛程式', '診斷', '日誌', '通知', '子工作階段', '設定', '關於'),
+                      ('Tasks', 'Plugins', 'Diagnosis', 'Log', 'Notification', 'Child Session', 'Settings', 'About')):
+            with self.subTest(words[6]):
+                win = QWidget()
+                self.addCleanup(win.deleteLater)
+                win.look_paint, win.navigation, win._pages = lambda p: None, NavigationView(), {}
+                win.navigation.add_section('run', '运行')
+
+                def add(key, text, page):
+                    win._pages[key] = page
+                    win.navigation.add_item(key, text, nav_icon('file'), 'run')
+
+                for (attr, short), text in zip(fixed.items(), words):
+                    page = QLabel(text, win)
+                    setattr(win, attr, page)
+                    add('key_' + attr, text, page)
+                for text in ('打轴', '高级设置', '系统'):       # 我们自己的页，名字不翻译
+                    add(text, text, QLabel(text, win))
+                win.navigation.set_current('key_setting_tab')
+                dock = shell.Dock(win)
+                dock.sync()
+                self.assertEqual({short: 'key_' + attr for attr, short in fixed.items()} | {n: n for n in ('打轴', '高级设置', '系统')},
+                                 dock.pages)
+                self.assertIn('设置', dock.names)
+                self.assertIn('子会话', dock.names)
+                self.assertEqual(dock.now, '设置')
+
+
+@unittest.skipUnless(QT, '需要 OK 和 Qt')
 class TurnTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

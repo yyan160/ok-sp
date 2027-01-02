@@ -24,16 +24,20 @@ GROUP = '设置', '高级设置', '系统', '通知', '日志', '关于'
 DEEP = '诊断',
 HOME = {'插件': '工坊', '路线编辑': '路线'}         # 跟着用得到它的那一格
 SHOWN = {'设置': '常规'}
+# 框架自带的页：窗口上的属性 → 这里用的短名字。它们的标题随界面语言变，不能按标题认（#1074）
+BUILT_IN = {'tasks_page': '任务', 'plugin_tab': '插件', 'diagnosis_page': '诊断', 'log_page': '日志',
+            'notification_tab': '通知', 'child_session_tab': '子会话', 'setting_tab': '设置', 'about_tab': '关于'}
 SIDE = 28       # 各页卡片离右边多远，给影子留的
 SMOOTH = QPainter.Antialiasing | QPainter.TextAntialiasing | QPainter.SmoothPixmapTransform
 
 
-def page_name(title):
-    """导航里的标题 → 这里用的短名字。"""
-    if title == 'Child Session':
-        return '子会话'
-    if title == 'Notification':
-        return '通知'
+def page_name(win, key):
+    """导航里的一页 → 这里用的短名字。"""
+    page = win._pages.get(key)
+    built_in = next((name for attr, name in BUILT_IN.items() if page is not None and getattr(win, attr, None) is page), None)
+    if built_in:
+        return built_in
+    title = win.navigation.item(key).text()
     # HOME 在前：「路线编辑」不能认成「路线」那一格
     return next((n for n in (*HOME, *dict(NAV), *GROUP, *DEEP) if title.startswith((n, '创意' + n))), title)
 
@@ -177,7 +181,7 @@ class Dock(QWidget):
     def sync(self):
         """照框架的导航重新对一遍有哪些页、现在在哪一页。"""
         nav, desk = self.win.navigation, self.desk()
-        self.pages = {page_name(nav.item(key).text()): key for key in nav.keys()}
+        self.pages = {page_name(self.win, key): key for key in nav.keys()}
         self.keys = {name: self.pages[name] for name, _ in NAV if name in self.pages}
         home = '日常'
         if desk is not None:
