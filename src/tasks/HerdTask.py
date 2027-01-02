@@ -12,6 +12,22 @@ from src.daily_flow.reconnect import monotonic
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 
 
+class _NoHostPlayerInput:
+    """子会话与宿主键鼠隔离，非录路挂机不监听宿主原始输入，防止宿主机正常使用误停任务。"""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def acting(self):
+        return False
+
+    def take_click(self):
+        return False
+
+
 def area_of(road):
     at = herd_routes.where(road['地名'])
     areas = {name: xy for name, xy in herd_routes.PLACES.items() if name.endswith('区')}
@@ -73,7 +89,7 @@ class HerdTask(page.RouteActions, CombatTask):
                              '传送落地后自己走到怪跟前按 F10，打起来也算录好。'
                              '想换一处，落地后离落点不到 3 米时短按 F10，下次录路就会跳过这里。'
                              '刷的时候从同一个落点照着走，打完换下一处，每处一轮打一次。打过的地方要过很久才会再有怪。'
-                             '只统计右侧看清的掉落，不花精力和空闲行程。只能在前台运行，持续操作键鼠或按住 F10 会停止。')
+                             '只统计右侧看清的掉落，不花精力和空闲行程。支持前台和子会话自动刷怪（录路仍需前台），前台持续操作键鼠或按住 F10 会停止。')
         common = {herd.MATERIAL: herd_goal.AUTO, herd.LIMIT: 5, herd.RECORD: False,
                   TIMEOUT: 900}
         self.default_config[herd.STOP_EXHAUSTED] = False
@@ -96,9 +112,12 @@ class HerdTask(page.RouteActions, CombatTask):
         return stop_outcome.progress_result(self.name, outcome, info, run, herd.PROGRESS)
 
     def run_flow(self, native, lease, journal):
-        if getattr(native, 'is_child_session', False):
+        child = bool(getattr(native, 'is_child_session', False))
+        recording = bool(self._request.record) if self._request else self.config.get(herd.RECORD) is True
+        if child and recording:
             raise RuntimeError('自动刷怪物材料只能在前台运行，不支持子会话')
-        with PlayerInput() as person:
+        watcher = _NoHostPlayerInput() if child else PlayerInput()
+        with watcher as person:
             run = herd.HerdRun(self, native, lease, journal, street_hunt.settings({}), person=person)
             if hidden := self.hidden_areas():
                 run.routes = VisibleRoutes(journal.path.with_name(herd_routes.FILE), hidden)

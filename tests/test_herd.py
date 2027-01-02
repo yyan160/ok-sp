@@ -1278,8 +1278,31 @@ class Entry(unittest.TestCase):
         self.assertNotIn('领取次数', task.config)
         self.assertNotIn('允许消耗精力领奖', task.config)
         self.assertNotIn(herd.combat.SINGLE, task.config)
+        # 录路模式在子会话中依然严格禁止（配置开关或单独录路请求均拦截）。
+        task.config[herd.RECORD] = True
         with self.assertRaisesRegex(RuntimeError, '前台'):
             task.run_flow(NS(is_child_session=True), None, None)
+        task.config[herd.RECORD] = False
+        task._request = NS(record=True, keys=())
+        try:
+            with self.assertRaisesRegex(RuntimeError, '前台'):
+                task.run_flow(NS(is_child_session=True), None, None)
+        finally:
+            task._request = None
+        # 非录路自动刷怪允许在子会话运行，且不监听宿主机 PlayerInput，同时纳入子会话自动进游戏白名单。
+        from src import child_title
+        self.assertTrue(child_title._task_needs_title_entry(task))
+        seen_person = []
+        def child_ok(run):
+            seen_person.append(run.person)
+            return '子会话完成'
+        with (patch.object(entry, 'PlayerInput', side_effect=AssertionError('子会话不得监听宿主机输入')),
+              patch.object(minimap_lock, 'prepare'),
+              patch.object(herd.HerdRun, 'run', child_ok)):
+            self.assertEqual(task.run_flow(NS(is_child_session=True), None, None), '子会话完成')
+        self.assertEqual(len(seen_person), 1)
+        self.assertFalse(seen_person[0].acting())
+        self.assertFalse(seen_person[0].take_click())
         def timeout(run):
             run.areas, run.enemies = 2, 5
             run.total['盎司'] = 180
